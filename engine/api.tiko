@@ -1,0 +1,180 @@
+#module "engine"
+#import "vendor/sqlite3" link static
+'' SQLite's functions, called through a table. A library of Procs is a program of its own with an
+'' SQLite of its own, and two of them that open the same file in one process undo each other's
+'' locks on Linux. So such a library gets the table of the program that loaded it.
+''
+'' The order is part of the interface with libraries (procs/procs.tiko): change its number too.
+
+public type SqliteApi
+    as function cdecl( byval p as sqlite3_backup ptr ) as int32 sqlite3_backup_finish
+    as function cdecl( byval pDest as sqlite3 ptr, byval zDestName as const zstring ptr, byval pSource as sqlite3 ptr, _
+        byval zSourceName as const zstring ptr ) as sqlite3_backup ptr sqlite3_backup_init
+    as function cdecl( byval p as sqlite3_backup ptr, byval nPage as int32 ) as int32 sqlite3_backup_step
+    as function cdecl( byval as sqlite3_stmt ptr, byval as int32, byval as const any ptr, byval n as int32, _
+        byval as sub cdecl( byval as any ptr ) ) as int32 sqlite3_bind_blob
+    as function cdecl( byval as sqlite3_stmt ptr, byval as int32, byval as float64 ) as int32 sqlite3_bind_double
+    as function cdecl( byval as sqlite3_stmt ptr, byval as int32, byval as int32 ) as int32 sqlite3_bind_int
+    as function cdecl( byval as sqlite3_stmt ptr, byval as int32, byval as sqlite3_int64 ) as int32 sqlite3_bind_int64
+    as function cdecl( byval as sqlite3_stmt ptr, byval as int32 ) as int32 sqlite3_bind_null
+    as function cdecl( byval as sqlite3_stmt ptr, byval as int32, byval as const zstring ptr, byval as int32, _
+        byval as sub cdecl( byval as any ptr ) ) as int32 sqlite3_bind_text
+    as function cdecl( byval as sqlite3 ptr, byval as function cdecl( byval as any ptr, byval as int32 ) as int32, _
+        byval as any ptr ) as int32 sqlite3_busy_handler
+    as function cdecl( byval as sqlite3 ptr, byval ms as int32 ) as int32 sqlite3_busy_timeout
+    as function cdecl( byval as sqlite3 ptr ) as sqlite3_int64 sqlite3_changes64
+    as function cdecl( byval as sqlite3_stmt ptr ) as int32 sqlite3_clear_bindings
+    as function cdecl( byval as sqlite3 ptr ) as int32 sqlite3_close_v2
+    as function cdecl( byval as sqlite3_stmt ptr, byval iCol as int32 ) as const any ptr sqlite3_column_blob
+    as function cdecl( byval as sqlite3_stmt ptr, byval iCol as int32 ) as int32 sqlite3_column_bytes
+    as function cdecl( byval pStmt as sqlite3_stmt ptr ) as int32 sqlite3_column_count
+    as function cdecl( byval as sqlite3_stmt ptr, byval iCol as int32 ) as float64 sqlite3_column_double
+    as function cdecl( byval as sqlite3_stmt ptr, byval iCol as int32 ) as sqlite3_int64 sqlite3_column_int64
+    as function cdecl( byval as sqlite3_stmt ptr, byval N as int32 ) as const zstring ptr sqlite3_column_name
+    as function cdecl( byval as sqlite3_stmt ptr, byval iCol as int32 ) as const uint8 ptr sqlite3_column_text
+    as function cdecl( byval as sqlite3_stmt ptr, byval iCol as int32 ) as int32 sqlite3_column_type
+    as function cdecl( byval as sqlite3 ptr, byval op as int32, ... ) as int32 sqlite3_db_config
+    as function cdecl( byval db as sqlite3 ptr, byval zDbName as const zstring ptr ) as int32 sqlite3_db_readonly
+    as function cdecl( byval db as sqlite3 ptr, byval onoff as int32 ) as int32 sqlite3_enable_load_extension
+    as function cdecl( byval db as sqlite3 ptr ) as int32 sqlite3_errcode
+    as function cdecl( byval as sqlite3 ptr ) as const zstring ptr sqlite3_errmsg
+    as function cdecl( byval as int32 ) as const zstring ptr sqlite3_errstr
+    as function cdecl( byval db as sqlite3 ptr ) as int32 sqlite3_extended_errcode
+    as function cdecl( byval pStmt as sqlite3_stmt ptr ) as int32 sqlite3_finalize
+    as function cdecl( byval as sqlite3 ptr ) as int32 sqlite3_get_autocommit
+    as sub cdecl( byval as sqlite3 ptr ) sqlite3_interrupt
+    as function cdecl( byval as sqlite3 ptr ) as sqlite3_int64 sqlite3_last_insert_rowid
+    as function cdecl( ) as const zstring ptr sqlite3_libversion
+    as function cdecl( byval filename as const zstring ptr, byval ppDb as sqlite3 ptr ptr, byval flags as int32, _
+        byval zVfs as const zstring ptr ) as int32 sqlite3_open_v2
+    as function cdecl( byval db as sqlite3 ptr, byval zSql as const zstring ptr, byval nByte as int32, byval prepFlags as uint32, _
+        byval ppStmt as sqlite3_stmt ptr ptr, byval pzTail as const zstring ptr ptr ) as int32 sqlite3_prepare_v3
+    as sub cdecl( byval N as int32, byval P as any ptr ) sqlite3_randomness
+    as function cdecl( byval pStmt as sqlite3_stmt ptr ) as int32 sqlite3_reset
+    as function cdecl( byval as sqlite3 ptr, byval xAuth as function cdecl( byval as any ptr, byval as int32, byval as const zstring ptr, _
+        byval as const zstring ptr, byval as const zstring ptr, byval as const zstring ptr ) as int32, byval pUserData as any ptr ) as int32 sqlite3_set_authorizer
+    as function cdecl( byval as sqlite3_stmt ptr ) as int32 sqlite3_step
+    as function cdecl( byval pStmt as sqlite3_stmt ptr ) as int32 sqlite3_stmt_readonly
+    as function cdecl( byval as sqlite3 ptr ) as sqlite3_int64 sqlite3_total_changes64
+    as function cdecl( byval db as sqlite3 ptr, byval zFunctionName as const zstring ptr, byval nArg as int32, byval eTextRep as int32, _
+        byval pApp as any ptr, byval xFunc as sub cdecl( byval as sqlite3_context ptr, byval as int32, byval as sqlite3_value ptr ptr ), byval xStep as sub cdecl( byval as sqlite3_context ptr, byval as int32, byval as sqlite3_value ptr ptr ), byval xFinal as sub cdecl( byval as sqlite3_context ptr ), byval xDestroy as sub cdecl( byval as any ptr ) ) as int32 sqlite3_create_function_v2
+    as function cdecl( byval as sqlite3_context ptr ) as any ptr sqlite3_user_data
+    as function cdecl( byval as sqlite3_context ptr ) as sqlite3 ptr sqlite3_context_db_handle
+    as function cdecl( byval as sqlite3_context ptr, byval nBytes as int32 ) as any ptr sqlite3_aggregate_context
+    as function cdecl( byval as sqlite3_value ptr ) as int32 sqlite3_value_type
+    as function cdecl( byval as sqlite3_value ptr ) as sqlite3_int64 sqlite3_value_int64
+    as function cdecl( byval as sqlite3_value ptr ) as float64 sqlite3_value_double
+    as function cdecl( byval as sqlite3_value ptr ) as const uint8 ptr sqlite3_value_text
+    as function cdecl( byval as sqlite3_value ptr ) as const any ptr sqlite3_value_blob
+    as function cdecl( byval as sqlite3_value ptr ) as int32 sqlite3_value_bytes
+    as sub cdecl( byval as sqlite3_context ptr ) sqlite3_result_null
+    as sub cdecl( byval as sqlite3_context ptr, byval as int32 ) sqlite3_result_int
+    as sub cdecl( byval as sqlite3_context ptr, byval as sqlite3_int64 ) sqlite3_result_int64
+    as sub cdecl( byval as sqlite3_context ptr, byval as float64 ) sqlite3_result_double
+    as sub cdecl( byval as sqlite3_context ptr, byval as const zstring ptr, byval as int32, _
+        byval as sub cdecl( byval as any ptr ) ) sqlite3_result_text
+    as sub cdecl( byval as sqlite3_context ptr, byval as const any ptr, byval as int32, byval as sub cdecl( byval as any ptr ) ) sqlite3_result_blob
+    as sub cdecl( byval as sqlite3_context ptr, byval as sqlite3_value ptr ) sqlite3_result_value
+    as sub cdecl( byval as sqlite3_context ptr, byval as const zstring ptr, byval as int32 ) sqlite3_result_error
+    as function cdecl( byval as sqlite3 ptr, byval sql as const zstring ptr, byval callback as function cdecl( byval as any ptr, byval as int32, _
+        byval as zstring ptr ptr, byval as zstring ptr ptr ) as int32, byval as any ptr, byval errmsg as zstring ptr ptr ) as int32 sqlite3_exec
+    as sub cdecl( byval as any ptr ) sqlite3_free
+    as function cdecl( byval as int32 ) as any ptr sqlite3_malloc
+    as function cdecl( byval db as sqlite3 ptr, byval zSql as const zstring ptr, byval pazResult as zstring ptr ptr ptr, _
+        byval pnRow as int32 ptr, byval pnColumn as int32 ptr, byval pzErrmsg as zstring ptr ptr ) as int32 sqlite3_get_table
+    as sub cdecl( byval result as zstring ptr ptr ) sqlite3_free_table
+    as function cdecl( byval db as sqlite3 ptr, byval zDbName as const zstring ptr ) as sqlite3_filename sqlite3_db_filename
+    as function cdecl( byval as sqlite3 ptr, byval id as int32, byval newVal as int32 ) as int32 sqlite3_limit
+    as function cdecl( byval as sqlite3 ptr, byval zName as const zstring ptr, byval eTextRep as int32, byval pArg as any ptr, _
+        byval xCompare as function cdecl( byval as any ptr, byval as int32, byval as const any ptr, byval as int32, byval as const any ptr ) as int32, byval xDestroy as sub cdecl( byval as any ptr ) ) as int32 sqlite3_create_collation_v2
+    as function cdecl( byval as sqlite3 ptr, byval as sub cdecl( byval as any ptr, byval as int32, byval as const zstring ptr, _
+        byval as const zstring ptr, byval as sqlite3_int64 ), byval as any ptr ) as any ptr sqlite3_update_hook
+    as sub cdecl( byval as sqlite3 ptr, byval as int32, byval as function cdecl( byval as any ptr ) as int32, _
+        byval as any ptr ) sqlite3_progress_handler
+end type
+
+dim shared as SqliteApi api
+
+sub ApiOwn( byref a as SqliteApi )
+    a.sqlite3_backup_finish = @sqlite3_backup_finish
+    a.sqlite3_backup_init = @sqlite3_backup_init
+    a.sqlite3_backup_step = @sqlite3_backup_step
+    a.sqlite3_bind_blob = @sqlite3_bind_blob
+    a.sqlite3_bind_double = @sqlite3_bind_double
+    a.sqlite3_bind_int = @sqlite3_bind_int
+    a.sqlite3_bind_int64 = @sqlite3_bind_int64
+    a.sqlite3_bind_null = @sqlite3_bind_null
+    a.sqlite3_bind_text = @sqlite3_bind_text
+    a.sqlite3_busy_handler = @sqlite3_busy_handler
+    a.sqlite3_busy_timeout = @sqlite3_busy_timeout
+    a.sqlite3_changes64 = @sqlite3_changes64
+    a.sqlite3_clear_bindings = @sqlite3_clear_bindings
+    a.sqlite3_close_v2 = @sqlite3_close_v2
+    a.sqlite3_column_blob = @sqlite3_column_blob
+    a.sqlite3_column_bytes = @sqlite3_column_bytes
+    a.sqlite3_column_count = @sqlite3_column_count
+    a.sqlite3_column_double = @sqlite3_column_double
+    a.sqlite3_column_int64 = @sqlite3_column_int64
+    a.sqlite3_column_name = @sqlite3_column_name
+    a.sqlite3_column_text = @sqlite3_column_text
+    a.sqlite3_column_type = @sqlite3_column_type
+    a.sqlite3_db_config = @sqlite3_db_config
+    a.sqlite3_db_readonly = @sqlite3_db_readonly
+    a.sqlite3_enable_load_extension = @sqlite3_enable_load_extension
+    a.sqlite3_errcode = @sqlite3_errcode
+    a.sqlite3_errmsg = @sqlite3_errmsg
+    a.sqlite3_errstr = @sqlite3_errstr
+    a.sqlite3_extended_errcode = @sqlite3_extended_errcode
+    a.sqlite3_finalize = @sqlite3_finalize
+    a.sqlite3_get_autocommit = @sqlite3_get_autocommit
+    a.sqlite3_interrupt = @sqlite3_interrupt
+    a.sqlite3_last_insert_rowid = @sqlite3_last_insert_rowid
+    a.sqlite3_libversion = @sqlite3_libversion
+    a.sqlite3_open_v2 = @sqlite3_open_v2
+    a.sqlite3_prepare_v3 = @sqlite3_prepare_v3
+    a.sqlite3_randomness = @sqlite3_randomness
+    a.sqlite3_reset = @sqlite3_reset
+    a.sqlite3_set_authorizer = @sqlite3_set_authorizer
+    a.sqlite3_step = @sqlite3_step
+    a.sqlite3_stmt_readonly = @sqlite3_stmt_readonly
+    a.sqlite3_total_changes64 = @sqlite3_total_changes64
+    a.sqlite3_create_function_v2 = @sqlite3_create_function_v2
+    a.sqlite3_user_data = @sqlite3_user_data
+    a.sqlite3_context_db_handle = @sqlite3_context_db_handle
+    a.sqlite3_aggregate_context = @sqlite3_aggregate_context
+    a.sqlite3_value_type = @sqlite3_value_type
+    a.sqlite3_value_int64 = @sqlite3_value_int64
+    a.sqlite3_value_double = @sqlite3_value_double
+    a.sqlite3_value_text = @sqlite3_value_text
+    a.sqlite3_value_blob = @sqlite3_value_blob
+    a.sqlite3_value_bytes = @sqlite3_value_bytes
+    a.sqlite3_result_null = @sqlite3_result_null
+    a.sqlite3_result_int = @sqlite3_result_int
+    a.sqlite3_result_int64 = @sqlite3_result_int64
+    a.sqlite3_result_double = @sqlite3_result_double
+    a.sqlite3_result_text = @sqlite3_result_text
+    a.sqlite3_result_blob = @sqlite3_result_blob
+    a.sqlite3_result_value = @sqlite3_result_value
+    a.sqlite3_result_error = @sqlite3_result_error
+    a.sqlite3_exec = @sqlite3_exec
+    a.sqlite3_free = @sqlite3_free
+    a.sqlite3_malloc = @sqlite3_malloc
+    a.sqlite3_get_table = @sqlite3_get_table
+    a.sqlite3_free_table = @sqlite3_free_table
+    a.sqlite3_db_filename = @sqlite3_db_filename
+    a.sqlite3_limit = @sqlite3_limit
+    a.sqlite3_create_collation_v2 = @sqlite3_create_collation_v2
+    a.sqlite3_update_hook = @sqlite3_update_hook
+    a.sqlite3_progress_handler = @sqlite3_progress_handler
+end sub
+ApiOwn( api )
+
+'' The functions in use.
+public function Sqlite( ) as const SqliteApi ptr
+    return @api
+end function
+
+'' Before any other use of this module.
+public sub UseSqlite( byref other as const SqliteApi )
+    api = other
+end sub

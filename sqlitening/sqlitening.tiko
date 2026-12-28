@@ -31,7 +31,8 @@
 ''   select.tiko     running SQL, sets and rows
 ''   convert.tiko    encryption, compression, BindDats, building SQL
 ''   info.tiko       what is in the database
-''   files.tiko      slGetFile, slPutFile and the calls that need a server
+''   files.tiko      slGetFile, slPutFile, slRunProc and the calls that need a server
+''   library.tiko    for writing a library with Procs and exits
 
 public const slBS = chr( 8 )
 public const slVT = chr( 11 )

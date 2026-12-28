@@ -1,0 +1,219 @@
+#module "migrate"
+#import "std/containers"
+#import "std/fs"
+#import "std/outcome"
+#import "sqlitening/codec"
+#import "sqlitening/engine"
+#import "sqlitening/slerror"
+using containers
+using outcome
+using slerror
+'' Texts that are not UTF-8. SQLite stores the bytes it is given, and PowerBASIC programs give it
+'' text in the code page of Windows.
+''
+'' A value that is valid UTF-8 stays as it is; plain ASCII is the same in both. When one value of a
+'' column looks like binary data the whole column stays: short encrypted values often look like text.
+
+public type TextColumn
+    as string Table, Column
+    as int64 Old                        '' texts that are not UTF-8
+    as int64 Binary                     '' and those among them with control characters: never converted
+    as boolean Kept                     '' the column was left as it is
+    as string Sample                    '' one to convert, as stored
+    as string BinarySample
+end type
+
+public type ConvertOptions
+    as int32 CodePage = 1252
+    as Array( of ustring ) Skip         '' "Table.Column" or "Table"
+    as Array( of ustring ) Include      '' the same, for columns that have binary data too
+end type
+
+'' What the SQL functions below work with; one conversion at a time in a program.
+dim shared as string pageText( 128 to 255 )
+
+'' 0 UTF-8, 1 old text, 2 looks like binary data.
+function JudgeText( byref s as const string ) as int32
+    if codec.IsUtf8( s ) then return 0
+    for i as integer = 0 to len( s ) - 1
+        if s[ i ] < 32 andalso s[ i ] <> 9 andalso s[ i ] <> 10 andalso s[ i ] <> 13 then return 2
+    next
+    return 1
+end function
+
+function ArgText( byval v as sqlite3_value ptr ) as string
+    dim as const engine.SqliteApi ptr api = engine.Sqlite( )
+    dim as const ubyte ptr p = api->sqlite3_value_text( v )
+    dim as int32 n = api->sqlite3_value_bytes( v )
+    if p = nullptr orelse n = 0 then return ""
+    dim as string s = space( n )
+    fb_memcopy( s[ 0 ], *p, n )
+    return s
+end function
+
+sub SqlJudge cdecl( byval context as sqlite3_context ptr, byval count as int32, byval values as sqlite3_value ptr ptr )
+    engine.Sqlite( )->sqlite3_result_int( context, JudgeText( ArgText( values[ 0 ] ) ) )
+end sub
+
+sub SqlConvert cdecl( byval context as sqlite3_context ptr, byval count as int32, byval values as sqlite3_value ptr ptr )
+    dim as string s = ArgText( values[ 0 ] ), r
+    for i as integer = 0 to len( s ) - 1
+        if s[ i ] < 128 then r &= chr( s[ i ] ) else r &= pageText( s[ i ] )
+    next
+    engine.Sqlite( )->sqlite3_result_text( context, strptr( r ), len( r ), SQLITE_TRANSIENT )
+end sub
+
+function AddFunctions( byref db as engine.Database ) as boolean
+    dim as const engine.SqliteApi ptr api = engine.Sqlite( )
+    dim as sqlite3 ptr h = db.Handle( )
+    return cbool( api->sqlite3_create_function_v2( h, "sl_judge", 1, SQLITE_UTF8, nullptr, @SqlJudge, nullptr, nullptr, nullptr ) = 0 _
+        andalso api->sqlite3_create_function_v2( h, "sl_convert", 1, SQLITE_UTF8, nullptr, @SqlConvert, nullptr, nullptr, nullptr ) = 0 )
+end function
+
+'' Every column that can hold text of its own: not of virtual tables and theirs, nor generated ones.
+function AllColumns( byref db as engine.Database, byref columns as Array( of TextColumn ) ) as BoolResult
+    dim as engine.Statement st
+    dim as engine.BoolResult r = db.Prepare( st, "select t.name, c.name from pragma_table_list t, pragma_table_xinfo( t.name ) c " _
+        & "where t.schema = 'main' and t.type = 'table' and t.name not like 'sqlite\_%' escape '\' and c.hidden = 0 order by t.name, c.cid" )
+    do
+        if r.IsOk( ) then r = st.NextRow( )
+        if r.IsOk( ) = false then return Refuse( r.Failure( ) )
+        if r.Value( ) = false then return Done( )
+        dim as TextColumn c
+        c.Table = st.Text( 0 ) : c.Column = st.Text( 1 )
+        columns.Push( c )
+    loop
+end function
+
+function CountOld( byref db as engine.Database, byref c as TextColumn ) as BoolResult
+    dim as string q = engine.QuoteName( c.Column )
+    dim as engine.Statement st
+    '' With min( ), SQLite takes the sample from a row that has that value.
+    dim as engine.BoolResult r = db.Prepare( st, "select sl_judge( " & q & " ) as j, count(*), min( " & q & " ) from " & engine.QuoteName( c.Table ) _
+        & " where typeof( " & q & " ) = 'text' group by j" )
+    do
+        if r.IsOk( ) then r = st.NextRow( )
+        if r.IsOk( ) = false then return Refuse( r.Failure( ) )
+        if r.Value( ) = false then return Done( )
+        select case st.Int64Value( 0 )
+        case 1
+            c.Old += st.Int64Value( 1 )
+            c.Sample = st.Text( 2 )
+        case 2
+            c.Old += st.Int64Value( 1 )
+            c.Binary = st.Int64Value( 1 )
+            c.BinarySample = st.Text( 2 )
+        end select
+    loop
+end function
+
+function FindIn( byref db as engine.Database, byref found as Array( of TextColumn ) ) as BoolResult
+    if AddFunctions( db ) = false then return Refuse( SlFailure( SL_MISC_ERROR ) )
+    dim as Array( of TextColumn ) all
+    dim as BoolResult r = AllColumns( db, all )
+    for i as int32 = 0 to all.Count( ) - 1
+        dim as TextColumn c = all[ i ]
+        if r.IsOk( ) then r = CountOld( db, c )
+        if c.Old > 0 then found.Push( c )
+    next
+    return r
+end function
+
+'' The columns with texts that are not UTF-8.
+public function FindText( byref path as const ustring, byref found as Array( of TextColumn ) ) as BoolResult
+    dim as engine.Database db
+    dim as BoolResult r = OpenOld( db, path )
+    if r.IsOk( ) = false then return r
+    return FindIn( db, found )
+end function
+
+'' The UTF-8 of the bytes 128 to 255. The system knows the code pages, but only for files.
+function LoadPage( byval number as int32 ) as boolean
+    dim as string bytes_
+    for i as int32 = 128 to 255
+        pageText( i ) = codec.ToUtf8( chr( i ) )
+        bytes_ &= chr( i, 10 )
+    next
+    if number = 1252 then return true
+    dim as ustring folder = fs.CreateTempDir( "slpage" ).ValueOr( "" )
+    if len( folder ) = 0 then return false
+    dim as ustring file = fs.PathJoin( folder, "bytes" )
+    dim as int32 f = freefile( )
+    dim as boolean good = cbool( open( file for binary as #f ) = 0 )
+    if good then
+        put #f, , bytes_
+        close #f
+        dim as fs.FsResultUStr t = fs.ReadAllText( file, fs.CodePage( number ), fs.TEXT_REPLACE )
+        good = false
+        if t.IsOk( ) then
+            good = true
+            dim as ustring rest = t.Value( )
+            for i as int32 = 128 to 255
+                dim as integer e = instr( rest, chr( 10 ) )
+                dim as string one = left( rest, iif( e > 0, e - 1, 0 ) )
+                rest = mid( rest, e + 1 )
+                if e = 0 orelse len( one ) = 0 then good = false       '' two bytes make a character in this one
+                pageText( i ) = one
+            next
+        end if
+    end if
+    discard fs.RemoveDirAll( folder )
+    return good
+end function
+
+function IsNamed( byref c as const TextColumn, byref list as const Array( of ustring ) ) as boolean
+    dim as ustring table_ = lcase( c.Table ), column_ = lcase( c.Table & "." & c.Column )
+    for i as int32 = 0 to list.Count( ) - 1
+        dim as ustring one = lcase( list.Item( i ) )
+        if one = table_ orelse one = column_ then return true
+    next
+    return false
+end function
+
+'' Makes 'target' a copy of the database with its old texts in UTF-8. done: the columns, and in
+'' Old how many texts of each were converted, unless it was Kept. When it fails there is no target.
+public function ConvertText( byref path as const ustring, byref target as const ustring, byref o as const ConvertOptions, _
+                             byref done_ as Array( of TextColumn ) ) as BoolResult
+    if fs.Exists( target ) then return Refuse( SlFailure( SL_FILE_OPEN_GET_PUT_ERROR, target & " exists already" ) )
+    if LoadPage( o.CodePage ) = false then
+        return Refuse( SlFailure( SL_INVALID_STRING_OR_REQUEST, "The code page " & o.CodePage & " can not be used here" ) )
+    end if
+    dim as BoolResult r = CopyAndConvert( path, target, o, done_ )
+    if r.IsOk( ) = false then
+        discard fs.RemoveFile( target )
+        discard fs.RemoveFile( target & "-journal" )
+    end if
+    return r
+end function
+
+function CopyAndConvert( byref path as const ustring, byref target as const ustring, byref o as const ConvertOptions, _
+                         byref done_ as Array( of TextColumn ) ) as BoolResult
+    dim as engine.Database old, db
+    dim as BoolResult b = OpenOld( old, path )
+    if b.IsOk( ) = false then return b
+    dim as engine.BoolResult r = old.CopyInto( db, target, "main", -1, 0, engine.OPEN_CREATE or engine.OPEN_NO_FOREIGN_KEYS )
+    if r.IsOk( ) = false then return Refuse( r.Failure( ) )
+    dim as Array( of TextColumn ) found
+    b = FindIn( db, found )
+    if b.IsOk( ) = false then return b
+    '' Triggers would do their work a second time, and checks may be older than the rows.
+    dim as int32 off = 0
+    discard engine.Sqlite( )->sqlite3_db_config( db.Handle( ), SQLITE_DBCONFIG_ENABLE_TRIGGER, 0, @off )
+    r = db.Exec( "pragma ignore_check_constraints = on; begin immediate" )
+    for i as int32 = 0 to found.Count( ) - 1
+        dim as TextColumn c = found[ i ]
+        c.Old -= c.Binary
+        c.Kept = cbool( IsNamed( c, o.Skip ) orelse ( c.Binary > 0 andalso IsNamed( c, o.Include ) = false ) )
+        if c.Kept = false andalso c.Old > 0 andalso r.IsOk( ) then
+            dim as string q = engine.QuoteName( c.Column )
+            r = db.Exec( "update " & engine.QuoteName( c.Table ) & " set " & q & " = sl_convert( " & q & " ) where typeof( " & q & " ) = 'text' and sl_judge( " & q & " ) = 1" )
+            if r.IsOk( ) = false then
+                return Refuse( SlFailure( r.Failure( ).Number( ), c.Table & "." & c.Column & ": " & r.Failure( ).Text( ) ) )
+            end if
+        end if
+        done_.Push( c )
+    next
+    if r.IsOk( ) then r = db.Exec( "commit" )
+    if r.IsOk( ) = false then return Refuse( r.Failure( ) )
+    return Done( )
+end function

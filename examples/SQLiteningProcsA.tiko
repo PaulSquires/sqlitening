@@ -1,0 +1,83 @@
+#cmdline "-dll -mt"
+#import "sqlitening/sqlitening"
+#import "sqlitening/engine"
+using sqlitening
+'' The sample library of Procs of SQLitening 1.70. Compile it with
+''
+''     tiko examples/SQLiteningProcsA.tiko -x SQLiteningProcsA.dll        (.so on Linux)
+''
+'' and put it beside a program for local mode, or name it in the server's settings file:
+''
+''     [procs]
+''     A = "SQLiteningProcsA.dll"
+''
+'' Its error numbers go back to the program: slRunProc gives them.
+
+'' Makes a database of its own, whatever the caller has open, and gives meaningless parameters.
+'' On an error parm1 says which step it was and parm3 has the text.
+function Entry1( byval db as uinteger, byval connection as int64, byref parm1 as int32, byref parm2 as int32, _
+                 byref parm3 as string, byref parm4 as string ) as int32
+    dim as int32 stepNumber = 100
+    dim as int32 number = slOpen( "Test.Sld", "C" )
+    if number = 0 then
+        stepNumber = 200
+        number = slExe( "Create table if not exists T1 (F1,F2)" )
+    end if
+    if number = 0 then
+        stepNumber = 300
+        number = slExe( "Insert into T1 values ('Hello666',34562); Insert into T1 values ('666',2)" )
+    end if
+    if number = 0 then
+        stepNumber = 400
+        number = slExeBind( "Insert into T1 values (?, ?)", slBuildBindDat( chr( &h12 ) & mkl( 123456 ) & "Data1111" ) & slBuildBindDat( chr( &h12 ) & mkl( 123456 ) & "Data22222", "T" ) )
+    end if
+    if number = 0 then
+        stepNumber = 500
+        number = slSel( "Select * from T1" )
+        do while slGetRow( )
+            dim as string first = slF( 1 ), second = slF( 2 )
+        loop
+    end if
+    if number <> 0 then
+        parm1 = stepNumber
+        parm3 = slGetError( )
+        return number
+    end if
+    parm1 = 88
+    parm2 = 99
+    parm3 = "NewParm3"
+    parm4 = "NewParm4"
+    return 0
+end function
+
+'' SQL functions: MyF0( ) and MyF2( number, text ). SQLite calls them with its own parameters.
+sub MyF0 cdecl( byval context as sqlite3_context ptr, byval count as int32, byval values as sqlite3_value ptr ptr )
+    dim as string r = "This is a test====="
+    engine.Sqlite( )->sqlite3_result_text( context, strptr( r ), len( r ), SQLITE_TRANSIENT )
+end sub
+
+sub MyF2 cdecl( byval context as sqlite3_context ptr, byval count as int32, byval values as sqlite3_value ptr ptr )
+    dim as const engine.SqliteApi ptr api = engine.Sqlite( )
+    dim as const zstring ptr text = cast( const zstring ptr, api->sqlite3_value_text( values[ 1 ] ) )
+    dim as string r = "This is a test.  Parm1=" & api->sqlite3_value_int64( values[ 0 ] ) & "   Parm2="
+    if text <> nullptr then r &= *text
+    api->sqlite3_result_text( context, strptr( r ), len( r ), SQLITE_TRANSIENT )
+end sub
+
+'' Gives the caller's open database these functions, until it is closed.
+function CreateFunction( byval db as uinteger, byval connection as int64, byref parm1 as int32, byref parm2 as int32, _
+                         byref parm3 as string, byref parm4 as string ) as int32
+    if db = 0 then return SQLitening_NoOpenDatabase
+    dim as const engine.SqliteApi ptr api = engine.Sqlite( )
+    dim as sqlite3 ptr h = cast( sqlite3 ptr, db )
+    dim as int32 number = api->sqlite3_create_function_v2( h, "MyF0", 0, SQLITE_UTF8, nullptr, @MyF0, nullptr, nullptr, nullptr )
+    if number <> 0 then return number
+    return api->sqlite3_create_function_v2( h, "MyF2", 2, SQLITE_UTF8, nullptr, @MyF2, nullptr, nullptr, nullptr )
+end function
+
+slAddProc( "Entry1", @Entry1 )
+slAddProc( "CreateFunction", @CreateFunction )
+
+function SQLiteningLibrary cdecl alias "SQLiteningLibrary" ( byval host as any ptr, byval table as any ptr ) as int32 export
+    return slLibrary( host, table )
+end function

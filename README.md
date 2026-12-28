@@ -6,8 +6,8 @@ database and on a server shared by many users. This is a new implementation, wri
 
 **Status: in development.** The `sl*` calls work on local databases and through the new server, on
 Windows and on Linux x86-64. Connections over a network are encrypted and need a login.
-Unmodified PowerBASIC programs can use the server with their old DLLs, if it is told to allow them. The
-server runs as a Windows service; the Linux service has not been tested yet. The design and the plan are in
+Unmodified PowerBASIC programs can use the server with their old DLLs, if it is told to allow them. Procs and
+exits work, written in tiko. The server runs as a Windows service; the Linux service has not been tested yet. The design and the plan are in
 [docs/DESIGN.md](docs/DESIGN.md).
 
 ```
@@ -37,6 +37,8 @@ slConnect( "localhost" )
 slOpen( "orders.db3", "C" )
 ```
 
+- [docs/API.md](docs/API.md) lists every call, and how to write Procs and exits.
+- [docs/MIGRATING.md](docs/MIGRATING.md) leads from SQLitening 1.70 to this version.
 - [docs/SERVER.md](docs/SERVER.md) explains how to install a server, with certificate, users and service.
 - `sqlitening serve --help` lists its options. `slPutFile` needs a rule: `--file notes.txt=*`.
 - [examples](examples) has the original's four examples. From this folder: `tiko examples/ExampleC.tiko`

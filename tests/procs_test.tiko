@@ -1,0 +1,277 @@
+#import "std/testing"
+#import "std/fs"
+#import "std/process"
+#import "sqlitening/sqlitening"
+#import "sqlitening/server"
+using sqlitening
+'' Procs and exits, with the library testlibrary.tiko, which is compiled here first. For that the
+'' variable TIKO of the environment names the compiler, unless it is on the PATH.
+
+#ifdef TIKO_OS_WINDOWS
+const ENDING = ".dll"
+#else
+const ENDING = ".so"
+#endif
+
+dim shared as server.Settings settings
+dim shared as string folder, failure, logText, builtLibrary
+dim shared as any ptr serving, logMutex
+logMutex = mutexcreate( )
+
+private sub KeepLog( byref t as const string )
+    mutexlock( logMutex )
+    logText &= t & chr( 10 )
+    mutexunlock( logMutex )
+end sub
+
+private function CountInLog( byref what as const string ) as int32
+    mutexlock( logMutex )
+    dim as string rest = logText
+    mutexunlock( logMutex )
+    dim as int32 n = 0
+    dim as integer at = instr( rest, what )
+    do while at > 0
+        n += 1
+        at = instr( at + 1, rest, what )
+    loop
+    return n
+end function
+
+private sub RunIt( byval unused as any ptr )
+    dim as server.BoolResult r = server.Run( settings )
+    if r.IsOk( ) = false then failure = r.Failure( ).Text( )
+end sub
+
+'' Beside the test program, under the name that local mode looks for. "" when there is no compiler.
+private function TestLibrary( ) as string
+    if len( builtLibrary ) > 0 then return builtLibrary
+    dim as string compiler = environ( "TIKO" )
+    if len( compiler ) = 0 then compiler = "tiko"
+    dim as string target = fs.PathJoin( fs.PathParent( fs.ExecutablePath( ).Value( ) ), "SQLiteningProcsT" & ENDING )
+    dim as process.Command c = process.Command( compiler )
+    discard c.Arg( "tests/testlibrary.tiko" ).Arg( "-x" ).Arg( target )
+    dim as process.ProcResultOutput r = process.Capture( c )
+    if r.IsOk( ) = false then return ""
+    dim as process.ProcessOutput o = r.Value( )
+    if o.Status.Success( ) = false then print o.StdoutText( ) & o.StderrText( )
+    testing.Expect( o.Status.Success( ) )
+    builtLibrary = target
+    return builtLibrary
+end function
+
+'' With the library as T.
+private sub StartServer( )
+    folder = fs.CanonicalPath( fs.CreateTempDir( "slprocs" ).Value( ) ).Value( )
+    settings.DataFolder = folder & "/data"
+    settings.Port = 0
+    settings.Log = @KeepLog
+    settings.CreateDatabases = true
+    redim settings.ProcLibraries( 0 to 0 )
+    settings.ProcLibraries( 0 ).Letter = "T"
+    settings.ProcLibraries( 0 ).Path = TestLibrary( )
+    failure = "" : logText = ""
+    serving = threadcreate( @RunIt, nullptr, 1000000 )
+    testing.Require( server.WaitUntilReady( ) )
+    slSetProcessMods( "E0" )
+end sub
+
+private sub StopServer( )
+    slDisconnect( )
+    server.Stop( )
+    threadwait( serving )
+    testing.ExpectEq( failure, "" )
+    testing.Expect( fs.RemoveDirAll( folder ).IsOk( ) )
+    slSetProcessMods( "e" )
+    dim as server.Settings fresh
+    settings = fresh
+end sub
+
+private function Connect( ) as int32
+    return slConnect( "localhost", server.Port( ) )
+end function
+
+'' What must be the same in local mode and at a server.
+private sub CheckProcs( )
+    dim as int32 a = 1, b = -2
+    dim as string c = "one" & chr( 0, 255 ), d = string( 300000, "x" )
+    testing.RequireEq( slRunProc( "TEcho", a, b, c, d ), 0 )
+    testing.ExpectEq( a, -2 )
+    testing.ExpectEq( b, 1 )
+    testing.Expect( cbool( c = string( 300000, "x" ) ) )
+    testing.Expect( cbool( d = "one" & chr( 0, 255 ) ) )
+    testing.ExpectEq( slRunProc( "techo", a, b, c, d ), 0 )
+    c = "" : d = ""
+    testing.ExpectEq( slRunProc( "TEcho", a, b, c, d ), 0 )
+    testing.ExpectEq( len( c ), 0 )
+
+    '' The caller's database, inside its transaction, which stays open.
+    testing.RequireEq( slOpen( "p.db3", "C" ), 0 )
+    testing.RequireEq( slExe( "create table P( x ); insert into P values( 5 ); begin; insert into P values( 6 )" ), 0 )
+    c = "select sum( x ) from P"
+    testing.ExpectEq( slRunProc( "TOnCaller", a, b, c, d ), 0 )
+    testing.ExpectEq( d, "11" )
+    testing.ExpectEq( slExe( "rollback" ), 0 )
+    testing.ExpectEq( slSelStr( "select sum( x ) from P" ), "5" )
+    '' Changing a table there does not upset the statements kept here.
+    c = "alter table P add y default 9"
+    testing.ExpectEq( slRunProc( "TOnCaller", a, b, c, d ), 0 )
+    testing.ExpectEq( slSelStr( "select * from P" ), "5" & slBS & "9" )
+
+    '' An error is a number and a text; it never ends the program.
+    c = "nonsense"
+    testing.ExpectEq( slRunProc( "TOnCaller", a, b, c, d ), 1 )
+    testing.Expect( cbool( instr( d, "syntax error" ) > 0 ) )
+    testing.ExpectEq( slRunProc( "TFailing", a, b, c, d ), -21 )
+    testing.ExpectEq( slGetErrorNumber( ), -21 )
+    testing.Expect( cbool( left( c, 4 ) = "-7 =" ) )
+
+    '' What is not there.
+    a = 7
+    testing.ExpectEq( slRunProc( "TNoSuchProc", a, b, c, d ), -19 )
+    testing.ExpectEq( a, 7 )
+    testing.ExpectEq( slRunProc( "QEcho", a, b, c, d ), -19 )
+    testing.ExpectEq( slRunProc( "", a, b, c, d ), -19 )
+    testing.ExpectEq( slRunProc( "T", a, b, c, d, "L" ), 0 )
+    testing.ExpectEq( slRunProc( "Q", a, b, c, d, "L" ), -19 )
+    testing.ExpectEq( slRunProc( "T", a, b, c, d, "U" ), 0 )
+    testing.ExpectEq( slRunProc( "TEcho", a, b, c, d, "u" ), 0 )
+    slClose( )
+end sub
+
+test "a Proc in local mode"
+    if len( TestLibrary( ) ) = 0 then testing.Skip( "no compiler: set TIKO to its path" )
+    slSetProcessMods( "E0" )
+    dim as string before = curdir( ), here = fs.CreateTempDir( "slprocs" ).Value( )
+    chdir here
+    CheckProcs( )
+    '' A file of its own is where the program is, and is closed again.
+    dim as int32 a, b
+    dim as string c = "own.db3", d
+    testing.ExpectEq( slRunProc( "TOwnFile", a, b, c, d ), 0 )
+    testing.ExpectEq( a, 1 )
+    testing.Expect( fs.Exists( "own.db3" ) )
+    chdir before
+    testing.Expect( fs.RemoveDirAll( here ).IsOk( ) )
+    slSetProcessMods( "e" )
+end test
+
+test "a Proc at the server"
+    if len( TestLibrary( ) ) = 0 then testing.Skip( "no compiler: set TIKO to its path" )
+    StartServer( )
+    testing.RequireEq( Connect( ), 0 )
+    CheckProcs( )
+    '' Its own file is in the data folder; the number is this connection's.
+    dim as int32 a, b
+    dim as string c = "own.db3", d
+    testing.ExpectEq( slRunProc( "TOwnFile", a, b, c, d ), 0 )
+    testing.Expect( fs.Exists( folder & "/data/own.db3" ) )
+    testing.RequireEq( slOpen( "own.db3" ), 0 )
+    c = "select n from N"
+    testing.ExpectEq( slRunProc( "TOnCaller", a, b, c, d ), 0 )
+    testing.Expect( cbool( a > 0 ) )
+    StopServer( )
+end test
+
+test "passwords of Procs, and readers may not run any"
+    if len( TestLibrary( ) ) = 0 then testing.Skip( "no compiler: set TIKO to its path" )
+    redim settings.ProcRules( 0 to 1 )
+    settings.ProcRules( 0 ).Name = "TEcho" : settings.ProcRules( 0 ).Passwords = "one,two"
+    settings.ProcRules( 1 ).Name = "TFailing" : settings.ProcRules( 1 ).Passwords = "!"
+    StartServer( )
+    testing.RequireEq( Connect( ), 0 )
+    dim as int32 a, b
+    dim as string c, d
+    testing.ExpectEq( slRunProc( "TEcho", a, b, c, d ), -8 )
+    testing.ExpectEq( slRunProc( "techo" & slBS & "three", a, b, c, d ), -8 )
+    testing.ExpectEq( slRunProc( "TEcho" & slBS & "two", a, b, c, d ), 0 )
+    testing.ExpectEq( slRunProc( "TFailing" & slBS & "!", a, b, c, d ), -8 )
+    StopServer( )
+end test
+
+dim shared as int32 otherResult
+
+private sub WriteWhileHeld( byval unused as any ptr )
+    discard Connect( )
+    discard slOpen( "h.db3" )
+    otherResult = slExe( "insert into H values( 2 )" )
+end sub
+
+test "a Proc waits for another's lock, and others wait for it"
+    if len( TestLibrary( ) ) = 0 then testing.Skip( "no compiler: set TIKO to its path" )
+    StartServer( )
+    testing.RequireEq( Connect( ), 0 )
+    testing.RequireEq( slOpen( "h.db3", "C" ), 0 )
+    testing.RequireEq( slExe( "create table H( x )" ), 0 )
+    otherResult = -1
+    dim as any ptr t = threadcreate( @WriteWhileHeld, nullptr, 1000000 )
+    dim as int32 a = 300, b
+    dim as string c, d
+    testing.ExpectEq( slRunProc( "THoldIt", a, b, c, d ), 0 )
+    threadwait( t )
+    testing.ExpectEq( otherResult, 0 )
+    '' Afterwards the database is as strict as before.
+    testing.ExpectEq( slExe( "attach 'x.db3' as x" ), -15 )
+    StopServer( )
+end test
+
+private sub ConnectOther( byval unused as any ptr )
+    otherResult = Connect( )
+end sub
+
+private sub StayConnected( byval unused as any ptr )
+    otherResult = Connect( )
+    sleep 700, 1
+end sub
+
+test "exits"
+    if len( TestLibrary( ) ) = 0 then testing.Skip( "no compiler: set TIKO to its path" )
+    settings.ExitLibrary = TestLibrary( )
+    StartServer( )
+    testing.ExpectEq( CountInLog( "exit start" ), 1 )
+    testing.RequireEq( Connect( ), 0 )
+    testing.ExpectEq( slOpen( "a.db3" & slBS & "pw", "C" ), 0 )
+    testing.ExpectEq( slOpen( "marked.db3", "C" ), 0 )
+    testing.ExpectEq( slSelStr( "select count(*) from Mark" ), "0" )
+    testing.ExpectEq( slOpen( "secret.db3", "C" ), -8 )
+    testing.ExpectFalse( fs.Exists( folder & "/data/secret.db3" ) )
+    testing.ExpectEq( slOpen( "never.db3", "C" ), 77 )
+    testing.ExpectEq( slAttach( "a.db3", "A" ), 0 )
+    dim as string c, d
+    testing.ExpectEq( slGetFile( "a.db3", c ), 0 )
+    dim as int32 a, b
+    testing.ExpectEq( slRunProc( "TEcho", a, b, c, d ), 0 )
+    testing.ExpectEq( CountInLog( "exit access 4 a.db3 pw" ), 1 )
+    testing.ExpectEq( CountInLog( "exit open a.db3" ), 1 )
+    testing.ExpectEq( CountInLog( "exit access 8 a.db3" ), 1 )
+    testing.ExpectEq( CountInLog( "exit access 1 a.db3  reads" ), 1 )
+    testing.ExpectEq( CountInLog( "exit access 16 TEcho" ), 1 )
+    '' The third connection is refused, and ends with a disconnect exit all the same.
+    dim as any ptr t = threadcreate( @StayConnected, nullptr, 1000000 )
+    sleep 300, 1
+    testing.ExpectEq( otherResult, 0 )
+    dim as any ptr u = threadcreate( @ConnectOther, nullptr, 1000000 )
+    threadwait( u )
+    testing.ExpectEq( otherResult, -8 )
+    threadwait( t )
+    StopServer( )
+    testing.ExpectEq( CountInLog( "exit connect 127.0.0.1 []" ), 3 )
+    testing.ExpectEq( CountInLog( "exit disconnect" ), 3 )
+    testing.ExpectEq( CountInLog( "exit stop" ), 1 )
+end test
+
+test "a library that can not be used stops the server from starting"
+    settings.DataFolder = fs.CreateTempDir( "slprocs" ).Value( )
+    settings.Port = 0
+    settings.ExitLibrary = "no-such-file" & ENDING
+    failure = ""
+    RunIt( nullptr )
+    testing.Expect( cbool( instr( failure, "there is no such file" ) > 0 ) )
+    '' Not a library at all.
+    settings.ExitLibrary = settings.DataFolder & "/text" & ENDING
+    testing.Require( fs.WriteAllText( settings.ExitLibrary, "text" ).IsOk( ) )
+    RunIt( nullptr )
+    testing.Expect( cbool( instr( failure, "can not be used" ) > 0 ) )
+    discard fs.RemoveDirAll( settings.DataFolder )
+    dim as server.Settings fresh
+    settings = fresh
+end test

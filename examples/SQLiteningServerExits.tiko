@@ -1,0 +1,64 @@
+#cmdline "-dll -mt"
+#import "sqlitening/sqlitening"
+using sqlitening
+'' The sample exits of SQLitening 1.70. Compile this like SQLiteningProcsA.tiko, and name it in
+'' the server's settings file:
+''
+''     [exits]
+''     library = "SQLiteningServerExits.dll"
+''
+'' Exits run on many threads, so what they share needs a mutex.
+
+const MOST_CONNECTIONS = 100
+
+dim shared as any ptr mutex
+dim shared as int32 connections
+mutex = mutexcreate( )
+
+function Connected( byref c as const slConnection ) as int32
+    mutexlock( mutex )
+    connections += 1
+    dim as boolean tooMany = cbool( connections > MOST_CONNECTIONS )
+    mutexunlock( mutex )
+    slServerLog( "Exit: connection " & c.Number & " from " & c.Address & ", user " & c.User )
+    return iif( tooMany, SQLitening_AccessDenied, 0 )
+end function
+
+'' Comes after every Connected, also when that refused.
+sub Disconnected( byref c as const slConnection )
+    mutexlock( mutex )
+    connections -= 1
+    mutexunlock( mutex )
+    slServerLog( "Exit: connection " & c.Number & " has ended" )
+end sub
+
+function MayUse( byref c as const slConnection, byval kind as int32, byref nm as const string, byref password as const string, _
+                 byval readOnly as boolean ) as int32
+    slServerLog( "Exit: connection " & c.Number & " asks for " & nm & ", type " & kind )
+    return 0
+end function
+
+function Opened( byref c as const slConnection, byval db as uinteger, byref nm as const string, byref password as const string ) as int32
+    slServerLog( "Exit: connection " & c.Number & " has opened " & nm )
+    return 0
+end function
+
+function Starting( ) as int32
+    slServerLog( "Exit: the server starts" )
+    return 0
+end function
+
+sub Stopping( )
+    slServerLog( "Exit: the server has stopped" )
+end sub
+
+slOnConnect( @Connected )
+slOnDisconnect( @Disconnected )
+slOnAccess( @MayUse )
+slOnOpen( @Opened )
+slOnStart( @Starting )
+slOnStop( @Stopping )
+
+function SQLiteningLibrary cdecl alias "SQLiteningLibrary" ( byval host as any ptr, byval table as any ptr ) as int32 export
+    return slLibrary( host, table )
+end function

@@ -21,6 +21,7 @@ using slerror
 '' A Database and its Statements belong to one thread at a time. Only Interrupt( ) may be called
 '' from another one. Neither can be copied or moved.
 ''
+''   api.tiko         SqliteApi: SQLite's functions as a table, which a library gets from its host
 ''   database.tiko    Database: opening, running SQL, attaching, copying
 ''   statement.tiko   Statement, and the cache of prepared ones
 ''   rows.tiko        ChunkWriter and ChunkReader: rows as bytes, for the network
@@ -39,14 +40,14 @@ function Done( byval value as boolean = true ) as BoolResult
 end function
 
 public function SqliteVersion( ) as string
-    return *sqlite3_libversion( )
+    return *api.sqlite3_libversion( )
 end function
 
 '' From 1 up, and not to be guessed.
 public function RandomId( ) as int64
     dim as int64 r
     do
-        sqlite3_randomness( sizeof( r ), @r )
+        api.sqlite3_randomness( sizeof( r ), @r )
         r and= &h7FFFFFFFFFFFFFFFll
     loop while r = 0
     return r

@@ -1,0 +1,32 @@
+#cmdline "-dll -mt"
+#import "sqlitening/sqlitening"
+using sqlitening
+'' The second sample library of SQLitening 1.70. SQLiteningProcsA.tiko says how to use one.
+
+'' Reads through the database that the caller has open, so that much data can come back in one call.
+function Entry1( byval db as uinteger, byval connection as int64, byref parm1 as int32, byref parm2 as int32, _
+                 byref parm3 as string, byref parm4 as string ) as int32
+    if db = 0 then return 0
+    dim as int32 number = slOpen( str( db ) )
+    if number <> 0 then return number
+    parm3 = slSelStr( "Select RowID, Product from Parts" )
+    parm4 = slSelStr( "Select * from T.T1" )
+    return 0
+end function
+
+'' The same, but opens the databases itself: a relative name is in the server's data folder.
+function Entry2( byval db as uinteger, byval connection as int64, byref parm1 as int32, byref parm2 as int32, _
+                 byref parm3 as string, byref parm4 as string ) as int32
+    if slOpen( "sample.db3" ) <> 0 orelse slAttach( "Test.Sld", "T" ) <> 0 then return slGetErrorNumber( )
+    parm3 = slSelStr( "Select RowID, Product from Parts" )
+    parm4 = slSelStr( "Select * from T.T1" )
+    slClose( )
+    return 0
+end function
+
+slAddProc( "Entry1", @Entry1 )
+slAddProc( "Entry2", @Entry2 )
+
+function SQLiteningLibrary cdecl alias "SQLiteningLibrary" ( byval host as any ptr, byval table as any ptr ) as int32 export
+    return slLibrary( host, table )
+end function

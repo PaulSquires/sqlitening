@@ -15,5 +15,9 @@
 312	exe|detach zz	1 [1 1 = no such database: zz]
 # SQLite never waits at the server: the server does.
 362	str|pragma busy_timeout	0 [0 0 = No error]
+# The libraries are the server's.
+425	runproc|AStoreOrder	-19 [-19 -19 = Invalid string or request. This server has no library of Procs called A.]
+426	runproc|ZNothing	-19 [-19 -19 = Invalid string or request. This server has no library of Procs called Z.]
+# This one tells about the server, and SQLite does not wait there.
 428	status|3	1,1,1,0,0,1,1 [0 0 = No error]
 431	str|pragma busy_timeout	0 [0 0 = No error]

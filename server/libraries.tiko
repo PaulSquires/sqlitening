@@ -1,0 +1,166 @@
+#module "server"
+#import "std/async"
+#import "std/outcome"
+#import "sqlitening/engine"
+#import "sqlitening/procs"
+#import "sqlitening/slerror"
+#import "sqlitening/wire"
+using outcome
+using slerror
+'' Procs and exits: libraries that the settings name, running in this program.
+
+dim shared as procs.Library ptr exitLibrary     '' nullptr without exits; the same until the server stops
+
+'' Loads what is named in the settings, so that a mistake shows at the start and not at the first use.
+function LoadLibraries( byref s as Settings ) as BoolResult
+    for i as int32 = lbound( s.ProcLibraries ) to ubound( s.ProcLibraries )
+        dim as string letter = ucase( s.ProcLibraries( i ).Letter )
+        if len( letter ) <> 1 orelse instr( "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", letter ) = 0 then
+            return Refuse( SlFailure( SL_INVALID_STRING_OR_REQUEST, "The name of a library of Procs is one letter, not " & letter ) )
+        end if
+        dim as procs.LibraryResult l = procs.Load( s.ProcLibraries( i ).Path )
+        if l.IsOk( ) = false then return Refuse( l.Failure( ) )
+        s.ProcLibraries( i ).Letter = letter
+        s.ProcLibraries( i ).Loaded = l.Value( )
+    next
+    return Done( )
+end function
+
+function LoadExits( byref s as Settings ) as BoolResult
+    exitLibrary = nullptr
+    if len( s.ExitLibrary ) = 0 then return Done( )
+    dim as procs.LibraryResult l = procs.Load( s.ExitLibrary )
+    if l.IsOk( ) = false then return Refuse( l.Failure( ) )
+    if l.Value( )->HasExits( ) = false then return Refuse( SlFailure( SL_INVALID_STRING_OR_REQUEST, "The library " & s.ExitLibrary & " has no exits" ) )
+    exitLibrary = l.Value( )
+    return Done( )
+end function
+
+'' -------------------------------------------------------------- exits
+
+'' Calls an exit: 0 when there is none. Not on an event loop, because it may take its time.
+function CallExit( byval c as Conn ptr, byval kind as procs.ExitKind, byval asks as int32 = 0, byref nm as const string = "", _
+                   byref pw as const string = "", byval readOnly as boolean = false, byval db as uinteger = 0 ) as int32
+    if exitLibrary = nullptr then return 0
+    dim as string user, computer, address, account, n = nm, p = pw
+    dim as procs.ExitCall x
+    x.Kind = kind
+    x.Kind2 = asks
+    if c <> nullptr then
+        user = c->user : computer = c->computer : address = c->address : account = c->account
+        x.Connection = c->number
+        x.User = strptr( user ) : x.Computer = strptr( computer ) : x.Address = strptr( address ) : x.Account = strptr( account )
+    end if
+    if kind = procs.EXIT_ACCESS orelse kind = procs.EXIT_OPEN then
+        x.Name = strptr( n ) : x.Password = strptr( p )
+        x.ReadOnly = iif( readOnly, 1, 0 )
+        x.Db = db
+    end if
+    return exitLibrary->RunExit( x )
+end function
+
+'' May the client do this, says the access exit.
+function AskAccess( byval c as Conn ptr, byval asks as procs.AccessType, byref nm as const string, byref pw as const string, _
+                    byval readOnly as boolean = false ) as BoolResult
+    dim as int32 number = CallExit( c, procs.EXIT_ACCESS, asks, nm, pw, readOnly )
+    if number <> 0 then return Refuse( SlFailure( number ) )
+    return Done( )
+end function
+
+'' For a database that was just opened, which the exit may refuse.
+function AfterOpen( byval c as Conn ptr, byref db as engine.Database, byref nm as const string, byref pw as const string, byval readOnly as boolean ) as BoolResult
+    if exitLibrary = nullptr then return Done( )
+    db.Lend( engine.DEFAULT_BUSY_MS )
+    dim as int32 number = CallExit( c, procs.EXIT_OPEN, 0, nm, pw, readOnly, cast( uinteger, db.Handle( ) ) )
+    db.TakeBack( engine.OPEN_NO_ATTACH or engine.OPEN_NEVER_WAIT )
+    if number <> 0 then return Refuse( SlFailure( number ) )
+    return Done( )
+end function
+
+function ConnectExitJob( byval c as Conn ptr ) as int32
+    return CallExit( c, procs.EXIT_CONNECT )
+end function
+
+function DisconnectExitJob( byval c as Conn ptr ) as int32
+    return CallExit( c, procs.EXIT_DISCONNECT )
+end function
+
+'' Once a client is known, before it may do anything.
+async function MayConnect( byval c as Conn ptr ) as boolean
+    if exitLibrary = nullptr then return true
+    c->exitCalled = true
+    dim as int32 number = await async.Offload( of int32, Conn ptr )( @ConnectExitJob, c )
+    if number = 0 then return true
+    if config.LogConnections then LogLine( "Connection " & c->number & " from " & c->address & " was refused by the connect exit: " & number )
+    return false
+end function
+
+'' -------------------------------------------------------------- Procs
+
+'' The library of this letter, and may this password run the entry?
+function FindProc( byref letter as const string, byref entry as const string, byref pw as const string, byref l as procs.Library ptr ) as int32
+    mutexlock( rulesMutex )
+    defer mutexunlock( rulesMutex )
+    l = nullptr
+    for i as int32 = lbound( config.ProcLibraries ) to ubound( config.ProcLibraries )
+        if config.ProcLibraries( i ).Letter = ucase( letter ) then l = config.ProcLibraries( i ).Loaded
+    next
+    if l = nullptr then return SL_INVALID_STRING_OR_REQUEST
+    for i as int32 = lbound( config.ProcRules ) to ubound( config.ProcRules )
+        if SameName( config.ProcRules( i ).Name, letter & entry ) = false then continue for
+        dim as string list = config.ProcRules( i ).Passwords
+        if IsListed( list, "!" ) then return SL_ACCESS_DENIED
+        if IsListed( list, "*" ) orelse IsListed( list, trim( pw ) ) then return 0
+        return SL_ACCESS_DENIED
+    next
+    return 0
+end function
+
+'' Runs one. 'number' is what it gave; a failure means that it did not run.
+function RunProcFor( byval c as Conn ptr, byval d as ServerDb ptr, byref asked as const string, byref parm1 as int32, byref parm2 as int32, _
+                     byref parm3 as string, byref parm4 as string, byref number as int32 ) as BoolResult
+    dim as string whole = Part( asked, chr( 8 ), 1 ), pw = Part( asked, chr( 8 ), 2 )
+    dim as string entry = mid( whole, 2 )
+    dim as procs.Library ptr l
+    number = 0
+    '' It gets SQLite's own handle and may do anything, so not for a reader.
+    if c->role = ROLE_READER then return Refuse( SlFailure( SL_ACCESS_DENIED ) )
+    dim as int32 rc = FindProc( left( whole, 1 ), entry, pw, l )
+    if rc = SL_INVALID_STRING_OR_REQUEST then
+        return Refuse( SlFailure( rc, "Invalid string or request. This server has no library of Procs called " & left( whole, 1 ) & "." ) )
+    end if
+    if rc <> 0 then return Refuse( SlFailure( rc ) )
+    if len( entry ) = 0 then return Done( )             '' 1.70: only load the library, or unload it
+    dim as BoolResult may = AskAccess( c, procs.ACCESS_RUN_PROC, whole, pw )
+    if may.IsOk( ) = false then return may
+    dim as uinteger db = 0
+    dim as engine.Database ptr lent = nullptr
+    if d <> nullptr then
+        ReadAllSets( c )
+        lent = iif( d->owner <> nullptr, @d->owner->db, @d->db )
+        db = cast( uinteger, lent->Handle( ) )
+        lent->Lend( d->busyMs )
+    end if
+    dim as boolean found
+    number = l->Run( entry, db, c->number, parm1, parm2, parm3, parm4, found )
+    if lent <> nullptr then lent->TakeBack( engine.OPEN_NO_ATTACH or engine.OPEN_NEVER_WAIT )
+    if found = false then return Refuse( SlFailure( SL_INVALID_STRING_OR_REQUEST, "Invalid string or request. The library " & left( whole, 1 ) & " has no Proc " & entry & "." ) )
+    return Done( )
+end function
+
+function DoRunProc( byval c as Conn ptr, byref q as wire.Unpacker, byref a as wire.Packer ) as BoolResult
+    dim as int64 id = q.Number( )
+    dim as string asked = q.Text( )
+    dim as int32 parm1 = q.Number( ), parm2 = q.Number( ), number
+    dim as string parm3 = q.Text( ), parm4 = q.Text( )
+    if q.IsWhole( ) = false then return Refuse( SlFailure( SL_INVALID_STRING_OR_REQUEST ) )
+    dim as ServerDb ptr d = nullptr
+    if id <> 0 then
+        d = DbOf( c, id )
+        if d = nullptr then return Refuse( SlFailure( SL_NO_OPEN_DATABASE ) )
+    end if
+    dim as BoolResult r = RunProcFor( c, d, asked, parm1, parm2, parm3, parm4, number )
+    if r.IsOk( ) = false then return r
+    a.Number( number ) : a.Number( parm1 ) : a.Number( parm2 ) : a.Text( parm3 ) : a.Text( parm4 )
+    return Done( )
+end function

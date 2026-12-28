@@ -28,7 +28,7 @@ type Cache
 end type
 
 sub PreparedFree( byval p as Prepared ptr )
-    discard sqlite3_finalize( p->h )
+    discard api.sqlite3_finalize( p->h )
     delete p
 end sub
 
@@ -158,7 +158,7 @@ function Statement.Prepare_( byval conn as any ptr, byref sql as const string ) 
     c->users += 1
     this.m_conn = c
     this.m_p = p
-    this.m_columns = iif( p->h = nullptr, 0, sqlite3_column_count( p->h ) )
+    this.m_columns = iif( p->h = nullptr, 0, api.sqlite3_column_count( p->h ) )
     return Done( )
 end function
 
@@ -196,14 +196,14 @@ end function
 
 const function Statement.IsReadOnly( ) as boolean
     if this.IsEmpty( ) then return true
-    return cbool( sqlite3_stmt_readonly( this.m_p->h ) <> 0 )
+    return cbool( api.sqlite3_stmt_readonly( this.m_p->h ) <> 0 )
 end function
 
 function Statement.NextRow( ) as BoolResult
     if this.m_p = nullptr then return Refuse( SL_NO_OPEN_DATABASE )
     if this.m_p->h = nullptr then return Done( false )      '' the SQL was empty
-    dim as int32 rc = sqlite3_step( this.m_p->h )
-    this.m_columns = sqlite3_column_count( this.m_p->h )
+    dim as int32 rc = api.sqlite3_step( this.m_p->h )
+    this.m_columns = api.sqlite3_column_count( this.m_p->h )
     if rc = SQLITE_ROW then return Done( true )
     if rc = SQLITE_DONE then return Done( false )
     return ConnRefuse( *this.m_conn, rc )
@@ -211,8 +211,8 @@ end function
 
 sub Statement.Reset( )
     if this.m_p = nullptr orelse this.m_p->h = nullptr then exit sub
-    discard sqlite3_reset( this.m_p->h )
-    discard sqlite3_clear_bindings( this.m_p->h )
+    discard api.sqlite3_reset( this.m_p->h )
+    discard api.sqlite3_clear_bindings( this.m_p->h )
 end sub
 
 '' All 64 bits of "9007199254740993", and 1000 for "1e3".
@@ -234,12 +234,12 @@ function Statement.Bind( byref dats as const string, byref at as integer, byval 
         '' Never a null pointer, which would make an empty value null: a zero byte ends every string.
         dim as const zstring ptr p = strptr( dats ) + v.First
         select case v.Kind
-        case codec.BIND_TEXT    : rc = sqlite3_bind_text( this.m_p->h, n, p, cb, copyIt )
-        case codec.BIND_INT32   : rc = sqlite3_bind_int( this.m_p->h, n, clng( val( mid( dats, v.First + 1, cb ) ) ) )
-        case codec.BIND_INT64   : rc = sqlite3_bind_int64( this.m_p->h, n, WholeNumber( mid( dats, v.First + 1, cb ) ) )
-        case codec.BIND_FLOAT64 : rc = sqlite3_bind_double( this.m_p->h, n, val( mid( dats, v.First + 1, cb ) ) )
-        case codec.BIND_NULL    : rc = sqlite3_bind_null( this.m_p->h, n )
-        case else               : rc = sqlite3_bind_blob( this.m_p->h, n, p, cb, copyIt )
+        case codec.BIND_TEXT    : rc = api.sqlite3_bind_text( this.m_p->h, n, p, cb, copyIt )
+        case codec.BIND_INT32   : rc = api.sqlite3_bind_int( this.m_p->h, n, clng( val( mid( dats, v.First + 1, cb ) ) ) )
+        case codec.BIND_INT64   : rc = api.sqlite3_bind_int64( this.m_p->h, n, WholeNumber( mid( dats, v.First + 1, cb ) ) )
+        case codec.BIND_FLOAT64 : rc = api.sqlite3_bind_double( this.m_p->h, n, val( mid( dats, v.First + 1, cb ) ) )
+        case codec.BIND_NULL    : rc = api.sqlite3_bind_null( this.m_p->h, n )
+        case else               : rc = api.sqlite3_bind_blob( this.m_p->h, n, p, cb, copyIt )
         end select
         if rc <> SQLITE_OK then return ConnRefuse( *this.m_conn, rc )
     loop
@@ -253,12 +253,12 @@ end function
 
 const function Statement.ColumnName( byval column as int32 ) as string
     if column < 0 orelse column >= this.m_columns then return ""
-    return *sqlite3_column_name( this.m_p->h, column )
+    return *api.sqlite3_column_name( this.m_p->h, column )
 end function
 
 const function Statement.Kind( byval column as int32 ) as ColumnKind
     if column < 0 orelse column >= this.m_columns then return COLUMN_NULL
-    return cast( ColumnKind, sqlite3_column_type( this.m_p->h, column ) )
+    return cast( ColumnKind, api.sqlite3_column_type( this.m_p->h, column ) )
 end function
 
 const function Statement.IsNull( byval column as int32 ) as boolean
@@ -269,12 +269,12 @@ const function Statement.Bytes_( byval column as int32, byref n as integer ) as 
     n = 0
     if column < 0 orelse column >= this.m_columns then return nullptr
     dim as const ubyte ptr p
-    select case sqlite3_column_type( this.m_p->h, column )
+    select case api.sqlite3_column_type( this.m_p->h, column )
     case SQLITE_NULL : return nullptr
-    case SQLITE_BLOB : p = sqlite3_column_blob( this.m_p->h, column )
-    case else        : p = cast( const ubyte ptr, sqlite3_column_text( this.m_p->h, column ) )
+    case SQLITE_BLOB : p = api.sqlite3_column_blob( this.m_p->h, column )
+    case else        : p = cast( const ubyte ptr, api.sqlite3_column_text( this.m_p->h, column ) )
     end select
-    n = sqlite3_column_bytes( this.m_p->h, column )
+    n = api.sqlite3_column_bytes( this.m_p->h, column )
     if p = nullptr then p = cast( const ubyte ptr, @"" )       '' an empty blob is not null
     return p
 end function
@@ -290,12 +290,12 @@ end function
 
 const function Statement.Int64Value( byval column as int32 ) as int64
     if column < 0 orelse column >= this.m_columns then return 0
-    return sqlite3_column_int64( this.m_p->h, column )
+    return api.sqlite3_column_int64( this.m_p->h, column )
 end function
 
 const function Statement.Float64Value( byval column as int32 ) as float64
     if column < 0 orelse column >= this.m_columns then return 0
-    return sqlite3_column_double( this.m_p->h, column )
+    return api.sqlite3_column_double( this.m_p->h, column )
 end function
 
 sub Database.SetCacheSize( byval n as int32 )

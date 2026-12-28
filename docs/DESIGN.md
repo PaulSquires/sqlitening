@@ -1,8 +1,8 @@
 # SQLitening for tiko: design and implementation plan
 
-Status: **phases 0 to 5 built, 2026-12-28: the `sl*` calls work in local mode and through the new server,
-with encryption and accounts, and as a Windows service. Unmodified programs can use it with the 1.70 DLLs.
-The Linux service is untested (section 9, phase 4).**
+Status: **phases 0 to 6 built, 2026-12-28: the `sl*` calls work in local mode and through the new server,
+with encryption and accounts, Procs and exits, and as a Windows service. Unmodified programs can use it with
+the 1.70 DLLs. Before version 1.0 the Linux service and the guides need a test on clean machines (section 9).**
 
 Section 2 records those decisions. The rest of the document follows them.
 
@@ -297,7 +297,9 @@ The server never uses these paths. It always handles errors itself.
 | `slerror` | The one failure type of these modules: a number and its text |
 | `wire` | Protocol messages and framing, shared by client and server |
 | `client` | Connecting, TLS, login, requests |
-| `server` | Listeners, sessions, locks, permissions, procs, admin, logging |
+| `server` | Listeners, sessions, locks, permissions, admin, logging |
+| `procs` | Loading libraries with Procs and exits, and the tables they exchange with their host |
+| `migrate` | `check-db` and `convert-text` |
 
 Local and remote mode sit behind one `Session` interface. The `sl*` layer does not know which it is
 using. The server runs the same `engine` as local mode, so the two cannot drift apart.
@@ -447,12 +449,18 @@ served in order. A connection's locks are released when it ends, for any reason.
 
 ### 5.8 Procs and exits
 
-- `slRunProc` calls a 64-bit library (`.dll` or `.so`) with a small C interface. A tiko helper module
-  hides the details. Existing PowerBASIC proc and exit DLLs must be ported.
+- `slRunProc` calls a 64-bit library (`.dll` or `.so`), written in tiko. PowerBASIC Proc and exit DLLs must be
+  ported. [API.md](API.md#procs) describes how a library looks.
 - The naming stays: one letter for the library, then the entry name.
 - Exits stay: connect, disconnect, access, open, start, stop.
 - Libraries must be listed in the settings file. They run inside the server, so a crash in one stops
-  it. The guide will say this plainly.
+  it. The guide says this plainly.
+- A library exports one function, which exchanges two tables of functions with its host. tiko exports only what is
+  in a library's main file [ran], so every library has the same three lines for it.
+- A library uses the host's SQLite through such a table (`engine/api.tiko`). Two copies of SQLite in one process
+  would lose each other's locks on Linux.
+- Libraries are never unloaded, because SQL functions they added may still be in use.
+- While a Proc has a client's database, SQLite itself waits for locks there, on a worker thread.
 
 ### 5.9 Settings
 
@@ -489,6 +497,15 @@ enabled = false
 address = "127.0.0.1"
 port = 51234
 allow = [ ]                 # such as [ "192.168.1.7", "10.0.0.0/24" ]; this computer always may
+
+[procs]                     # libraries for slRunProc
+A = "SQLiteningProcsA.dll"
+
+[procRules]
+"AEntry1" = [ "secret" ]
+
+[exits]
+library = "SQLiteningServerExits.dll"
 ```
 
 A name that is not known is an error. Users are in `accounts.toml`, which `sqlitening user` writes.
@@ -512,7 +529,7 @@ One program, `sqlitening`:
 | `cert create` | Make a private certificate |
 | `status`, `connections`, `locks`, `kill`, `reload` | Manage a running server. `--json` for scripts |
 | `import-config` | Convert the settings of 1.70 |
-| `check-db`, `convert-text` | Migration tools of phase 6 (section 8) |
+| `check-db`, `convert-text` | Look for what keeps a 1.70 database from working; show or convert texts that are not UTF-8 (section 8.3) |
 
 `cert create` is needed because tiko's TLS module cannot make certificates [read]. One small routine
 builds the certificate itself. The key and signature come from Windows CNG, or OpenSSL on Linux.
@@ -608,7 +625,7 @@ that needs OpenSSL 3 at run time, which tiko's TLS already needs.
 3. Stop the old service and start the new one on port 51234.
 
 The legacy listener answers what a 1.70 client can ask: selects, statements, binds, files, locks and
-status. Procs follow in phase 6; until then `slRunProc` gives -19. Appendix C describes the protocol, and
+status, and Procs that were ported. Appendix C describes the protocol, and
 [SERVER.md](SERVER.md) what differs for these programs. Section 9, phase 5 has the comparison.
 
 Programs using clients older than 1.70 must first update to 1.70, as the original already requires.
@@ -623,7 +640,7 @@ Programs using clients older than 1.70 must first update to 1.70, as the origina
 | Join strings with `&` | |
 | The rest of the program | Ordinary PowerBASIC to tiko work, outside this project |
 
-The four original examples (A to D) will be ported and shipped side by side with their originals.
+The four original examples (A to D) are ported in `examples`. [MIGRATING.md](MIGRATING.md) is the guide for users.
 
 ### 8.3 Existing databases
 
@@ -634,6 +651,8 @@ The four original examples (A to D) will be ported and shipped side by side with
   converting it to `ustring` replaces each accented letter with `�` [ran].
 - `convert-text` finds such columns, shows samples, and converts a **copy** of the database. It must not
   run while old programs still use the database, since they expect ANSI.
+- It leaves a column alone when any of its values looks like binary data: encrypted values stored as text may
+  look like ANSI text one by one.
 
 ---
 
@@ -694,7 +713,6 @@ except for the differences in section 3.5. **This is the first usable release.**
 - Measured on Windows: 100,000 rows read through `slSel` and `slGetRow` in 21 ms; 300,000 inserts into three
   files in 0.84 s with three threads and 1.5 s with none.
 - Not tested: the message and retry boxes of programs with a window, answering the `E2` question, macOS.
-- `slRunProc` gives -19 until phase 6; phase 3 added remote mode.
 
 ### Phase 3: server and network client
 
@@ -784,11 +802,30 @@ Choices:
 - All these clients have the role `writer`, on this computer too.
 - Names of files that are not UTF-8 are read as code page 1252.
 
-Not tested: two physical machines, clients on Windows versions before 11, and programs that use Procs.
+Not tested: two physical machines, clients on Windows versions before 11.
 
 ### Phase 6: procs, exits, migration tools, documentation
 
 Includes the API reference, migration guide and server guide. *Done when:* version 1.0 is ready.
+
+**Built 2026-12-28; version 1.0 waits for the tests below.** `tiko test` passes 103 tests on Windows (debug and
+release) and on Linux x86-64 [ran].
+
+- **The original's samples**, SQLiteningProcsA and B, are ported. An unmodified PowerBASIC program called both the
+  original server with the original DLLs and the new one with the ports [ran]. Results, errors and passwords are
+  the same, down to 477,000 characters from one call. Two things differ: when a Proc is refused, the original
+  clears the program's four parameters and the new server leaves them; and `MyF2` no longer shows a memory address.
+- **Exits:** the original's sample is ported, and all six kinds were called by the running server [ran].
+- **Wrong libraries**, such as the old 32-bit ones, are named in the log and the server does not start [ran].
+- **Speed:** calling a Proc and coming back takes 0.11 ms on one Windows machine [ran].
+- **Load:** 20 clients called Procs that write, for 12 seconds. All 1,075 calls and every row were right [ran].
+- **`check-db`** names the FTS3 and R-Tree tables of a database made by the original DLL, and the trigger that
+  writes to one. **`convert-text`** was tried on databases made for the tests and the original's examples [ran].
+- **`import-config`** converts the passwords of Procs too.
+- [API.md](API.md), [MIGRATING.md](MIGRATING.md) and [SERVER.md](SERVER.md) are written.
+
+Before 1.0: install the Linux service; follow the guides on clean machines; use two physical machines. Also not
+tested: a library as part of the Windows service, `convert-text` on a real database of a user, macOS.
 
 ### Phase 7: typed async API (D6)
 
@@ -815,7 +852,7 @@ Tests use only databases they create themselves.
 
 | Risk | Response |
 | --- | --- |
-| The legacy protocol has details the source does not make obvious | Settled in phase 5 for all but Procs and exits, which follow in phase 6 |
+| The legacy protocol has details the source does not make obvious | Settled in phases 5 and 6 |
 | tiko is before 1.0 and may change | Pin the compiler version. Report problems upstream |
 | A user's database depends on FTS3 or R-Tree | `check-db` reports it. The migration guide says so at the start |
 | Users rely on behaviour nobody wrote down | Comparison tests, and an early local-mode release for feedback |

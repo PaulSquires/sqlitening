@@ -37,12 +37,12 @@ sub AddOldRule( byref s as server.Settings, byref nm as const ustring, byref lis
     s.Files( n ).ReadOnly = reads
 end sub
 
-'' notes: what the person has to know, or do. Not converted are the rules for Procs and ServiceNameSuffix.
+'' notes: what the person has to know, or do. Not converted is ServiceNameSuffix.
 public function FromOld( byref text as const ustring, byref notes as Array( of ustring ) ) as Loaded
     dim as Loaded all = Defaults( "" )
     all.Server.LogConnections = false
     dim as ustring section, rest = text & chr( 10 )
-    dim as int32 procs = 0
+    dim as ustring letters
     do while len( rest ) > 0
         dim as integer e = instr( rest, chr( 10 ) )
         dim as ustring one = trim( left( rest, e - 1 ), any " " & chr( 9, 13 ) )
@@ -55,7 +55,16 @@ public function FromOld( byref text as const ustring, byref notes as Array( of u
         if q < 2 orelse left( one, 1 ) = ";" then continue do
         dim as ustring key = trim( left( one, q - 1 ) ), v = trim( mid( one, q + 1 ) )
         if section = "fact" then
-            if left( key, 1 ) = ">" then procs += 1 else AddOldRule( all.Server, key, v )
+            if left( key, 1 ) <> ">" then
+                AddOldRule( all.Server, key, v )
+                continue do
+            end if
+            dim as int32 n = ubound( all.Server.ProcRules ) + 1
+            redim preserve all.Server.ProcRules( 0 to n )
+            all.Server.ProcRules( n ).Name = trim( mid( key, 2 ) )
+            all.Server.ProcRules( n ).Passwords = v
+            dim as ustring letter = ucase( left( trim( mid( key, 2 ) ), 1 ) )
+            if instr( letters, letter ) = 0 then letters &= iif( len( letters ) > 0, ", ", "" ) & letter
             continue do
         end if
         if section <> "general" orelse len( v ) = 0 then continue do
@@ -89,7 +98,9 @@ public function FromOld( byref text as const ustring, byref notes as Array( of u
     dim as ustring say = "Programs that still use the old DLLs can connect to port " & all.Server.LegacyPort & " once [legacy] has 'enabled = true'"
     if all.Server.LegacyAddress = "0.0.0.0" then say &= " and their addresses in 'allow'"
     notes.Push( say & ". New ones use port " & all.Server.Port & "." )
-    if procs > 0 then notes.Push( "Rules for " & procs & " Procs were left out: this version has no Procs yet." )
+    if len( letters ) > 0 then
+        notes.Push( "There are rules for Procs in the libraries " & letters & ". An old library can not be loaded: port it to tiko, and name it in [procs]." )
+    end if
     return all
 end function
 

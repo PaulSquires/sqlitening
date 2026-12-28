@@ -1,0 +1,45 @@
+#module "codec"
+'' Text of old programs, which is in Windows' Western code page and not in UTF-8.
+
+public function IsUtf8( byref s as const string ) as boolean
+    dim as integer i = 0
+    do while i < len( s )
+        dim as int32 more = 0
+        if s[ i ] >= &hF0 andalso s[ i ] < &hF5 then
+            more = 3
+        elseif s[ i ] >= &hE0 andalso s[ i ] < &hF0 then
+            more = 2
+        elseif s[ i ] >= &hC2 andalso s[ i ] < &hE0 then
+            more = 1
+        elseif s[ i ] > 127 then
+            return false
+        end if
+        for k as int32 = 1 to more
+            if i + k >= len( s ) orelse ( s[ i + k ] and &hC0 ) <> &h80 then return false
+        next
+        i += more + 1
+    loop
+    return true
+end function
+
+'' Text from Windows' Western code page 1252 as UTF-8. Text that is valid UTF-8 stays as it is.
+public function ToUtf8( byref s as const string ) as string
+    if IsUtf8( s ) then return s
+    '' What 1252 has in place of the control characters 128 to 159.
+    static as const uint16 special( 0 to 31 ) = { _
+        &h20AC, &h81, &h201A, &h0192, &h201E, &h2026, &h2020, &h2021, &h02C6, &h2030, &h0160, &h2039, &h0152, &h8D, &h017D, &h8F, _
+        &h90, &h2018, &h2019, &h201C, &h201D, &h2022, &h2013, &h2014, &h02DC, &h2122, &h0161, &h203A, &h0153, &h9D, &h017E, &h0178 }
+    dim as string r
+    for i as integer = 0 to len( s ) - 1
+        dim as uint32 u = s[ i ]
+        if u >= 128 andalso u < 160 then u = special( u - 128 )
+        if u < 128 then
+            r &= chr( u )
+        elseif u < &h800 then
+            r &= chr( &hC0 or ( u shr 6 ), &h80 or ( u and 63 ) )
+        else
+            r &= chr( &hE0 or ( u shr 12 ), &h80 or ( ( u shr 6 ) and 63 ), &h80 or ( u and 63 ) )
+        end if
+    next
+    return r
+end function

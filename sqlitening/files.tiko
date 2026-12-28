@@ -4,6 +4,7 @@
 #import "sqlitening/engine"
 #import "sqlitening/slerror"
 #import "sqlitening/wire"
+#import "sqlitening/procs"
 using outcome
 using slerror
 
@@ -29,7 +30,7 @@ public function slGetFile( byref fileName as const string, byref fileData as str
         dim as BoolResult b = s.link->Request( wire.MSG_GET_FILE, p, a )
         if b.IsOk( ) then r = Ok( of string, SlFailure )( a.Text( ) ) else r = Fail( of string, SlFailure )( b.Failure( ) )
     else
-        dim as string nm = BareName( Part( fileName, slVT, 1 ) )
+        dim as string nm = LocalPath( BareName( Part( fileName, slVT, 1 ) ) )
         if fs.Exists( nm ) = false then return HandleNumber( s, SL_FILE_DOES_NOT_EXIST, what, mods )
         r = engine.GetNamed( nm, fileName )
     end if
@@ -57,7 +58,7 @@ public function slPutFile( byref fileName as const string, byref fileData as con
         p.Number( iif( Has( mods, "C" ), wire.PUT_CREATE, 0 ) or iif( Has( mods, "T" ), wire.PUT_CUT_OFF, 0 ) or iif( Has( mods, "D" ), wire.PUT_DELETE_EMPTY, 0 ) )
         r = s.link->Request( wire.MSG_PUT_FILE, p, a )
     else
-        dim as string nm = BareName( Part( fileName, slVT, 1 ) )
+        dim as string nm = LocalPath( BareName( Part( fileName, slVT, 1 ) ) )
         if instr( lcase( nm ), ":lognote:" ) > 0 then return 0          '' for the server's log
         if Has( mods, "C" ) = false andalso fs.Exists( nm ) = false then return HandleNumber( s, SL_FILE_DOES_NOT_EXIST, what, mods )
         r = engine.PutNamed( nm, fileName, fileData, Has( mods, "T" ), Has( mods, "D" ) )
@@ -85,10 +86,65 @@ public function slSetRelNamedLocks( byref lockNames as const string, byref mods 
     return 0
 end function
 
-'' Not in this version yet: always SQLitening_InvalidStringOrRequest.
+const PROC_EXTRA_MS = 86400000                  '' a Proc may take long: a day
+
+'' The library SQLiteningProcsX beside the program, for X the letter.
+function LocalLibrary( byref letter as const string ) as procs.LibraryResult
+#ifdef TIKO_OS_WINDOWS
+    const ENDING = ".dll"
+#elseif defined( TIKO_OS_MACOS )
+    const ENDING = ".dylib"
+#else
+    const ENDING = ".so"
+#endif
+    if len( letter ) <> 1 orelse OnlyOf( ucase( letter ), "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789" ) = false then
+        return Fail( of procs.Library ptr, SlFailure )( SlFailure( SL_INVALID_STRING_OR_REQUEST ) )
+    end if
+    dim as string nm = "SQLiteningProcs" & ucase( letter )
+    dim as ustring path = fs.PathJoin( fs.PathParent( fs.ExecutablePath( ).ValueOr( "" ) ), nm & ENDING )
+    if fs.Exists( path ) = false then
+        return Fail( of procs.Library ptr, SlFailure )( SlFailure( SL_INVALID_STRING_OR_REQUEST, _
+            "Invalid string or request. There is no library " & nm & " beside the program." ) )
+    end if
+    return procs.Load( path )
+end function
+
+'' Runs a Proc: "AEntry1" is Entry1 of the library SQLiteningProcsA, and a password may follow a BS.
+'' The library is beside the program in local mode; at a server its settings file names it.
+'' Gives the Proc's own result. A library stays loaded, so the ModChars L, U and u have nothing to
+'' do: with L and only the letter it is loaded now, and an error tells when that fails.
 public function slRunProc( byref procName as const string, byref parm1 as int32, byref parm2 as int32, byref parm3 as string, _
                            byref parm4 as string, byref mods as const string = "" ) as int32
-    return HandleNumber( Mine( ), SL_INVALID_STRING_OR_REQUEST, "RunProc " & procName, mods )
+    dim byref as ThreadState s = Mine( )
+    dim as string what = "RunProc " & BareName( procName )
+    ClearError( s )
+    if len( BareName( procName ) ) <= 1 andalso Has( mods, "U" ) then return 0
+    dim as int32 number
+    if s.remote then
+        dim as wire.Packer p
+        dim as wire.Unpacker a
+        p.Number( iif( s.cur <> nullptr andalso s.cur->db.IsLocal( ) = false, s.cur->db.remoteId, 0ll ) )
+        p.Text( procName ) : p.Number( parm1 ) : p.Number( parm2 ) : p.Text( parm3 ) : p.Text( parm4 )
+        dim as BoolResult r = s.link->Request( wire.MSG_RUN_PROC, p, a, PROC_EXTRA_MS )
+        if r.IsOk( ) = false then return Handle( s, r.Failure( ), what, mods )
+        number = a.Number( )
+        parm1 = a.Number( ) : parm2 = a.Number( )
+        parm3 = a.Text( ) : parm4 = a.Text( )
+        if a.IsWhole( ) = false then return HandleNumber( s, SL_SEND_OR_RECEIVE_ERROR, what, mods )
+    else
+        dim as procs.LibraryResult l = LocalLibrary( left( procName, 1 ) )
+        if l.IsOk( ) = false then return Handle( s, l.Failure( ), what, mods )
+        if len( BareName( procName ) ) = 1 then return 0
+        dim as boolean found
+        dim as uinteger db = 0
+        if s.cur <> nullptr andalso s.cur->db.IsLocal( ) then db = s.cur->db.Handle( )
+        number = l.Value( )->Run( mid( BareName( procName ), 2 ), db, 0, parm1, parm2, parm3, parm4, found )
+        if found = false then
+            return Handle( s, SlFailure( SL_INVALID_STRING_OR_REQUEST, "The library " & l.Value( )->Path & " has no Proc of this name" ), what, mods )
+        end if
+    end if
+    if number <> 0 then return HandleNumber( s, number, what, mods )
+    return 0
 end function
 
 '' Ends another connection to the server. In local mode always SQLitening_CanNotConnect.

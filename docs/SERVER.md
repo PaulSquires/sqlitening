@@ -118,6 +118,29 @@ Windows made for the service's account, in `C:\Windows\ServiceProfiles`.
 - To back up a database while the server runs, use `slCopyDatabase`. Copying the file itself can miss
   recent changes.
 
+## Procs and exits
+
+Procs are functions of your own that clients call with `slRunProc`. Exits are asked when clients connect and use files.
+Both come from libraries (`.dll`, on Linux `.so`) written in tiko; [API.md](API.md#procs) shows how. Name them in the settings:
+
+```
+[procs]
+A = "SQLiteningProcsA.dll"
+
+[procRules]
+"AEntry1" = [ "secret" ]
+
+[exits]
+library = "SQLiteningServerExits.dll"
+```
+
+- `A` is the letter that begins the names of the library's Procs: `AEntry1` is its `Entry1`.
+- A Proc without a rule needs no password. `[ ]` turns it off. Users with the role `reader` can run none.
+- **A library runs inside the server, with all its rights. An error in it can end the server for everybody.**
+  Use only libraries you trust, and keep them where only administrators can change them.
+- After adding a library run `service install` again, so that the service may read it, and `reload`. A
+  changed library, or another exit library, needs a new start of the server.
+
 ## Coming from SQLitening 1.70
 
 ```
@@ -127,8 +150,10 @@ sqlitening import-config C:\old\SQLiteningServer.cfg
 This writes a `sqlitening.toml` with the old settings and file passwords, and says what is left to do.
 
 - Programs written for the new version use port 51235.
-- Procs are not supported yet.
-- FTS3 and R-Tree tables do not work.
+- Old Proc and exit DLLs can not be loaded.
+- FTS3 and R-Tree tables do not work. `sqlitening check-db orders.db3` tells whether a database has any.
+
+[MIGRATING.md](MIGRATING.md) leads through the whole move, with databases, programs and Procs.
 
 ### Programs that stay as they are
 
@@ -153,4 +178,5 @@ What is different for these programs:
 - Change counts above 32767 are reported as 32767. The old server gave wrong numbers.
 - SQLite is newer. Some error texts have other words, and a column that a `Group By` leaves open may come
   from another row than before.
+- Procs work, once they are ported to a new library.
 - They are not faster for single requests: the old DLL itself waits about 15 ms for each.

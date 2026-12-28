@@ -125,6 +125,34 @@ function TextList( byref v as config.TomlValue, byref into as string ) as boolea
     return true
 end function
 
+'' [procs] A = "file", and [procRules] AEntry1 = [ "password" ].
+sub ReadProcs( byref r as Reader, byref s as server.Settings, byref folder as const ustring )
+    dim as int32 n = r.table.Count( )
+    if n = 0 then exit sub
+    redim s.ProcLibraries( 0 to n - 1 )
+    for i as int32 = 0 to n - 1
+        dim as ustring letter = r.table.KeyAt( i ), path
+        r.Text( letter, path )
+        if len( letter ) <> 1 orelse len( path ) = 0 then r.Bad( """" & letter & """", "must look like A = ""SQLiteningProcsA.dll"", with one letter" )
+        s.ProcLibraries( i ).Letter = letter
+        s.ProcLibraries( i ).Path = Below( folder, path )
+    next
+end sub
+
+sub ReadProcRules( byref r as Reader, byref s as server.Settings )
+    dim as int32 n = r.table.Count( )
+    if n = 0 then exit sub
+    redim s.ProcRules( 0 to n - 1 )
+    for i as int32 = 0 to n - 1
+        s.ProcRules( i ).Name = r.table.KeyAt( i )
+        dim as config.TomlValue list = r.table.Item( i )
+        if TextList( list, s.ProcRules( i ).Passwords ) = false then
+            r.Bad( """" & r.table.KeyAt( i ) & """", "must look like [ ""secret"" ], and no password has a comma" )
+        end if
+        if list.Count( ) = 0 then s.ProcRules( i ).Passwords = "!"      '' an empty text would be the empty password
+    next
+end sub
+
 sub ReadFiles( byref r as Reader, byref s as server.Settings )
     dim as int32 n = r.table.Count( )
     if n = 0 then exit sub
@@ -257,8 +285,17 @@ public function Load( byref path as const ustring, byval secrets as boolean = tr
             all.Server.LegacyAddress = legacyAddress
         case "files"
             ReadFiles( r, all.Server )
+        case "procs"
+            ReadProcs( r, all.Server, all.Folder )
+        case "procRules"
+            ReadProcRules( r, all.Server )
+        case "exits"
+            dim as ustring exits_
+            r.Text( "library", exits_ )
+            r.NoOthers( )
+            if len( exits_ ) > 0 then all.Server.ExitLibrary = Below( all.Folder, exits_ )
         case else
-            r.wrong = "[" & r.section & "] is not a section. There are: server tls log legacy files"
+            r.wrong = "[" & r.section & "] is not a section. There are: server tls log legacy files procs procRules exits"
         end select
         if len( r.wrong ) > 0 then
             wrong = r.wrong
@@ -357,5 +394,21 @@ public function ToText( byref all as const Loaded ) as ustring
         if len( all.Server.Files( i ).ReadOnly ) > 0 then t &= "readOnly = " & QuotedList( all.Server.Files( i ).ReadOnly )
         t &= " }" & n
     next
+    t &= n & "# Libraries with Procs for slRunProc: A is the one whose Entry1 is called AEntry1. They run inside the" & n
+    t &= "# server, so an error in one can end it." & n
+    t &= "[procs]" & n
+    if ubound( all.Server.ProcLibraries ) < lbound( all.Server.ProcLibraries ) then t &= "#A = ""SQLiteningProcsA.dll""" & n
+    for i as int32 = lbound( all.Server.ProcLibraries ) to ubound( all.Server.ProcLibraries )
+        t &= Quoted( all.Server.ProcLibraries( i ).Letter ) & " = " & Quoted( all.Server.ProcLibraries( i ).Path ) & n
+    next
+    t &= n & "# Passwords of single Procs, as for files. One without a rule needs none." & n
+    t &= "[procRules]" & n
+    if ubound( all.Server.ProcRules ) < lbound( all.Server.ProcRules ) then t &= "#""AEntry1"" = [ ""secret"" ]" & n
+    for i as int32 = lbound( all.Server.ProcRules ) to ubound( all.Server.ProcRules )
+        t &= Quoted( all.Server.ProcRules( i ).Name ) & " = " & QuotedList( all.Server.ProcRules( i ).Passwords ) & n
+    next
+    t &= n & "# A library that is asked when clients connect and use files." & n
+    t &= "#[exits]" & n
+    t &= "#library = ""SQLiteningServerExits.dll""" & n
     return t
 end function

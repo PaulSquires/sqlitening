@@ -15,6 +15,7 @@ using slerror
 '' writable byte for byte (docs/DESIGN.md, appendix A); Seal( ) adds the one that is new.
 '' Where 1.70 returned damaged data as a success, these return a failure.
 ''
+'' text.tiko tells UTF-8 from the text of old programs, and converts it.
 '' cipherwin.tiko and cipherunix.tiko hold what differs by system. No cipher is implemented
 '' here: Windows CNG does the work, or OpenSSL 3, loaded when a key is first set.
 

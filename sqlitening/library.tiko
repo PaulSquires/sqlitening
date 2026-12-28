@@ -1,0 +1,204 @@
+#module "sqlitening"
+#import "std/fs"
+#import "std/outcome"
+#import "sqlitening/engine"
+#import "sqlitening/procs"
+#import "sqlitening/slerror"
+using outcome
+using slerror
+'' For writing a library with Procs, which slRunProc runs, and exits, which a server calls:
+''
+''     #cmdline "-dll -mt"
+''     #import "sqlitening/sqlitening"
+''     using sqlitening
+''
+''     function CountParts( byval db as uinteger, byval connection as int64, byref parm1 as int32, byref parm2 as int32, _
+''                          byref parm3 as string, byref parm4 as string ) as int32
+''         if slOpen( str( db ) ) <> 0 then return slGetErrorNumber( )
+''         if slSel( "select count(*) from Parts" ) <> 0 then return slGetErrorNumber( )
+''         if slGetRow( ) then parm1 = valint( slF( 1 ) )
+''         return 0
+''     end function
+''     slAddProc( "CountParts", @CountParts )
+''
+''     function SQLiteningLibrary cdecl alias "SQLiteningLibrary" ( byval host as any ptr, byval table as any ptr ) as int32 export
+''         return slLibrary( host, table )
+''     end function
+''
+'' The last function is the same in every library. slOpen with the handle uses the caller's open
+'' database, with its transaction; slOpen with a file name opens one of the Proc's own.
+''
+'' In a library:
+''   - every sl* call returns its error number, whatever the ModChars say: nothing is shown;
+''   - in a server, a relative file name is in the server's data folder;
+''   - what a Proc or an exit leaves open is closed when it returns, except the caller's database;
+''   - Procs and exits run on many threads, several at a time: guard what they share;
+''   - a crash, or 'end', ends the whole server.
+
+public type slProc as function( byval db as uinteger, byval connection as int64, byref parm1 as int32, byref parm2 as int32, _
+    byref parm3 as string, byref parm4 as string ) as int32
+
+'' Who a client is, for the exits.
+public type slConnection
+    as int64 Number
+    as string User, Computer, Address
+    as string Account                           '' "" without a login
+end type
+
+'' What is asked for: the numbers of 1.70.
+public const slGetFileAccess = 1
+public const slPutFileAccess = 2
+public const slOpenAccess = 4
+public const slAttachAccess = 8
+public const slRunProcAccess = 16
+
+'' Not 0 refuses the client.
+public type slConnectExit as function( byref c as const slConnection ) as int32
+public type slDisconnectExit as sub( byref c as const slConnection )
+'' Before a file is used or a Proc runs. Not 0 refuses it, and is the client's error number.
+public type slAccessExit as function( byref c as const slConnection, byval kind as int32, byref nm as const string, _
+    byref password as const string, byval readOnly as boolean ) as int32
+'' After a database was opened, which is where to give it SQL functions. Not 0 closes it again.
+public type slOpenExit as function( byref c as const slConnection, byval db as uinteger, byref nm as const string, _
+    byref password as const string ) as int32
+'' Not 0: the server does not start.
+public type slStartExit as function( ) as int32
+public type slStopExit as sub( )
+
+type NamedProc
+    as string nm                                '' in capitals
+    as slProc entry
+end type
+
+dim shared as NamedProc named( any )
+dim shared as slConnectExit onConnect
+dim shared as slDisconnectExit onDisconnect
+dim shared as slAccessExit onAccess
+dim shared as slOpenExit onOpen
+dim shared as slStartExit onStart
+dim shared as slStopExit onStop
+dim shared as const procs.HostTable ptr libraryHost
+
+'' These belong in the main part of a library, which runs when it is loaded.
+public sub slAddProc( byref nm as const string, byval entry as slProc )
+    dim as int32 n = ubound( named ) + 1
+    redim preserve named( 0 to n )
+    named( n ).nm = ucase( nm )
+    named( n ).entry = entry
+end sub
+
+public sub slOnConnect( byval e as slConnectExit )
+    onConnect = e
+end sub
+
+public sub slOnDisconnect( byval e as slDisconnectExit )
+    onDisconnect = e
+end sub
+
+public sub slOnAccess( byval e as slAccessExit )
+    onAccess = e
+end sub
+
+public sub slOnOpen( byval e as slOpenExit )
+    onOpen = e
+end sub
+
+public sub slOnStart( byval e as slStartExit )
+    onStart = e
+end sub
+
+public sub slOnStop( byval e as slStopExit )
+    onStop = e
+end sub
+
+'' A line for the server's log. Does nothing in local mode.
+public sub slServerLog( byref text as const string )
+    if libraryHost <> nullptr then libraryHost->Log( cast( const ubyte ptr, strptr( text ) ), len( text ) )
+end sub
+
+'' Where a file of local mode is.
+function LocalPath( byref nm as const string ) as string
+    if libraryHost = nullptr orelse IsMemory( nm ) orelse fs.PathIsAbsolute( nm ) then return nm
+    dim as string folder = *libraryHost->DataFolder
+    return folder & nm
+end function
+
+'' -------------------------------------------------------------- called by the server or the program
+
+'' Gives the thread a state of its own, because a Proc may run another one of the same library.
+function StateBegin( byval db as uinteger ) as ThreadState ptr
+    dim as ThreadState ptr old = OsSlotGet( slot )
+    dim as ThreadState ptr s = new ThreadState
+    s->lentDb = db
+    discard OsSlotSet( slot, s )
+    return old
+end function
+
+sub StateEnd( byval old as ThreadState ptr )
+    dim as ThreadState ptr s = OsSlotGet( slot )
+    if s <> nullptr then StateFree( s )
+    discard OsSlotSet( slot, old )
+end sub
+
+function Bytes( byval p as const ubyte ptr, byval size as int64 ) as string
+    if p = nullptr orelse size <= 0 then return ""
+    dim as string s = space( size )
+    fb_memcopy( s[ 0 ], *p, size )
+    return s
+end function
+
+function RunNamed cdecl( byval c as procs.ProcCall ptr ) as int32
+    dim as string nm = ucase( *c->Name )
+    for i as int32 = 0 to ubound( named )
+        if named( i ).nm <> nm then continue for
+        c->Found = 1
+        dim as string parm3 = Bytes( c->Parm3, c->Size3 ), parm4 = Bytes( c->Parm4, c->Size4 )
+        dim as ThreadState ptr old = StateBegin( c->Db )
+        dim as int32 number = named( i ).entry( c->Db, c->Connection, c->Parm1, c->Parm2, parm3, parm4 )
+        StateEnd( old )
+        libraryHost->SetText( c->Target3, cast( const ubyte ptr, strptr( parm3 ) ), len( parm3 ) )
+        libraryHost->SetText( c->Target4, cast( const ubyte ptr, strptr( parm4 ) ), len( parm4 ) )
+        return number
+    next
+    return SL_INVALID_STRING_OR_REQUEST
+end function
+
+function RunExit cdecl( byval x as const procs.ExitCall ptr ) as int32
+    dim as slConnection c
+    dim as string nm, password
+    dim as int32 number = 0
+    if x->User <> nullptr then
+        c.Number = x->Connection
+        c.User = *x->User : c.Computer = *x->Computer : c.Address = *x->Address : c.Account = *x->Account
+    end if
+    if x->Name <> nullptr then
+        nm = *x->Name : password = *x->Password
+    end if
+    dim as ThreadState ptr old = StateBegin( x->Db )
+    select case x->Kind
+    case procs.EXIT_CONNECT    : if onConnect <> nullptr then number = onConnect( c )
+    case procs.EXIT_DISCONNECT : if onDisconnect <> nullptr then onDisconnect( c )
+    case procs.EXIT_ACCESS     : if onAccess <> nullptr then number = onAccess( c, x->Kind2, nm, password, cbool( x->ReadOnly <> 0 ) )
+    case procs.EXIT_OPEN       : if onOpen <> nullptr then number = onOpen( c, x->Db, nm, password )
+    case procs.EXIT_START      : if onStart <> nullptr then number = onStart( )
+    case procs.EXIT_STOP       : if onStop <> nullptr then onStop( )
+    end select
+    StateEnd( old )
+    return number
+end function
+
+'' What the exported function of a library does.
+public function slLibrary( byval host as any ptr, byval table as any ptr ) as int32
+    dim as const procs.HostTable ptr h = host
+    dim as procs.LibraryTable ptr t = table
+    if h->Interface <> procs.INTERFACE_NUMBER then return 1
+    libraryHost = h
+    isLibrary = true
+    engine.UseSqlite( *h->Sqlite )
+    t->Interface = procs.INTERFACE_NUMBER
+    t->RunProc = @RunNamed
+    t->RunExit = @RunExit
+    t->Exits = iif( onConnect <> nullptr orelse onDisconnect <> nullptr orelse onAccess <> nullptr orelse onOpen <> nullptr _
+        orelse onStart <> nullptr orelse onStop <> nullptr, 1, 0 )
+    return 0
+end function

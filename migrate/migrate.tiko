@@ -1,0 +1,179 @@
+#module "migrate"
+#import "std/containers"
+#import "std/fs"
+#import "std/outcome"
+#import "sqlitening/codec"
+#import "sqlitening/engine"
+#import "sqlitening/slerror"
+using containers
+using outcome
+using slerror
+'' migrate -- what an old database needs before new programs use it
+''
+''     dim as Array( of ustring ) problems, notes
+''     migrate.Check( "orders.db3", problems, notes )?
+''     dim as migrate.TextReport t = migrate.ConvertText( "orders.db3", "new.db3", options )?
+''
+'' Neither changes the database it is given.
+''
+''   migrate.tiko   Check
+''   text.tiko      FindText and ConvertText
+
+public type BoolResult as Result( of boolean, SlFailure )
+type Texts as Array( of ustring )
+
+function Done( ) as BoolResult
+    return Ok( of boolean, SlFailure )( true )
+end function
+
+function Refuse( byval f as SlFailure ) as BoolResult
+    return Fail( of boolean, SlFailure )( f )
+end function
+
+'' Opens a file read only. SQLite would call a missing one "unable to open database file".
+function OpenOld( byref db as engine.Database, byref path as const ustring ) as BoolResult
+    if fs.Exists( path ) = false then return Refuse( SlFailure( SL_FILE_DOES_NOT_EXIST, "There is no file " & path ) )
+    dim as engine.BoolResult r = db.Open( path, engine.OPEN_READ_ONLY or engine.OPEN_NO_FOREIGN_KEYS )
+    if r.IsOk( ) = false then return Refuse( r.Failure( ) )
+    '' Opening reads nothing, so what is no database shows only now.
+    r = db.Exec( "select count(*) from sqlite_master" )
+    if r.IsOk( ) = false then return Refuse( r.Failure( ) )
+    return Done( )
+end function
+
+'' Text for a person: valid UTF-8 without control characters, and not too long.
+function Shown( byref s as const string ) as ustring
+    dim as string t = codec.ToUtf8( s )
+    for i as integer = 0 to len( t ) - 1
+        if t[ i ] < 32 orelse t[ i ] = 127 then t[ i ] = asc( "." )
+    next
+    dim as ustring u = t
+    if len( u ) > 60 then u = left( u, 60 ) & "..."
+    return u
+end function
+
+'' Does the SQL name this table? Not as a part of a longer name.
+function Mentions( byref sql as const string, byref nm as const string ) as boolean
+    const LETTERS = "abcdefghijklmnopqrstuvwxyz0123456789_"
+    dim as string s = " " & lcase( sql ) & " ", n = lcase( nm )
+    dim as integer at = instr( s, n )
+    do while at > 0
+        if instr( LETTERS, mid( s, at - 1, 1 ) ) = 0 andalso instr( LETTERS, mid( s, at + len( n ), 1 ) ) = 0 then return true
+        at = instr( at + 1, s, n )
+    loop
+    return false
+end function
+
+type SchemaItem
+    as string kind, nm, tableName, sql
+end type
+
+function ReadSchema( byref db as engine.Database, byref items as Array( of SchemaItem ) ) as BoolResult
+    dim as engine.Statement st
+    dim as engine.BoolResult r = db.Prepare( st, "select type, name, tbl_name, sql from sqlite_master where name not like 'sqlite\_%' escape '\' order by type, name" )
+    do
+        if r.IsOk( ) then r = st.NextRow( )
+        if r.IsOk( ) = false then return Refuse( r.Failure( ) )
+        if r.Value( ) = false then return Done( )
+        dim as SchemaItem x
+        x.kind = st.Text( 0 ) : x.nm = st.Text( 1 ) : x.tableName = st.Text( 2 ) : x.sql = st.Text( 3 )
+        items.Push( x )
+    loop
+end function
+
+'' The module of a virtual table, as "fts3"; "" for any other.
+function ModuleOf( byref x as const SchemaItem ) as string
+    if x.kind <> "table" orelse left( lcase( ltrim( x.sql ) ), 14 ) <> "create virtual" then return ""
+    dim as integer p = instr( lcase( x.sql ), " using " )
+    if p = 0 then return ""
+    dim as string rest = ltrim( mid( x.sql, p + 7 ) )
+    dim as integer e = 1
+    do while e <= len( rest ) andalso instr( " (" & chr( 9, 10, 13 ), mid( rest, e, 1 ) ) = 0
+        e += 1
+    loop
+    return lcase( left( rest, e - 1 ) )
+end function
+
+'' "" when SQLite can compile it.
+function WhyNot( byref db as engine.Database, byref sql as const string ) as string
+    dim as engine.Statement st
+    dim as engine.BoolResult r = db.Prepare( st, sql )
+    if r.IsOk( ) then return ""
+    return r.Failure( ).Text( )
+end function
+
+sub CheckRows( byref db as engine.Database, byref sql as const string, byref before as const ustring, byref problems as Array( of ustring ) )
+    dim as engine.Statement st
+    dim as engine.BoolResult r = db.Prepare( st, sql )
+    do
+        if r.IsOk( ) then r = st.NextRow( )
+        if r.IsOk( ) = false then
+            problems.Push( before & r.Failure( ).Text( ) )
+            exit sub
+        end if
+        if r.Value( ) = false then exit sub
+        if st.Text( 0 ) <> "ok" then problems.Push( before & Shown( st.Text( 0 ) ) )
+    loop
+end sub
+
+'' What keeps the database from working with this SQLite, and what is worth knowing.
+public function Check( byref path as const ustring, byref problems as Array( of ustring ), byref notes as Array( of ustring ) ) as BoolResult
+    dim as engine.Database db
+    dim as BoolResult o = OpenOld( db, path )
+    if o.IsOk( ) = false then return o
+    dim as Array( of SchemaItem ) items
+    o = ReadSchema( db, items )
+    if o.IsOk( ) = false then return o
+    CheckRows( db, "pragma integrity_check( 20 )", "Damaged: ", problems )
+    CheckRows( db, "select 'table ' || ""table"" || ' has ' || count(*) || ' rows whose parent in ' || parent || ' is missing' " _
+        & "from pragma_foreign_key_check group by ""table"", parent", "Foreign keys: ", notes )
+
+    dim as Array( of string ) lost
+    for i as int32 = 0 to items.Count( ) - 1
+        dim as string module_ = ModuleOf( items[ i ] )
+        if len( module_ ) = 0 then continue for
+        dim as string why = WhyNot( db, "select 1 from " & engine.QuoteName( items[ i ].nm ) )
+        if len( why ) = 0 then continue for
+        lost.Push( items[ i ].nm )
+        problems.Push( "Table " & Shown( items[ i ].nm ) & " can not be used: it needs " & ucase( module_ ) & ", which this SQLite does not have" )
+    next
+    for i as int32 = 0 to items.Count( ) - 1
+        dim as string kind = items[ i ].kind
+        if kind <> "trigger" andalso kind <> "view" then continue for
+        for k as int32 = 0 to lost.Count( ) - 1
+            if Mentions( items[ i ].sql, lost[ k ] ) = false then continue for
+            if kind = "view" then
+                problems.Push( "View " & Shown( items[ i ].nm ) & " uses " & Shown( lost[ k ] ) & ", so it fails" )
+            else
+                problems.Push( "Trigger " & Shown( items[ i ].nm ) & " uses " & Shown( lost[ k ] ) & ", so changing the table " & Shown( items[ i ].tableName ) & " fails" )
+            end if
+        next
+    next
+    '' Whatever else this SQLite does not take any more: let it compile a use of each table and view.
+    for i as int32 = 0 to items.Count( ) - 1
+        if ( items[ i ].kind <> "table" andalso items[ i ].kind <> "view" ) orelse len( ModuleOf( items[ i ] ) ) > 0 then continue for
+        dim as string q = engine.QuoteName( items[ i ].nm )
+        dim as string why = WhyNot( db, "select * from " & q )
+        if len( why ) = 0 andalso items[ i ].kind = "table" then why = WhyNot( db, "delete from " & q )
+        if len( why ) = 0 andalso items[ i ].kind = "table" then why = WhyNot( db, "insert into " & q & " default values" )
+        dim as boolean known = false
+        for k as int32 = 0 to lost.Count( ) - 1
+            if instr( why, "no such module" ) > 0 then known = true
+        next
+        if len( why ) > 0 andalso known = false then problems.Push( ucase( left( items[ i ].kind, 1 ) ) & mid( items[ i ].kind, 2 ) & " " & Shown( items[ i ].nm ) & ": " & Shown( why ) )
+    next
+    for i as int32 = 0 to items.Count( ) - 1
+        if codec.IsUtf8( items[ i ].nm & items[ i ].sql ) = false then
+            notes.Push( "The definition of the " & items[ i ].kind & " " & Shown( items[ i ].nm ) & " has text that is not UTF-8. convert-text does not change definitions" )
+        end if
+    next
+
+    dim as Array( of TextColumn ) columns
+    o = FindText( path, columns )
+    if o.IsOk( ) = false then return o
+    for i as int32 = 0 to columns.Count( ) - 1
+        dim as TextColumn c = columns[ i ]
+        if c.Old > c.Binary then notes.Push( Shown( c.Table ) & "." & Shown( c.Column ) & " has " & ( c.Old - c.Binary ) & " texts that are not UTF-8, such as """ & Shown( c.Sample ) & """. See convert-text" )
+    next
+    return Done( )
+end function

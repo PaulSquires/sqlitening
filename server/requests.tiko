@@ -2,6 +2,7 @@
 #import "std/fs"
 #import "std/outcome"
 #import "sqlitening/engine"
+#import "sqlitening/procs"
 #import "sqlitening/slerror"
 #import "sqlitening/wire"
 using outcome
@@ -139,8 +140,11 @@ function DoOpen( byval c as Conn ptr, byref q as wire.Unpacker, byref a as wire.
         isNew = cbool( fs.Exists( full ) = false )
         if isNew andalso config.CreateDatabases = false then return Refuse( SlFailure( SL_ACCESS_DENIED ) )
     end if
+    dim as BoolResult may = AskAccess( c, procs.ACCESS_OPEN, nm, pw, readOnly )
+    if may.IsOk( ) = false then return may
     dim as ServerDb ptr d = new ServerDb
     dim as BoolResult r = OpenFile( d->db, full, flags, isNew )
+    if r.IsOk( ) then r = AfterOpen( c, d->db, nm, pw, readOnly )
     if r.IsOk( ) = false then
         delete d
         return r
@@ -321,6 +325,8 @@ function DoAttach( byval c as Conn ptr, byref q as wire.Unpacker ) as BoolResult
         if p.IsOk( ) = false then return Refuse( p.Failure( ) )
         full = p.Value( )
     end if
+    dim as BoolResult may = AskAccess( c, procs.ACCESS_ATTACH, nm, pw, d->readOnly )
+    if may.IsOk( ) = false then return may
     dim as engine.BoolResult r = d->db.Attach( full, asName )
     if r.IsOk( ) = false then return Refuse( r.Failure( ) )
     return Done( )
@@ -344,6 +350,8 @@ function DoCopy( byval c as Conn ptr, byref q as wire.Unpacker, byref a as wire.
         full = p.Value( )
         if config.CreateDatabases = false andalso fs.Exists( full ) = false then return Refuse( SlFailure( SL_ACCESS_DENIED ) )
     end if
+    dim as BoolResult may = AskAccess( c, procs.ACCESS_OPEN, nm, pw )
+    if may.IsOk( ) = false then return may
     dim as ServerDb ptr n = new ServerDb
     dim as engine.BoolResult r = d->db.CopyInto( n->db, full, dbName, pages, sleepMs, engine.OPEN_CREATE or engine.OPEN_NO_ATTACH or engine.OPEN_NEVER_WAIT )
     if r.IsOk( ) = false then
@@ -354,6 +362,11 @@ function DoCopy( byval c as Conn ptr, byref q as wire.Unpacker, byref a as wire.
         return Refuse( iif( opened, SlFailure( SL_MISC_ERROR ), r.Failure( ) ) )
     end if
     if keep then
+        may = AfterOpen( c, n->db, nm, pw, false )
+        if may.IsOk( ) = false then
+            delete n
+            return may
+        end if
         n->busyMs = engine.DEFAULT_BUSY_MS
         DbAdd( c, n )
         a.Number( n->id )
@@ -364,12 +377,14 @@ function DoCopy( byval c as Conn ptr, byref q as wire.Unpacker, byref a as wire.
     return Done( )
 end function
 
-function DoGetFile( byref q as wire.Unpacker, byref a as wire.Packer ) as BoolResult
+function DoGetFile( byval c as Conn ptr, byref q as wire.Unpacker, byref a as wire.Packer ) as BoolResult
     dim as string asked = q.Text( )
     if q.IsWhole( ) = false then return Refuse( SlFailure( SL_INVALID_STRING_OR_REQUEST ) )
     dim as string whole = Part( asked, chr( 11 ), 1 )
     dim as PathResult p = ResolvePath( Part( whole, chr( 8 ), 1 ), Part( whole, chr( 8 ), 2 ), ACCESS_GET, true )
     if p.IsOk( ) = false then return Refuse( p.Failure( ) )
+    dim as BoolResult may = AskAccess( c, procs.ACCESS_GET_FILE, Part( whole, chr( 8 ), 1 ), Part( whole, chr( 8 ), 2 ), true )
+    if may.IsOk( ) = false then return may
     dim as engine.StringResult r = engine.GetNamed( p.Value( ), asked )
     if r.IsOk( ) = false then return Refuse( r.Failure( ) )
     a.Text( r.Value( ) )
@@ -388,6 +403,8 @@ function DoPutFile( byval c as Conn ptr, byref q as wire.Unpacker ) as BoolResul
     dim as string whole = Part( asked, chr( 11 ), 1 )
     dim as PathResult p = ResolvePath( Part( whole, chr( 8 ), 1 ), Part( whole, chr( 8 ), 2 ), ACCESS_PUT, cbool( ( flags and wire.PUT_CREATE ) = 0 ) )
     if p.IsOk( ) = false then return Refuse( p.Failure( ) )
+    dim as BoolResult may = AskAccess( c, procs.ACCESS_PUT_FILE, Part( whole, chr( 8 ), 1 ), Part( whole, chr( 8 ), 2 ) )
+    if may.IsOk( ) = false then return may
     '' One at a time, as 1.70 does: changing an INI file is reading it and writing it again.
     mutexlock( fileMutex )
     dim as engine.BoolResult r = engine.PutNamed( p.Value( ), asked, dat, cbool( ( flags and wire.PUT_CUT_OFF ) <> 0 ), _
@@ -418,8 +435,9 @@ function DoRequest( byval c as Conn ptr ) as BoolResult
     case wire.MSG_CLOSE_SET   : DropSet( c, q.Number( ) )
     case wire.MSG_ATTACH      : r = DoAttach( c, q )
     case wire.MSG_COPY        : r = DoCopy( c, q, a )
-    case wire.MSG_GET_FILE    : r = DoGetFile( q, a )
+    case wire.MSG_GET_FILE    : r = DoGetFile( c, q, a )
     case wire.MSG_PUT_FILE    : r = DoPutFile( c, q )
+    case wire.MSG_RUN_PROC    : r = DoRunProc( c, q, a )
     case wire.MSG_RELOAD      : r = iif( c->role = ROLE_ADMIN, ReloadJob( ), Refuse( SlFailure( SL_ACCESS_DENIED ) ) )
     case wire.MSG_CHANGES, wire.MSG_BUSY_MS, wire.MSG_TYPES
         dim as ServerDb ptr d = DbOf( c, q.Number( ) )

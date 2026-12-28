@@ -1,4 +1,5 @@
 #module "server"
+#import "sqlitening/codec"
 #import "std/testing"
 #import "std/net"
 #import "sqlitening/engine"
@@ -27,9 +28,9 @@ test "address lists"
 end test
 
 test "names in Windows' Western code page become UTF-8, and UTF-8 stays"
-    testing.ExpectEq( NameFromOld( "plain.db3" ), "plain.db3" )
-    testing.ExpectEq( NameFromOld( "Gr" & chr( &hF6, &hDF ) & "e" & chr( &h80 ) ), "Gr" & chr( &hC3, &hB6, &hC3, &h9F ) & "e" & chr( &hE2, &h82, &hAC ) )
-    testing.ExpectEq( NameFromOld( "Gr" & chr( &hC3, &hB6 ) ), "Gr" & chr( &hC3, &hB6 ) )
+    testing.ExpectEq( codec.ToUtf8( "plain.db3" ), "plain.db3" )
+    testing.ExpectEq( codec.ToUtf8( "Gr" & chr( &hF6, &hDF ) & "e" & chr( &h80 ) ), "Gr" & chr( &hC3, &hB6, &hC3, &h9F ) & "e" & chr( &hE2, &h82, &hAC ) )
+    testing.ExpectEq( codec.ToUtf8( "Gr" & chr( &hC3, &hB6 ) ), "Gr" & chr( &hC3, &hB6 ) )
     testing.ExpectEq( FileFromOld( chr( &hF6, 8, &hF6 ) ), chr( &hC3, &hB6, 8, &hF6 ) )        '' the password as it is
 end test
 

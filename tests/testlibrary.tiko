@@ -1,0 +1,113 @@
+#cmdline "-dll -mt"
+#import "sqlitening/sqlitening"
+using sqlitening
+'' The library that procs_test.tiko compiles and loads.
+
+dim shared as any ptr mutex
+dim shared as int32 connected
+mutex = mutexcreate( )
+
+'' Gives back what it was given, so that every value can be seen to pass both ways.
+function Echo( byval db as uinteger, byval connection as int64, byref parm1 as int32, byref parm2 as int32, _
+               byref parm3 as string, byref parm4 as string ) as int32
+    swap parm1, parm2
+    dim as string t = parm3
+    parm3 = parm4
+    parm4 = t
+    return 0
+end function
+
+'' parm3 is SQL for the caller's database; parm4 gets the first value it gives.
+function OnCaller( byval db as uinteger, byval connection as int64, byref parm1 as int32, byref parm2 as int32, _
+                   byref parm3 as string, byref parm4 as string ) as int32
+    if slOpen( str( db ) ) <> 0 then return slGetErrorNumber( )
+    if slSel( parm3 ) <> 0 then
+        parm4 = slGetError( )
+        return slGetErrorNumber( )
+    end if
+    if slGetRow( ) then parm4 = slF( 1 )
+    '' The set is left open on purpose.
+    parm1 = connection
+    return 0
+end function
+
+'' Opens a file of its own, and leaves it open on purpose.
+function OwnFile( byval db as uinteger, byval connection as int64, byref parm1 as int32, byref parm2 as int32, _
+                  byref parm3 as string, byref parm4 as string ) as int32
+    if slOpen( parm3, "C" ) <> 0 then return slGetErrorNumber( )
+    if slExe( "create table if not exists N( n ); insert into N values( 1 )" ) <> 0 then return slGetErrorNumber( )
+    parm1 = valint( slSelStr( "select count(*) from N" ) )
+    return 0
+end function
+
+'' An error that nobody asked to be returned would end a program. Here it must not.
+function Failing( byval db as uinteger, byval connection as int64, byref parm1 as int32, byref parm2 as int32, _
+                  byref parm3 as string, byref parm4 as string ) as int32
+    slSetProcessMods( "e" )
+    slExe( "this is not SQL", "e" )
+    parm3 = slGetError( )
+    return -21
+end function
+
+'' Holds the caller's database for parm1 milliseconds.
+function HoldIt( byval db as uinteger, byval connection as int64, byref parm1 as int32, byref parm2 as int32, _
+                 byref parm3 as string, byref parm4 as string ) as int32
+    if slOpen( str( db ) ) <> 0 then return slGetErrorNumber( )
+    if slExe( "begin immediate" ) <> 0 then return slGetErrorNumber( )
+    sleep parm1, 1
+    return slExe( "commit" )
+end function
+
+function Connected_( byref c as const slConnection ) as int32
+    slServerLog( "exit connect " & c.Address & " [" & c.Account & "]" )
+    mutexlock( mutex )
+    connected += 1
+    dim as int32 n = connected
+    mutexunlock( mutex )
+    return iif( n > 2, 99, 0 )
+end function
+
+sub Disconnected( byref c as const slConnection )
+    mutexlock( mutex )
+    connected -= 1
+    mutexunlock( mutex )
+    slServerLog( "exit disconnect" )
+end sub
+
+function MayUse( byref c as const slConnection, byval kind as int32, byref nm as const string, byref password as const string, _
+                 byval readOnly as boolean ) as int32
+    slServerLog( "exit access " & kind & " " & nm & " " & password & iif( readOnly, " reads", "" ) )
+    return iif( instr( nm, "secret" ) > 0, SQLitening_AccessDenied, 0 )
+end function
+
+function Opened( byref c as const slConnection, byval db as uinteger, byref nm as const string, byref password as const string ) as int32
+    slServerLog( "exit open " & nm )
+    if slOpen( str( db ) ) <> 0 then return slGetErrorNumber( )
+    if instr( nm, "marked" ) > 0 then return slExe( "create table if not exists Mark( m )" )
+    return iif( instr( nm, "never" ) > 0, 77, 0 )
+end function
+
+function Starting( ) as int32
+    slServerLog( "exit start" )
+    return 0
+end function
+
+sub Stopping( )
+    slServerLog( "exit stop" )
+end sub
+
+slAddProc( "Echo", @Echo )
+slAddProc( "OnCaller", @OnCaller )
+slAddProc( "OwnFile", @OwnFile )
+slAddProc( "Failing", @Failing )
+slAddProc( "HoldIt", @HoldIt )
+slOnConnect( @Connected_ )
+slOnDisconnect( @Disconnected )
+slOnAccess( @MayUse )
+slOnOpen( @Opened )
+slOnStart( @Starting )
+slOnStop( @Stopping )
+
+function SQLiteningLibrary cdecl alias "SQLiteningLibrary" ( byval host as any ptr, byval table as any ptr ) as int32 export
+    return slLibrary( host, table )
+end function

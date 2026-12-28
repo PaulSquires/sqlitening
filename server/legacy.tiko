@@ -120,56 +120,13 @@ end function
 
 '' -------------------------------------------------------------- texts and rows
 
-function IsUtf8( byref s as const string ) as boolean
-    dim as integer i = 0
-    do while i < len( s )
-        dim as int32 more = 0
-        if s[ i ] >= &hF0 andalso s[ i ] < &hF5 then
-            more = 3
-        elseif s[ i ] >= &hE0 andalso s[ i ] < &hF0 then
-            more = 2
-        elseif s[ i ] >= &hC2 andalso s[ i ] < &hE0 then
-            more = 1
-        elseif s[ i ] > 127 then
-            return false
-        end if
-        for k as int32 = 1 to more
-            if i + k >= len( s ) orelse ( s[ i + k ] and &hC0 ) <> &h80 then return false
-        next
-        i += more + 1
-    loop
-    return true
-end function
-
-'' Names from a PowerBASIC program are in Windows' Western code page; here they are UTF-8.
-function NameFromOld( byref s as const string ) as string
-    if IsUtf8( s ) then return s
-    '' What 1252 has in place of the control characters 128 to 159.
-    static as const uint16 special( 0 to 31 ) = { _
-        &h20AC, &h81, &h201A, &h0192, &h201E, &h2026, &h2020, &h2021, &h02C6, &h2030, &h0160, &h2039, &h0152, &h8D, &h017D, &h8F, _
-        &h90, &h2018, &h2019, &h201C, &h201D, &h2022, &h2013, &h2014, &h02DC, &h2122, &h0161, &h203A, &h0153, &h9D, &h017E, &h0178 }
-    dim as string r
-    for i as integer = 0 to len( s ) - 1
-        dim as uint32 u = s[ i ]
-        if u >= 128 andalso u < 160 then u = special( u - 128 )
-        if u < 128 then
-            r &= chr( u )
-        elseif u < &h800 then
-            r &= chr( &hC0 or ( u shr 6 ), &h80 or ( u and 63 ) )
-        else
-            r &= chr( &hE0 or ( u shr 12 ), &h80 or ( ( u shr 6 ) and 63 ), &h80 or ( u and 63 ) )
-        end if
-    next
-    return r
-end function
-
 '' "name<BS>password..." with the name converted.
 function FileFromOld( byref s as const string ) as string
     dim as integer e = 0
     do while e < len( s ) andalso s[ e ] <> 8 andalso s[ e ] <> 11
         e += 1
     loop
-    return NameFromOld( left( s, e ) ) & mid( s, e + 1 )
+    return codec.ToUtf8( left( s, e ) ) & mid( s, e + 1 )
 end function
 
 '' A chunk of rows in the old form: each row its length, then for each value a byte with its
@@ -341,7 +298,7 @@ function OldOpen( byval c as Conn ptr, byval flags as uint32, byref dat as const
         LoadFrom( q, p )
         r = DoOpenHandle( c, q, a )
     else
-        p.Text( NameFromOld( nm ) )
+        p.Text( codec.ToUtf8( nm ) )
         p.Text( pw )
         '' SQLite's flags: 1 read only, 4 create.
         p.Number( iif( ( flags and 1 ) <> 0, engine.OPEN_READ_ONLY, iif( ( flags and 4 ) <> 0, engine.OPEN_CREATE, 0 ) ) )
@@ -423,7 +380,7 @@ function DoOldRequest( byval c as Conn ptr ) as BoolResult
         c->answer = OldResult( OldCount( d->db.TotalChanges( ) ) )
     case OLD_ATTACH
         dim as string file = Part( dat, chr( 11 ), 1 )
-        p.Number( v1 ) : p.Text( NameFromOld( Part( file, chr( 8 ), 1 ) ) ) : p.Text( Part( file, chr( 8 ), 2 ) ) : p.Text( Part( dat, chr( 11 ), 2 ) )
+        p.Number( v1 ) : p.Text( codec.ToUtf8( Part( file, chr( 8 ), 1 ) ) ) : p.Text( Part( file, chr( 8 ), 2 ) ) : p.Text( Part( dat, chr( 11 ), 2 ) )
         LoadFrom( q, p )
         return DoAttach( c, q )
     case OLD_CLOSE
@@ -453,7 +410,7 @@ function DoOldRequest( byval c as Conn ptr ) as BoolResult
     case OLD_GET_FILE
         p.Text( FileFromOld( dat ) )
         LoadFrom( q, p )
-        dim as BoolResult r = DoGetFile( q, a )
+        dim as BoolResult r = DoGetFile( c, q, a )
         if r.IsOk( ) = false then return r
         LoadFrom( q, a )
         c->answer = OldAnswer( 0, 0, q.Text( ) )
@@ -467,11 +424,19 @@ function DoOldRequest( byval c as Conn ptr ) as BoolResult
         LoadFrom( q, p )
         return DoPutFile( c, q )
     case OLD_RUN_PROC
-        '' No Procs yet. The client takes its parameters back from the answer.
+        '' The client takes its parameters back from the answer, also after a failure.
         dim as string nm, t3, t4
         dim as integer at = 8
         if TakeText( dat, at, nm ) = false orelse TakeText( dat, at, t3 ) = false orelse TakeText( dat, at, t4 ) = false then return BadOldRequest( )
-        c->answer = OldAnswer( SL_INVALID_STRING_OR_REQUEST, 0, left( dat, 8 ) & OldText( t3 ) & OldText( t4 ) )
+        dim as int32 parm1 = codec.UnpackU32( dat, 0 ), parm2 = codec.UnpackU32( dat, 4 ), number
+        dim as ServerDb ptr d = nullptr
+        if v1 <> 0 then
+            d = DbOf( c, v1 )
+            if d = nullptr then return Refuse( SlFailure( SL_NO_OPEN_DATABASE ) )
+        end if
+        dim as BoolResult r = RunProcFor( c, d, nm, parm1, parm2, t3, t4, number )
+        if r.IsOk( ) = false then number = r.Failure( ).Number( )
+        c->answer = OldAnswer( number, 0, codec.PackU32( parm1 ) & codec.PackU32( parm2 ) & OldText( t3 ) & OldText( t4 ) )
     case OLD_STATUS
         select case v2
         case 1, 2 : c->answer = OldAnswer( 0, 0, StatusText( v2 ) )
@@ -529,12 +494,16 @@ async function GreetOld( byval c as Conn ptr ) as boolean
     end if
     dim as string dat = mid( c->request.body, 9 )
     mutexlock( connMutex )              '' lists of connections are made on other threads
-    c->user = NameFromOld( Part( dat, chr( 8 ), 1 ) )
-    c->computer = NameFromOld( Part( dat, chr( 8 ), 2 ) )
+    c->user = codec.ToUtf8( Part( dat, chr( 8 ), 1 ) )
+    c->computer = codec.ToUtf8( Part( dat, chr( 8 ), 2 ) )
     mutexunlock( connMutex )
     dim as int32 number = -1
     if codec.UnpackU32( c->request.body, 0 ) <> OLD_VERSION then number = SL_VERSION_CONFLICT
     if c->refused then number = SL_MAX_CONNECTIONS
+    if number = -1 then
+        dim as boolean may = await MayConnect( c )
+        if may = false then number = SL_ACCESS_DENIED
+    end if
     if number = -1 then
         c->greeted = true
         c->role = ROLE_WRITER

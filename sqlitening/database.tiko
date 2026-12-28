@@ -148,15 +148,19 @@ public function slOpen( byref fileName as const string = "", byref mods as const
         end if
         s.stackSeen = true
     end if
+    if OnlyOf( nm, "0123456789" ) = false then nm = LocalPath( nm )
     dim as OpenDb ptr d
     dim as BoolResult r
     if len( nm ) > 0 andalso OnlyOf( nm, "0123456789" ) then
         if Has( mods, "CR" ) orelse fileName <> nm then return HandleNumber( s, SL_MISC_ERROR, what, mods )
         dim as OpenDb ptr owner = DbFind( -1, valulng( nm ), nullptr )
-        if owner = nullptr then return Handle( s, SlFailure( SL_MISC_ERROR, "Miscellaneous error. There is no open database with this handle." ), what, mods )
+        dim as boolean isLent = cbool( owner = nullptr andalso s.lentDb <> 0 andalso valulng( nm ) = s.lentDb )
+        if owner = nullptr andalso isLent = false then
+            return Handle( s, SlFailure( SL_MISC_ERROR, "Miscellaneous error. There is no open database with this handle." ), what, mods )
+        end if
         d = DbNew( )
         d->owner = owner
-        r = d->db.db.Adopt( owner->db.db.Handle( ) )
+        r = d->db.db.Adopt( iif( isLent, cast( any ptr, s.lentDb ), iif( owner = nullptr, nullptr, owner->db.db.Handle( ) ) ) )
         if r.IsOk( ) andalso Has( mods, "T" ) then discard d->db.SetBusyMs( busyMs )
     else
         if IsMemory( nm ) = false andalso Has( mods, "C" ) = false andalso fs.Exists( nm ) = false then
@@ -211,6 +215,7 @@ public function slAttach( byref fileName as const string, byref asName as const 
     dim byref as ThreadState s = Mine( )
     dim as string nm = BareName( fileName )
     dim as string what = "Attach """ & nm & """"
+    if s.remote = false then nm = LocalPath( nm )
     if s.remote = false andalso IsMemory( nm ) = false andalso fs.Exists( nm ) = false then return HandleNumber( s, SL_FILE_DOES_NOT_EXIST, what, mods )
     dim as Session ptr db = Current( s )
     if db = nullptr then return HandleNumber( s, SL_NO_OPEN_DATABASE, what, mods )
@@ -227,6 +232,7 @@ public function slCopyDatabase( byref destination as const string, byref mods as
     dim as Session ptr db = Current( s )
     if db = nullptr then return HandleNumber( s, SL_NO_OPEN_DATABASE, what, mods )
     dim as string nm = BareName( destination )
+    if s.remote = false then nm = LocalPath( nm )
     dim as OpenDb ptr d = DbNew( )
     dim as int32 pages = ModNumber( mods, "P", 100 )
     dim as BoolResult r = db->CopyInto( d->db, iif( IsMemory( nm ), lcase( nm ), nm ), Part( destination, slBS, 2 ), _

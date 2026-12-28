@@ -49,6 +49,9 @@ public enum MessageKind
     MSG_KILL                                    '' number connection -> nothing
     MSG_LOGIN                                   '' text user, text password -> number role
     MSG_RELOAD                                  '' -> nothing
+    '' Number database or 0, text library, entry and password as in slRunProc, number parm1, number
+    '' parm2, text parm3, text parm4 -> number the Proc's result, then the four parameters
+    MSG_RUN_PROC
 
     MSG_DONE = 100
     MSG_FAILED                                  '' number error, text error

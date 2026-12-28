@@ -1,0 +1,240 @@
+#module "procs"
+#import "std/fs"
+#import "std/outcome"
+#import "sqlitening/engine"
+#import "sqlitening/slerror"
+using outcome
+using slerror
+'' procs -- loading libraries with Procs and exits, and calling them
+''
+''     dim as procs.Library ptr l = procs.Load( "SQLiteningProcsA.dll" )?
+''     dim as int32 number = l->Run( "Entry1", db, 0, a, b, c, d )
+''
+'' A library is a .dll or .so of its own, in tiko or in another language, with one exported
+'' function, SQLiteningLibrary. How to write one in tiko: sqlitening/library.tiko.
+''
+'' A library is never unloaded: its SQL functions and its threads may still be in use. It runs in
+'' the program that loads it, on any thread and on several at a time, and a crash in it ends that
+'' program.
+
+'' -------------------------------------------------------------- the interface, for C too
+
+'' A library with another number is refused. It changes when anything below does, or SqliteApi.
+public const INTERFACE_NUMBER = 1
+
+public type LogProc as sub cdecl( byval text as const ubyte ptr, byval size as int64 )
+public type SetTextProc as sub cdecl( byval target as any ptr, byval text as const ubyte ptr, byval size as int64 )
+
+'' What the program gives a library.
+public type HostTable
+    as int32 Interface
+    as const engine.SqliteApi ptr Sqlite    '' to be used in place of an SQLite of its own
+    as SetTextProc SetText
+    as const zstring ptr DataFolder         '' the server's, with a separator at its end; "" in local mode
+    as LogProc Log                          '' a line for the server's log; nothing in local mode
+end type
+
+'' One Proc to run. Texts have a size and may hold anything; names end with a zero byte.
+public type ProcCall
+    as const zstring ptr Name               '' in any case
+    as uinteger Db                          '' SQLite's handle of the open database, or 0
+    as int64 Connection                     '' the server's number for it; 0 in local mode
+    as int32 Parm1, Parm2                   '' in and out
+    as const ubyte ptr Parm3, Parm4
+    as int64 Size3, Size4
+    as any ptr Target3, Target4             '' SetText( Target3, ... ) changes Parm3
+    as int32 Found                          '' set to 1 when there is a Proc of this name
+end type
+
+public enum ExitKind
+    EXIT_CONNECT = 1                        '' a client may use the server now; not 0 ends the connection
+    EXIT_DISCONNECT = 2                     '' after EXIT_CONNECT, whatever that gave
+    EXIT_ACCESS = 3                         '' before a file is used or a Proc runs; not 0 is the client's error
+    EXIT_OPEN = 4                           '' a database is open; not 0 closes it again and is the client's error
+    EXIT_START = 101                        '' not 0: the server does not start
+    EXIT_STOP = 102
+end enum
+
+public enum AccessType                      '' as in 1.70
+    ACCESS_GET_FILE = 1
+    ACCESS_PUT_FILE = 2
+    ACCESS_OPEN = 4
+    ACCESS_ATTACH = 8
+    ACCESS_RUN_PROC = 16
+end enum
+
+public type ExitCall
+    as int32 Kind                           '' an ExitKind
+    as int32 Kind2                          '' an AccessType, for EXIT_ACCESS
+    as int64 Connection
+    as const zstring ptr User, Computer, Address, Account
+    as const zstring ptr Name, Password     '' for EXIT_ACCESS and EXIT_OPEN
+    as int32 ReadOnly                       '' for these two
+    as uinteger Db                          '' for EXIT_OPEN
+end type
+
+'' What a library gives the program. nullptr for what it does not have.
+public type LibraryTable
+    as int32 Interface
+    as int32 Exits                          '' 1 when it has any
+    as function cdecl( byval c as ProcCall ptr ) as int32 RunProc
+    as function cdecl( byval x as const ExitCall ptr ) as int32 RunExit
+end type
+
+'' The exported function: gives 0, or another number to be refused.
+public type LibraryProc as function cdecl( byval host as const HostTable ptr, byval lib_ as LibraryTable ptr ) as int32
+
+'' -------------------------------------------------------------- libraries
+
+public type Library
+    '' The Proc's own number, or SL_INVALID_STRING_OR_REQUEST with 'found' false.
+    declare const function Run( byref nm as const string, byval db as uinteger, byval connection as int64, byref parm1 as int32, _
+        byref parm2 as int32, byref parm3 as string, byref parm4 as string, byref found as boolean ) as int32
+    declare const function HasExits( ) as boolean
+    declare const function RunExit( byref x as const ExitCall ) as int32
+    as ustring Path
+    '' For this module only:
+    as LibraryTable m_t
+    as Library ptr m_next
+end type
+
+public type LibraryResult as Result( of Library ptr, SlFailure )
+
+dim shared as any ptr mutex
+dim shared as Library ptr firstLibrary
+dim shared as HostTable host
+dim shared as sub( byref text as const string ) logTo
+dim shared as string dataFolder
+mutex = mutexcreate( )
+host.DataFolder = strptr( dataFolder )
+
+sub SetText cdecl( byval target as any ptr, byval text as const ubyte ptr, byval size as int64 )
+    dim as string ptr s = target
+    if size <= 0 then
+        *s = ""
+        exit sub
+    end if
+    dim as string t = space( size )
+    fb_memcopy( t[ 0 ], *text, size )
+    swap *s, t
+end sub
+
+sub LogFromLibrary cdecl( byval text as const ubyte ptr, byval size as int64 )
+    if logTo = nullptr orelse size <= 0 then exit sub
+    dim as string t
+    SetText( @t, text, size )
+    logTo( t )
+end sub
+
+'' For a server, before it loads anything; and with nullptr and "" when it has stopped.
+public sub ForServer( byval log_ as sub( byref text as const string ), byref folder as const string )
+    logTo = log_
+    dataFolder = folder
+    host.DataFolder = strptr( dataFolder )
+end sub
+
+#ifdef TIKO_OS_WINDOWS
+extern "Windows"
+    declare function OsLoad alias "LoadLibraryExW" ( byval path as const any ptr, byval file as any ptr, byval flags as uint32 ) as any ptr
+    declare function OsFind alias "GetProcAddress" ( byval lib_ as any ptr, byval nm as const zstring ptr ) as any ptr
+    declare function OsErrorMode alias "SetThreadErrorMode" ( byval mode as uint32, byval old as uint32 ptr ) as int32
+    declare function OsLastError alias "GetLastError" ( ) as uint32
+end extern
+const NO_BOXES = 1
+const SEARCH_BESIDE_IT = 8                  '' libraries that this one needs may be beside it
+const WRONG_KIND = 193                      '' ERROR_BAD_EXE_FORMAT
+#else
+extern "c"
+    declare function OsLoad alias "dlopen" ( byval path as const zstring ptr, byval flags as int32 ) as any ptr
+    declare function OsFind alias "dlsym" ( byval lib_ as any ptr, byval nm as const zstring ptr ) as any ptr
+    declare function OsLastError alias "dlerror" ( ) as const zstring ptr
+end extern
+const LOAD_NOW = 2
+#endif
+
+function CanNot( byref path as const ustring, byref why as const ustring ) as LibraryResult
+    return Fail( of Library ptr, SlFailure )( SlFailure( SL_INVALID_STRING_OR_REQUEST, "The library " & path & " can not be used: " & why ) )
+end function
+
+'' With the mutex held.
+function LoadNew( byref path as const ustring ) as LibraryResult
+    if fs.Exists( path ) = false then return CanNot( path, "there is no such file" )
+#ifdef TIKO_OS_WINDOWS
+    dim as uint32 old
+    dim as ustring p = path
+    discard OsErrorMode( NO_BOXES, @old )
+    dim as any ptr h = OsLoad( strptr( p ), nullptr, SEARCH_BESIDE_IT )
+    dim as uint32 code = OsLastError( )
+    discard OsErrorMode( old, nullptr )
+    if h = nullptr andalso code = WRONG_KIND then return CanNot( path, "it is not a 64-bit library. Those of SQLitening 1.70 have to be ported" )
+    if h = nullptr then return CanNot( path, "Windows error " & code )
+#else
+    dim as string p = path
+    dim as any ptr h = OsLoad( p, LOAD_NOW )
+    if h = nullptr then
+        dim as string why = *OsLastError( )
+        return CanNot( path, why )
+    end if
+#endif
+    dim as LibraryProc start = OsFind( h, "SQLiteningLibrary" )
+    if start = nullptr then return CanNot( path, "it does not export SQLiteningLibrary" )
+    host.Interface = INTERFACE_NUMBER
+    host.Sqlite = engine.Sqlite( )
+    host.SetText = @SetText
+    host.Log = @LogFromLibrary
+    dim as Library ptr l = new Library
+    dim as int32 number = start( @host, @l->m_t )
+    if number <> 0 orelse l->m_t.Interface <> INTERFACE_NUMBER then
+        delete l
+        return CanNot( path, "it was made for another version of SQLitening. Compile it again" )
+    end if
+    l->Path = path
+    l->m_next = firstLibrary
+    firstLibrary = l
+    return Ok( of Library ptr, SlFailure )( l )
+end function
+
+'' From any thread. The same file is loaded only once.
+public function Load( byref path as const ustring ) as LibraryResult
+    dim as ustring same = path
+    dim as ustring full = fs.CanonicalPath( path, true ).ValueOr( same )
+    mutexlock( mutex )
+    defer mutexunlock( mutex )
+    dim as Library ptr l = firstLibrary
+    do while l <> nullptr
+        if l->Path = full then return Ok( of Library ptr, SlFailure )( l )
+        l = l->m_next
+    loop
+    return LoadNew( full )
+end function
+
+const function Library.Run( byref nm as const string, byval db as uinteger, byval connection as int64, byref parm1 as int32, _
+                            byref parm2 as int32, byref parm3 as string, byref parm4 as string, byref found as boolean ) as int32
+    found = false
+    if this.m_t.RunProc = nullptr then return SL_INVALID_STRING_OR_REQUEST
+    dim as string n = nm, new3 = parm3, new4 = parm4
+    dim as ProcCall c
+    c.Name = strptr( n )
+    c.Db = db
+    c.Connection = connection
+    c.Parm1 = parm1 : c.Parm2 = parm2
+    c.Parm3 = cast( const ubyte ptr, strptr( parm3 ) ) : c.Size3 = len( parm3 )
+    c.Parm4 = cast( const ubyte ptr, strptr( parm4 ) ) : c.Size4 = len( parm4 )
+    c.Target3 = @new3 : c.Target4 = @new4
+    dim as int32 number = this.m_t.RunProc( @c )
+    found = cbool( c.Found <> 0 )
+    if found = false then return SL_INVALID_STRING_OR_REQUEST
+    parm1 = c.Parm1 : parm2 = c.Parm2
+    swap parm3, new3
+    swap parm4, new4
+    return number
+end function
+
+const function Library.HasExits( ) as boolean
+    return cbool( this.m_t.Exits <> 0 andalso this.m_t.RunExit <> nullptr )
+end function
+
+const function Library.RunExit( byref x as const ExitCall ) as int32
+    if this.HasExits( ) = false then return 0
+    return this.m_t.RunExit( @x )
+end function

@@ -112,7 +112,7 @@ public function Install( byref p as Plan ) as BoolResult
     if lcase( account ) = "localsystem" then return Done( )
     dim as BoolResult g = Grant( p.Program, account, "RX" )
     for i as int32 = 0 to p.ReadFiles.Count( ) - 1
-        if g.IsOk( ) then g = Grant( p.ReadFiles[ i ], account, "R" )
+        if g.IsOk( ) then g = Grant( p.ReadFiles[ i ], account, iif( lcase( right( p.ReadFiles[ i ], 4 ) ) = ".dll", "RX", "R" ) )
     next
     for i as int32 = 0 to p.WriteFolders.Count( ) - 1
         if g.IsOk( ) then g = Grant( p.WriteFolders[ i ], account, "(OI)(CI)M" )

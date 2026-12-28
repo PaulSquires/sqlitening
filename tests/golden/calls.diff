@@ -29,6 +29,9 @@
 362	str|pragma busy_timeout	10000 [0 0 = No error]
 # slPutFile without a position replaces the whole file (decision D9).
 392	getfile|f.bin	0  [0 0 = No error]
+# The text says what is missing.
+425	runproc|AStoreOrder	-19 [-19 -19 = Invalid string or request. There is no library SQLiteningProcsA beside the program.]
+426	runproc|ZNothing	-19 [-19 -19 = Invalid string or request. There is no library SQLiteningProcsZ beside the program.]
 # SQLite now answers this pragma.
 431	str|pragma busy_timeout	50 [0 0 = No error]
 # SQLite words this message differently now.

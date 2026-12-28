@@ -1,0 +1,133 @@
+#module "migrate"
+#import "std/testing"
+#import "std/containers"
+#import "std/fs"
+#import "sqlitening/engine"
+#import "sqlitening/codec"
+using containers
+
+function Joined( byref a as Array( of ustring ) ) as string
+    dim as string r
+    for i as int32 = 0 to a.Count( ) - 1
+        r &= a[ i ] & chr( 10 )
+    next
+    return r
+end function
+
+function MakeOld( byref folder as const ustring, byref sql as const string ) as ustring
+    dim as ustring path = fs.PathJoin( folder, "old.db3" )
+    dim as engine.Database db
+    testing.ExpectEq( db.Open( path, engine.OPEN_CREATE ).IsOk( ), true )
+    dim as engine.BoolResult r = db.Exec( sql )
+    if r.IsOk( ) = false then testing.ExpectEq( r.Failure( ).Text( ), "" )
+    return path
+end function
+
+function FirstValue( byref path as const ustring, byref sql as const string ) as string
+    dim as engine.Database db
+    dim as engine.Statement st
+    if db.Open( path ).IsOk( ) = false orelse db.Prepare( st, sql ).IsOk( ) = false orelse st.NextRow( ).IsOk( ) = false then return "failed"
+    return st.Text( 0 )
+end function
+
+test "a good database has no problems, and is not changed"
+    dim as ustring f = fs.CreateTempDir( "slmig" ).Value( )
+    dim as ustring p = MakeOld( f, "create table T( a integer primary key, b text not null, c as ( b || 'x' ) ); insert into T( b ) values( 'caf" & chr( &hC3, &hA9 ) & "' );" _
+        & "create view V as select b from T; create trigger G after insert on T begin update T set b = b where a = new.a; end" )
+    dim as Array( of ustring ) problems, notes
+    testing.Expect( Check( p, problems, notes ).IsOk( ) )
+    testing.ExpectEq( Joined( problems ) & Joined( notes ), "" )
+    discard fs.RemoveDirAll( f )
+end test
+
+test "tables that need FTS3, and what uses them, are named"
+    dim as ustring f = fs.CreateTempDir( "slmig" ).Value( )
+    dim as ustring p = MakeOld( f, "create table Notes( n ); create table Find_( n ); pragma writable_schema = on; " _
+        & "insert into sqlite_master values( 'table', 'Find', 'Find', 0, 'CREATE VIRTUAL TABLE Find USING fts3(n)' ); " _
+        & "insert into sqlite_master values( 'trigger', 'Ins', 'Notes', 0, 'CREATE TRIGGER Ins after insert on Notes begin insert into Find values( new.n ); end' ); " _
+        & "insert into sqlite_master values( 'trigger', 'Fine', 'Notes', 0, 'CREATE TRIGGER Fine after insert on Notes begin insert into Find_ values( new.n ); end' )" )
+    dim as Array( of ustring ) problems, notes
+    testing.Expect( Check( p, problems, notes ).IsOk( ) )
+    dim as string all = Joined( problems )
+    testing.ExpectEq( problems.Count( ), 2 )
+    testing.Expect( cbool( instr( all, "Table Find can not be used: it needs FTS3" ) > 0 ) )
+    testing.Expect( cbool( instr( all, "Trigger Ins uses Find, so changing the table Notes fails" ) > 0 ) )
+    discard fs.RemoveDirAll( f )
+end test
+
+test "a damaged file, one that is no database, and one that is not there"
+    dim as ustring f = fs.CreateTempDir( "slmig" ).Value( )
+    dim as Array( of ustring ) problems, notes
+    testing.ExpectFalse( Check( fs.PathJoin( f, "none.db3" ), problems, notes ).IsOk( ) )
+    testing.Require( fs.WriteAllText( fs.PathJoin( f, "text" ), string( 5000, "x" ) ).IsOk( ) )
+    testing.ExpectFalse( Check( fs.PathJoin( f, "text" ), problems, notes ).IsOk( ) )
+    dim as ustring p = MakeOld( f, "create table T( a ); create index I on T( a ); insert into T values( 1 ), ( 2 ), ( 3 ); pragma writable_schema = on; " _
+        & "update sqlite_master set sql = 'CREATE INDEX I on T( a desc )' where name = 'I'" )
+    testing.Expect( Check( p, problems, notes ).IsOk( ) )
+    testing.Expect( cbool( instr( Joined( problems ), "Damaged: " ) > 0 ) )
+    discard fs.RemoveDirAll( f )
+end test
+
+test "old texts are found, and converted in a copy"
+    dim as ustring f = fs.CreateTempDir( "slmig" ).Value( )
+    dim as string e = chr( &hE9 ), utf = chr( &hC3, &hA9 ), euro = chr( &h80 )
+    dim as ustring p = MakeOld( f, "create table T( a text primary key, b, c ) without rowid; create index I on T( b ); create table Log( x ); " _
+        & "create trigger G after update on T begin insert into Log values( 1 ); end; " _
+        & "insert into T values( 'caf" & e & "', '" & euro & "5', x'E9' ), ( 'plain', 7, null ), ( 'done " & utf & "', 'z', 'z' ), ( 'k', cast( x'01E9' as text ), 'z' );" _
+        & "create table S( s ); insert into S values( '" & e & "' )" )
+    dim as Array( of TextColumn ) found
+    testing.Require( FindText( p, found ).IsOk( ) )
+    testing.RequireEq( found.Count( ), 3 )
+    testing.ExpectEq( found[ 0 ].Table & found[ 0 ].Column & found[ 0 ].Old, "Ss1" )
+    testing.ExpectEq( found[ 1 ].Table & found[ 1 ].Column & found[ 1 ].Old, "Ta1" )
+    testing.ExpectEq( found[ 2 ].Old, 2 )
+    testing.ExpectEq( found[ 2 ].Binary, 1 )
+    dim as ConvertOptions o
+    o.Skip.Push( "s.S" )
+    o.Include.Push( "t.b" )
+    dim as Array( of TextColumn ) did
+    dim as ustring n = fs.PathJoin( f, "new.db3" )
+    dim as BoolResult r = ConvertText( p, n, o, did )
+    if r.IsOk( ) = false then testing.ExpectEq( r.Failure( ).Text( ), "" )
+    testing.ExpectEq( FirstValue( n, "select group_concat( hex( a ) || '/' || hex( b ) || '/' || coalesce( hex( c ), '' ) || typeof( c ), ' ' order by a ) from T where a like 'caf%'" ), _
+        "636166C3A9/E282AC35/E9blob" )
+    testing.ExpectEq( FirstValue( n, "select typeof( b ) from T where a = 'plain'" ), "integer" )
+    testing.ExpectEq( FirstValue( n, "select count(*) from T where a = 'done " & utf & "'" ), "1" )
+    testing.ExpectEq( FirstValue( n, "select hex( b ) from T where a = 'k'" ), "01E9" )
+    testing.ExpectEq( FirstValue( n, "select hex( s ) from S" ), "E9" )
+    testing.ExpectEq( FirstValue( n, "select count(*) from Log" ), "0" )
+    testing.ExpectEq( FirstValue( n, "pragma integrity_check" ), "ok" )
+    '' The old one is as it was.
+    testing.ExpectEq( FirstValue( p, "select count(*) from T where hex( a ) = '636166E9'" ), "1" )
+    '' A column with binary data stays, unless it is named.
+    dim as ConvertOptions plain
+    dim as ustring n2 = fs.PathJoin( f, "new2.db3" )
+    testing.Expect( ConvertText( p, n2, plain, did ).IsOk( ) )
+    testing.ExpectEq( FirstValue( n2, "select hex( b ) from T where b like '%5'" ), "8035" )
+    testing.ExpectEq( FirstValue( n2, "select hex( s ) from S" ), "C3A9" )
+    '' Never over a file that is there.
+    testing.ExpectFalse( ConvertText( p, n, o, did ).IsOk( ) )
+    discard fs.RemoveDirAll( f )
+end test
+
+test "another code page, and two texts that would become the same"
+    dim as ustring f = fs.CreateTempDir( "slmig" ).Value( )
+    dim as ustring p = MakeOld( f, "create table T( a unique ); insert into T values( '" & chr( &hB9 ) & "' )" )
+    dim as ustring n = fs.PathJoin( f, "new.db3" )
+    dim as ConvertOptions o
+    dim as Array( of TextColumn ) did
+    o.CodePage = 1250
+    testing.Expect( ConvertText( p, n, o, did ).IsOk( ) )
+    testing.ExpectEq( FirstValue( n, "select hex( a ) from T" ), "C485" )
+    discard fs.RemoveFile( n )
+    o.CodePage = 1252
+    dim as engine.Database db
+    testing.Require( db.Open( p ).IsOk( ) )
+    testing.Require( db.Exec( "insert into T values( cast( x'C2B9' as text ) )" ).IsOk( ) )
+    db.Close( )
+    dim as BoolResult r = ConvertText( p, n, o, did )
+    testing.ExpectFalse( r.IsOk( ) )
+    if r.IsOk( ) = false then testing.Expect( cbool( left( r.Failure( ).Text( ), 5 ) = "T.a: " ) )
+    testing.ExpectFalse( fs.Exists( n ) )
+    discard fs.RemoveDirAll( f )
+end test

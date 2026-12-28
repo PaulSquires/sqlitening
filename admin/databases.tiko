@@ -1,0 +1,77 @@
+#module "admin"
+#import "std/cli"
+#import "std/containers"
+#import "sqlitening/codec"
+#import "sqlitening/migrate"
+using containers
+'' check-db and convert-text: the databases of an old server.
+
+function ShownText( byref s as const string ) as ustring
+    dim as string t = codec.ToUtf8( s )
+    for i as integer = 0 to len( t ) - 1
+        if t[ i ] < 32 orelse t[ i ] = 127 then t[ i ] = asc( "." )
+    next
+    dim as ustring u = t
+    if len( u ) > 60 then u = left( u, 60 ) & "..."
+    return u
+end function
+
+'' 0 when no database has a problem.
+public function CheckCommand( byref o as cli.Args ) as int32
+    dim as Array( of ustring ) files = o.GetList( "file" )
+    dim as int32 code = 0
+    for i as int32 = 0 to files.Count( ) - 1
+        dim as Array( of ustring ) problems, notes
+        dim as migrate.BoolResult r = migrate.Check( files[ i ], problems, notes )
+        if r.IsOk( ) = false then problems.Push( r.Failure( ).Text( ) )
+        print files[ i ] & ": " & iif( problems.Count( ) = 0, "no problems", problems.Count( ) & iif( problems.Count( ) = 1, " problem", " problems" ) )
+        for k as int32 = 0 to problems.Count( ) - 1
+            print "  PROBLEM  " & problems[ k ]
+        next
+        for k as int32 = 0 to notes.Count( ) - 1
+            print "  note     " & notes[ k ]
+        next
+        if problems.Count( ) > 0 then code = 1
+    next
+    return code
+end function
+
+public function ConvertCommand( byref o as cli.Args ) as int32
+    dim as ustring file = o.GetString( "file" ), target = o.GetString( "target" )
+    dim as Array( of migrate.TextColumn ) found
+    if len( target ) = 0 then
+        dim as migrate.BoolResult r = migrate.FindText( file, found )
+        if r.IsOk( ) = false then return Complain( r.Failure( ).Text( ) )
+        if found.Count( ) = 0 then
+            print "Every text is UTF-8. There is nothing to convert."
+            return 0
+        end if
+        print "Texts that are not UTF-8, read as code page 1252:"
+        for i as int32 = 0 to found.Count( ) - 1
+            dim as migrate.TextColumn c = found[ i ]
+            dim as ustring nm = c.Table & "." & c.Column
+            if c.Old > c.Binary then print "  " & nm & ": " & ( c.Old - c.Binary ) & ", such as """ & ShownText( c.Sample ) & """"
+            if c.Binary > 0 then print "  " & nm & ": " & c.Binary & " look like binary data, so the column stays as it is unless --include names it"
+        next
+        print "Nothing was changed. Name a new file to get a converted copy."
+        return 0
+    end if
+    dim as migrate.ConvertOptions how
+    how.CodePage = o.GetInt( "codepage" )
+    how.Skip = o.GetList( "skip" )
+    how.Include = o.GetList( "include" )
+    dim as migrate.BoolResult r = migrate.ConvertText( file, target, how, found )
+    if r.IsOk( ) = false then return Complain( r.Failure( ).Text( ) )
+    print "Written: " & target
+    for i as int32 = 0 to found.Count( ) - 1
+        dim as migrate.TextColumn c = found[ i ]
+        dim as ustring nm = c.Table & "." & c.Column
+        if c.Kept then
+            print "  " & nm & ": left as it is" & iif( c.Binary > 0, ", because it has values that look like binary data", "" )
+        else
+            print "  " & nm & ": " & c.Old & " converted"
+        end if
+    next
+    print "Use it only with programs that expect UTF-8. The old file is as it was."
+    return 0
+end function

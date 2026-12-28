@@ -243,7 +243,7 @@ function ReloadJob( ) as BoolResult
     dim as BoolResult r = config.Reload( n )
     if r.IsOk( ) = false then return r
     dim as boolean moved = cbool( n.Address <> config.Address orelse n.Port <> config.Port orelse n.DataFolder <> config.DataFolder _
-        orelse n.LegacyEnabled <> config.LegacyEnabled orelse n.LegacyAddress <> config.LegacyAddress orelse n.LegacyPort <> config.LegacyPort )
+        orelse n.LegacyEnabled <> config.LegacyEnabled orelse n.LegacyAddress <> config.LegacyAddress orelse n.LegacyPort <> config.LegacyPort orelse n.ExitLibrary <> config.ExitLibrary )
     n.LegacyEnabled = config.LegacyEnabled
     n.LegacyAddress = config.LegacyAddress
     n.LegacyPort = config.LegacyPort
@@ -254,14 +254,16 @@ function ReloadJob( ) as BoolResult
     n.Loops = config.Loops
     n.Log = config.Log
     n.Reload = config.Reload
+    n.ExitLibrary = config.ExitLibrary
     dim as tls.TlsConfig ready
     r = CheckSettings( n, ready )
+    if r.IsOk( ) then r = LoadLibraries( n )
     if r.IsOk( ) = false then return r
     mutexlock( rulesMutex )
     config = n
     identity = ready
     mutexunlock( rulesMutex )
-    LogLine( "Settings read again" & iif( moved, ". Addresses, ports and the data folder change at the next start", "" ) )
+    LogLine( "Settings read again" & iif( moved, ". Addresses, ports, the data folder and the exits change at the next start", "" ) )
     '' Whose account is gone or different must log in again.
     dim as int64 gone( any )
     dim as int32 count = 0

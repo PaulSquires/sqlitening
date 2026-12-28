@@ -38,6 +38,7 @@ type Conn
     as boolean isLegacy                 '' speaks the protocol of 1.70: legacy.tiko
     as float64 heardTime                '' of its last sign of life, for one of those
     as boolean mustRelease              '' its named locks, after this request
+    as boolean exitCalled               '' the connect exit, so the disconnect exit has to follow
     as boolean allowed                  '' logged in, or need not
     as AccountRole role
     as string account, accountHash      '' "" without a login
@@ -449,8 +450,13 @@ async function Login( byval c as Conn ptr ) as boolean
         await Send( c, FailedMessage( c, c->request.id, SlFailure( SL_ACCESS_DENIED, "Access denied. Wrong user or password." ) ) )
         return false
     end if
-    Allow( c )
     if config.LogConnections then LogLine( "Connection " & c->number & " logged in as " & c->account )
+    dim as boolean may = await MayConnect( c )
+    if may = false then
+        await Send( c, FailedMessage( c, c->request.id, SlFailure( SL_ACCESS_DENIED ) ) )
+        return false
+    end if
+    Allow( c )
     dim as wire.Packer a
     a.Number( c->role )
     await Send( c, wire.Frame( wire.MSG_DONE, c->request.id, a.Bytes( ) ) )
@@ -493,6 +499,11 @@ async function Greet( byval c as Conn ptr ) as boolean
     a.Number( iif( mustLogin, 1, 0 ) )
     c->greeted = true
     if mustLogin = false then
+        dim as boolean may = await MayConnect( c )
+        if may = false then
+            await Send( c, FailedMessage( c, c->request.id, SlFailure( SL_ACCESS_DENIED ) ) )
+            return false
+        end if
         c->role = iif( c->isLocal, ROLE_ADMIN, ROLE_WRITER )
         Allow( c )
     end if
@@ -645,6 +656,7 @@ async sub Serve( byval c as Conn ptr )
     ConnDrop( c )
     LocksReleaseAll( c )
     if c->dbs <> nullptr orelse c->sets <> nullptr then discard await async.Offload( of boolean, Conn ptr )( @CleanUpJob, c )
+    if c->exitCalled then discard await async.Offload( of int32, Conn ptr )( @DisconnectExitJob, c )
     if c->greeted andalso config.LogConnections then LogLine( "Connection " & c->number & " ended" )
     if c->isTls then c->secure.Abort( )
     c->stream.Close( )

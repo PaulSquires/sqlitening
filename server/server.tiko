@@ -5,6 +5,7 @@
 #import "std/fs"
 #import "std/tls"
 #import "std/outcome"
+#import "sqlitening/procs"
 #import "sqlitening/slerror"
 using outcome
 using slerror
@@ -28,6 +29,7 @@ using slerror
 ''   locks.tiko      named locks
 ''   access.tiko     which files a client may use
 ''   accounts.tiko   users, passwords, and settings that change while it runs
+''   libraries.tiko  Procs and exits
 ''   legacy.tiko     clients of SQLitening 1.70, on a port of their own
 
 public type FileRule
@@ -36,6 +38,12 @@ public type FileRule
     '' in it only reads.
     as string Passwords
     as string ReadOnly                          '' more of them, that only read
+end type
+
+public type ProcLibrary
+    as string Letter                            '' "A" for the Procs that slRunProc calls AEntry1 and so on
+    as string Path
+    as procs.Library ptr Loaded                 '' set by the server
 end type
 
 public enum AccountRole
@@ -72,6 +80,10 @@ public type Settings
     as boolean LogConnections = true            '' connecting and disconnecting
     as boolean LogInvalid                       '' what is not from a SQLitening client
     as FileRule Files( any )
+    '' Libraries that run in this program: see the module procs.
+    as ProcLibrary ProcLibraries( any )
+    as FileRule ProcRules( any )                '' Name is such as AEntry1; Passwords as for a file
+    as string ExitLibrary
     '' For programs with the DLLs of 1.70. No encryption and no login: only this computer and the
     '' addresses in LegacyAllow, separated by commas, such as "192.168.1.0/24, 10.0.0.7".
     as boolean LegacyEnabled
@@ -282,6 +294,11 @@ public function Run( byref s as const Settings ) as BoolResult
     end if
     dataRoot = fs.CanonicalPath( s.DataFolder ).Value( )
     if right( dataRoot, 1 ) <> SEPARATOR then dataRoot &= SEPARATOR
+    procs.ForServer( @LogLine, dataRoot )
+    defer procs.ForServer( nullptr, "" )
+    good = LoadLibraries( config )
+    if good.IsOk( ) then good = LoadExits( config )
+    if good.IsOk( ) = false then return good
     loopCount = iif( s.Loops > 0, s.Loops, ( async.LoopCount( ) + 3 ) \ 4 )
     if loopCount > MAX_LOOPS then loopCount = MAX_LOOPS
     for i as int32 = 0 to MAX_LOOPS - 1
@@ -289,7 +306,10 @@ public function Run( byref s as const Settings ) as BoolResult
         loops( i ).firstConn = nullptr
     next
     startFailure = SlFailure( 0 )
+    dim as int32 number = CallExit( nullptr, procs.EXIT_START )
+    if number <> 0 then return Refuse( SlFailure( SL_MISC_ERROR, "The start exit refused with " & number ) )
     discard async.RunLoops( loopCount, @LoopMain )
+    discard CallExit( nullptr, procs.EXIT_STOP )
     if startFailure.Number( ) <> 0 then return Refuse( startFailure )
     LogLine( "Stopped" )
     return Done( )

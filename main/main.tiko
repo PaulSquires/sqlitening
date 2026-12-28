@@ -170,6 +170,10 @@ function ServiceCommand( byref a as cli.Args ) as int32
         for i as int32 = 0 to 2
             if fs.Exists( secrets( i ) ) then p.ReadFiles.Push( secrets( i ) )
         next
+        for i as int32 = lbound( all.Server.ProcLibraries ) to ubound( all.Server.ProcLibraries )
+            p.ReadFiles.Push( all.Server.ProcLibraries( i ).Path )
+        next
+        if len( all.Server.ExitLibrary ) > 0 then p.ReadFiles.Push( all.Server.ExitLibrary )
         p.WriteFolders.Push( all.Server.DataFolder )
         if len( all.LogFile ) > 0 then p.WriteFolders.Push( fs.PathParent( all.LogFile ) )
 #ifndef TIKO_OS_WINDOWS
@@ -228,6 +232,18 @@ scope
     dim byref as cli.Parser c = p.AddCommand( "import-config", "Make a settings file from SQLiteningServer.cfg of version 1.70" )
     c.AddPositional( "file", "The old file" ).Required( )
     c.AddOption( "config", "", "FILE", "Name of the new one, instead of sqlitening.toml" )
+end scope
+scope
+    dim byref as cli.Parser c = p.AddCommand( "check-db", "Look for what keeps a database of version 1.70 from working here" )
+    c.AddPositional( "file", "The databases; they are only read" ).Required( ).Many( )
+end scope
+scope
+    dim byref as cli.Parser c = p.AddCommand( "convert-text", "Show the texts that are not UTF-8, or make a copy of a database with them converted" )
+    c.AddPositional( "file", "The database; it is only read" ).Required( )
+    c.AddPositional( "target", "The copy to make" )
+    c.AddOption( "codepage", "", "N", "Windows code page of the old programs" ).AsInt( 1252 ).Range( 1, 65535 )
+    c.AddOption( "skip", "", "TABLE.COLUMN", "Leave this column as it is" ).Many( )
+    c.AddOption( "include", "", "TABLE.COLUMN", "Convert this column although some of its values look like binary data" ).Many( )
 end scope
 scope
     dim byref as cli.Parser c = p.AddCommand( "cert", "The server's certificate" )
@@ -320,6 +336,8 @@ case "serve"
     code = ServeCommand( )
 case "init"          : code = admin.InitCommand( o )
 case "import-config" : code = admin.ImportCommand( o )
+case "check-db"      : code = admin.CheckCommand( o )
+case "convert-text"  : code = admin.ConvertCommand( o )
 case "cert", "user", "service"
     if len( o.CommandName( ) ) = 0 then
         print "sqlitening " & what & " needs a command: see 'sqlitening " & what & " --help'"

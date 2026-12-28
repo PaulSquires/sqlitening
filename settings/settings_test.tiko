@@ -13,7 +13,8 @@ test "every setting is read, and files are relative to the settings file"
     dim as ustring f = NewFolder( ), p = fs.PathJoin( f, "s.toml" )
     discard fs.WriteAllText( p, !"[server]\naddress = \"0.0.0.0\"\nport = 5000\ndata = \"db\"\ncreateDatabases = true\nmaxConnections = 9\n" _
         & !"idleMinutes = -1\nchunkKB = 100\nreadAheadMB = 5\nloginAlways = true\ninsecure = true\n[log]\nfile = \"x.log\"\nmaxKB = 50\nkeep = 2\n" _
-        & !"connections = false\ninvalidMessages = true\n[legacy]\nenabled = true\naddress = \"0.0.0.0\"\nport = 6000\nallow = [ \"10.0.0.7\", \"192.168.1.0/24\" ]\n[files]\n\"a.db3\" = { passwords = [ \"one\", \"\" ], readOnly = [ \"two\" ] }\n\"b\" = { readOnly = [ \"r\" ] }\n\"c\" = { }\n" )
+        & !"connections = false\ninvalidMessages = true\n[legacy]\nenabled = true\naddress = \"0.0.0.0\"\nport = 6000\nallow = [ \"10.0.0.7\", \"192.168.1.0/24\" ]\n[files]\n\"a.db3\" = { passwords = [ \"one\", \"\" ], readOnly = [ \"two\" ] }\n\"b\" = { readOnly = [ \"r\" ] }\n\"c\" = { }\n" _
+        & !"[procs]\na = \"lib.dll\"\n[procRules]\n\"AEntry1\" = [ \"p\", \"q\" ]\nABad = [ ]\n[exits]\nlibrary = \"e.dll\"\n" )
     dim as LoadedResult r = Load( p )
     if r.IsOk( ) = false then testing.ExpectEq( r.Failure( ).Text( ), "" )
     testing.Require( r.IsOk( ) )
@@ -39,15 +40,22 @@ test "every setting is read, and files are relative to the settings file"
     testing.ExpectEq( a.Server.Files( 0 ).ReadOnly, "two" )
     testing.ExpectEq( a.Server.Files( 1 ).Passwords, NO_PASSWORD )
     testing.ExpectEq( a.Server.Files( 2 ).Passwords, "!" )
+    dim as string lib_ = fs.PathJoin( f, "lib.dll" ), exits_ = fs.PathJoin( f, "e.dll" )
+    testing.ExpectEq( a.Server.ProcLibraries( 0 ).Letter, "a" )
+    testing.ExpectEq( a.Server.ProcLibraries( 0 ).Path, lib_ )
+    testing.ExpectEq( a.Server.ProcRules( 0 ).Passwords, "p,q" )
+    testing.ExpectEq( a.Server.ProcRules( 1 ).Passwords, "!" )
+    testing.ExpectEq( a.Server.ExitLibrary, exits_ )
     discard fs.RemoveDirAll( f )
 end test
 
 test "what is wrong is said, with its place"
     dim as ustring f = NewFolder( ), p = fs.PathJoin( f, "s.toml" )
-    dim as ustring bad( 0 to 8 ) = { !"[server]\nprot = 1\n", !"[server]\nport = 70000\n", !"[server]\nport = \"x\"\n", !"[sever]\n", !"port = 1\n", _
-        !"[server\n", !"[files]\na = { password = [ \"x\" ] }\n", !"[tls]\ncertificate = \"none.pem\"\n", !"[legacy]\nallow = \"10.0.0.7\"\n" }
-    dim as string says( 0 to 8 ) = { "prot", "65535", "65535", "sever", "before the first section", "line 1", "readOnly", "none.pem", "192.168.1.7" }
-    for i as int32 = 0 to 8
+    dim as ustring bad( 0 to 10 ) = { !"[server]\nprot = 1\n", !"[server]\nport = 70000\n", !"[server]\nport = \"x\"\n", !"[sever]\n", !"port = 1\n", _
+        !"[server\n", !"[files]\na = { password = [ \"x\" ] }\n", !"[tls]\ncertificate = \"none.pem\"\n", !"[legacy]\nallow = \"10.0.0.7\"\n", _
+        !"[procs]\nAB = \"x.dll\"\n", !"[procRules]\nAEntry1 = \"x\"\n" }
+    dim as string says( 0 to 10 ) = { "prot", "65535", "65535", "sever", "before the first section", "line 1", "readOnly", "none.pem", "192.168.1.7", "one letter", "secret" }
+    for i as int32 = 0 to 10
         discard fs.WriteAllText( p, bad( i ) )
         dim as LoadedResult r = Load( p )
         testing.ExpectFalse( r.IsOk( ) )
@@ -107,5 +115,8 @@ test "the settings file of 1.70 becomes one that loads"
     testing.ExpectEq( b.Server.Files( 2 ).Passwords, "" )
     testing.ExpectEq( b.Server.Files( 3 ).Passwords, "!" )
     testing.ExpectEq( b.Server.Files( 4 ).ReadOnly, "a%" )
+    testing.RequireEq( ubound( b.Server.ProcRules ), 0 )
+    testing.ExpectEq( b.Server.ProcRules( 0 ).Name, "AEntry1" )
+    testing.ExpectEq( b.Server.ProcRules( 0 ).Passwords, "pass" )
     discard fs.RemoveDirAll( f )
 end test

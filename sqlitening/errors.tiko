@@ -12,6 +12,7 @@ public type slErrorHandler as function( byval number as int32, byref text as con
 
 dim shared as slErrorHandler onError
 dim shared as boolean returnErrors, showErrors, askErrors
+dim shared as boolean isLibrary                     '' library.tiko
 
 '' In place of the message box. nullptr goes back to it.
 public sub slOnError( byval handler as slErrorHandler )
@@ -107,6 +108,7 @@ end function
 '' they do not say to return errors. Gives the error number.
 function Handle( byref s as ThreadState, byref f as const SlFailure, byref statement as const string, byref mods as const string ) as int32
     KeepError( s, f )
+    if isLibrary then return f.Number( )            '' it must not end the program it is in, nor stop it with a box
     dim as boolean returning = false, showing = true, asking = false
     if instr( mods, "e" ) = 0 then
         if instr( mods, "E" ) > 0 then
@@ -138,7 +140,7 @@ end function
 '' After a failure: true to try again. Only a program with a window asks, as in 1.70, and only
 '' when no handler is set.
 function Retry( byref s as ThreadState, byref f as const SlFailure, byref statement as const string ) as boolean
-    if f.Number( ) <> 5 /' busy '/ orelse s.noRetry orelse onError <> nullptr orelse HasWindow( ) = false then return false
+    if f.Number( ) <> 5 /' busy '/ orelse s.noRetry orelse isLibrary orelse onError <> nullptr orelse HasWindow( ) = false then return false
     return cbool( MessageBox_( left( statement, 255 ) & chr( 13, 13 ) & "The above request was unsuccessful because the database is " _
         & "currently locked.  Want to try again?", BOX_YES_NO or BOX_QUESTION ) = PRESSED_YES )
 end function
