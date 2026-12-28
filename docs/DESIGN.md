@@ -2,7 +2,7 @@
 
 Status: **phases 0 to 6 built, 2026-12-28: the `sl*` calls work in local mode and through the new server,
 with encryption and accounts, Procs and exits, and as a Windows service. Unmodified programs can use it with
-the 1.70 DLLs. Before version 1.0 the Linux service and the guides need a test on clean machines (section 9).**
+the 1.70 DLLs. It also runs as a systemd service. Before version 1.0 the guides need a test on clean machines (section 9).**
 
 Section 2 records those decisions. The rest of the document follows them.
 
@@ -771,7 +771,9 @@ on a clean machine. `tiko test` passes 82 tests on Windows
   each with the reason in the event log. Users of the computer can not read the key, and the service can not change its program.
 - After `service remove` the profile that Windows made for the account stays, and Windows keeps it in use for
   a while [ran].
-- Not tested: the service on Linux; two physical machines; memory of many idle TLS connections; Ctrl+C on Windows; macOS.
+- As a systemd service, with `tests/service_linux.sh` on Ubuntu 22.04 in WSL [ran]: the same as on Windows, and a
+  Proc from a library. The reasons for a failed start are in the journal. Not tested there: a restart of the computer.
+- Not tested: two physical machines; memory of many idle TLS connections; Ctrl+C on Windows; macOS.
 
 ### Phase 5: legacy protocol (D1)
 
@@ -824,7 +826,7 @@ release) and on Linux x86-64 [ran].
 - **`import-config`** converts the passwords of Procs too.
 - [API.md](API.md), [MIGRATING.md](MIGRATING.md) and [SERVER.md](SERVER.md) are written.
 
-Before 1.0: install the Linux service; follow the guides on clean machines; use two physical machines. Also not
+Before 1.0: follow the guides on clean machines; use two physical machines. Also not
 tested: a library as part of the Windows service, `convert-text` on a real database of a user, macOS.
 
 ### Phase 7: typed async API (D6)

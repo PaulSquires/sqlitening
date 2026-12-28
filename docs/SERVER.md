@@ -10,7 +10,8 @@ To build the program from this repository:
 tiko -O2 main/main.tiko -x sqlitening.exe
 ```
 
-On Linux it needs OpenSSL 3 (`libssl.so.3`, `libcrypto.so.3`), which current distributions have.
+On Linux it needs OpenSSL 3 (`libssl.so.3`, `libcrypto.so.3`) and `libtinfo.so.6`, which current distributions have,
+and a system no older than the one it was built on.
 
 ## 1. Choose a folder
 

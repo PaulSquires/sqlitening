@@ -1,10 +1,11 @@
 #cmdline "-mt"
 #import "sqlitening/sqlitening"
 using sqlitening
-'' The client of service_windows.ps1:  servicecheck work|hold PORT [USER PASSWORD CERTIFICATE]
+'' The client of service_windows.ps1 and service_linux.sh:  servicecheck work|hold|proc PORT [USER PASSWORD CERTIFICATE]
 ''
 ''   work   connects, adds a row to check.db3 and prints how many there are
 ''   hold   connects and asks once in a while, until the connection is ended
+''   proc   calls Entry1 of examples/SQLiteningProcsA.tiko
 
 slSetProcessMods( "E0" )
 dim as string mods
@@ -20,6 +21,13 @@ sub Check( byval e as int32 )
 end sub
 
 Check( slConnect( "localhost", valint( command( 2 ) ), mods ) )
+if command( 1 ) = "proc" then
+    dim as int32 a, b
+    dim as string c, d
+    dim as int32 result = slRunProc( "AEntry1", a, b, c, d )
+    print "proc: "; result; " "; a; " "; c; " "; slGetError( )
+    end 0
+end if
 Check( slOpen( "check.db3", "C" ) )
 if command( 1 ) = "hold" then
     for i as int32 = 1 to 100
