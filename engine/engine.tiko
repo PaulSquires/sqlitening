@@ -1,0 +1,53 @@
+#module "engine"
+#import "std/outcome"
+#import "vendor/sqlite3" link static
+#import "sqlitening/slerror"
+#import "sqlitening/codec"
+using outcome
+using slerror
+'' engine -- databases, statements, row chunks and files, for local mode and for the server
+''
+''     dim as engine.Database db
+''     db.Open( "orders.db3", engine.OPEN_CREATE )?
+''     dim as engine.Statement st
+''     db.Prepare( st, "select id, name from customer" )?
+''     do while st.NextRow( )?
+''         print st.Text( 1 )
+''     loop
+''
+'' Text is a string of bytes, as stored: usually UTF-8, but a database written by a Windows
+'' program may hold anything. Columns count from 0, as in SQLite.
+''
+'' A Database and its Statements belong to one thread at a time. Only Interrupt( ) may be called
+'' from another one. Neither can be copied or moved.
+''
+''   database.tiko    Database: opening, running SQL, attaching, copying
+''   statement.tiko   Statement, and the cache of prepared ones
+''   rows.tiko        ChunkWriter and ChunkReader: rows as bytes, for the network
+''   files.tiko       GetFile and PutFile
+
+public type BoolResult as Result( of boolean, SlFailure )
+public type StringResult as Result( of string, SlFailure )
+
+function Refuse( byval number as int32 ) as BoolResult
+    return Fail( of boolean, SlFailure )( SlFailure( number ) )
+end function
+
+function Done( byval value as boolean = true ) as BoolResult
+    return Ok( of boolean, SlFailure )( value )
+end function
+
+public function SqliteVersion( ) as string
+    return *sqlite3_libversion( )
+end function
+
+'' A name for use in SQL: "my ""odd"" table".
+public function QuoteName( byref nm as const string ) as string
+    dim as string r = """"
+    for i as integer = 1 to len( nm )
+        dim as string c = mid( nm, i, 1 )
+        if c = """" then r &= """"
+        r &= c
+    next
+    return r & """"
+end function

@@ -1,0 +1,81 @@
+#import "std/testing"
+#import "sqlitening/codec"
+#import "sqlitening/slerror"
+'' Compares the codec with what SQLitening 1.70 made of the same values: golden/codec.txt,
+'' written by golden/codec.bas.
+
+type Outcome_
+    as string dat
+    as int32 number
+end type
+
+sub Take( byref o as Outcome_, byval r as codec.StringResult )
+    if r.IsOk( ) then o.dat = r.Value( ) else o.dat = "" : o.number = r.Failure( ).Number( )
+end sub
+
+function Has( byref mods as const string, byref letter as const string ) as boolean
+    return cbool( instr( mods, letter ) > 0 )
+end function
+
+'' The conversions in 1.70's order.
+function Convert( byref c as codec.Cipher, byref mods as const string, byref s as const string ) as Outcome_
+    dim as Outcome_ o
+    o.dat = s
+    if Has( mods, "C" ) then Take( o, codec.Compress( o.dat ) )
+    if o.number = 0 andalso Has( mods, "N" ) then Take( o, c.EncryptLegacy( o.dat ) )
+    if o.number = 0 andalso Has( mods, "D" ) then Take( o, c.Decrypt( o.dat ) )
+    if o.number = 0 andalso Has( mods, "U" ) then Take( o, codec.Uncompress( o.dat ) )
+    if o.number = 0 andalso Has( mods, "X" ) then o.dat = codec.ToHex( o.dat )
+    return o
+end function
+
+function NextWord( byref ln as string ) as string
+    dim as integer p = instr( ln, " " )
+    dim as string f = iif( p > 0, left( ln, p - 1 ), ln )
+    ln = iif( p > 0, mid( ln, p + 1 ), "" )
+    return f
+end function
+
+function Bytes( byref f as const string ) as string
+    return codec.FromHex( left( f, len( f ) - 1 ) )          '' each hex field ends with '-'
+end function
+
+test "the same results as SQLitening 1.70"
+    dim as int32 f = freefile( )
+    testing.RequireEq( open( "tests/golden/codec.txt" for input as #f ), 0 )
+    defer close( f )
+    dim as codec.Cipher c
+    dim as int32 lines = 0, junk = 0
+    do until eof( f )
+        dim as string ln
+        line input #f, ln
+        if len( ln ) = 0 then continue do
+        lines += 1
+        dim as string what = ln
+        dim as string op = NextWord( ln ), key = Bytes( NextWord( ln ) ), mods = NextWord( ln )
+        dim as string src = Bytes( NextWord( ln ) ), expected = Bytes( NextWord( ln ) )
+        dim as int32 number = valint( ln )
+        testing.Require( c.SetKey( key ).IsOk( ) )
+        dim as Outcome_ o
+        if op = "bind" then
+            dim as string conv = iif( Has( mods, "C" ), "C", "" ) & iif( Has( mods, "N" ), "N", "" )
+            dim as codec.BindKind kind = codec.BIND_BLOB
+            if Has( mods, "T" ) then kind = codec.BIND_TEXT
+            if len( conv ) = 0 andalso mods <> "." then kind = cast( codec.BindKind, asc( mods ) )
+            o = Convert( c, conv, src )
+            if o.number = 0 then o.dat = codec.BindDat( o.dat, kind )
+        else
+            o = Convert( c, mods, src )
+        end if
+        if number <> 0 then
+            testing.ExpectEq( o.number, number )
+        elseif o.number <> 0 then
+            junk += 1                                       '' 1.70 called damaged data a success
+        elseif o.dat <> expected then
+            testing.Fail( "differs: " & left( what, 160 ) )
+        end if
+    loop
+    testing.ExpectEq( lines, 80 )
+    '' Three values that are not encrypted, one with the wrong key, one that is not compressed.
+    testing.ExpectEq( junk, 5 )
+end test

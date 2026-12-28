@@ -1,0 +1,75 @@
+#module "engine"
+#import "std/outcome"
+#import "sqlitening/slerror"
+#import "std/fs"
+using outcome
+using slerror
+'' Whole files and parts of files, for slGetFile and slPutFile. Positions count from 1.
+
+function RefuseFile( byref e as const fs.FsError ) as SlFailure
+    if e.Code = fs.FS_NOT_FOUND then return SlFailure( SL_FILE_DOES_NOT_EXIST )
+    return SlFailure( SL_FILE_OPEN_GET_PUT_ERROR )
+end function
+
+'' A database in write-ahead mode with changes that are not yet in its main file.
+function HasPendingWal( byref path as const string, byref f as fs.File ) as boolean
+    dim as string head = space( 20 )
+    if f.ReadAt( 0, strptr( head ), 20 ).ValueOr( 0 ) <> 20 then return false
+    if left( head, 16 ) <> "SQLite format 3" & chr( 0 ) orelse head[ 18 ] <> 2 then return false
+    dim as fs.File wal
+    if wal.OpenRead( path & "-wal" ).IsOk( ) = false then return false
+    return cbool( wal.Size( ).ValueOr( 1 ) > 0 )
+end function
+
+'' size = -1 reads to the end. Past the end there is nothing, which is not a failure.
+public function GetFile( byref path as const string, byval position as int64 = 1, byval size as int64 = -1 ) as StringResult
+    if position < 1 orelse size < -1 then return Fail( of string, SlFailure )( SlFailure( SL_INVALID_STRING_OR_REQUEST ) )
+    dim as fs.File f
+    dim as fs.FsResultBool opened = f.OpenRead( path )
+    if opened.IsOk( ) = false then return Fail( of string, SlFailure )( RefuseFile( opened.Failure( ) ) )
+    if HasPendingWal( path, f ) then
+        return Fail( of string, SlFailure )( SlFailure( SL_FILE_OPEN_GET_PUT_ERROR, "Database is open in write-ahead mode; use slCopyDatabase" ) )
+    end if
+    dim as int64 total = f.Size( ).ValueOr( 0 ) - ( position - 1 )
+    if total <= 0 then return Ok( of string, SlFailure )( "" )
+    if size >= 0 andalso size < total then total = size
+    dim as string s = space( total )
+    dim as int64 got = 0
+    do while got < total
+        dim as fs.FsResultI64 r = f.ReadAt( position - 1 + got, cast( ubyte ptr, strptr( s ) ) + got, total - got )
+        if r.IsOk( ) = false then return Fail( of string, SlFailure )( RefuseFile( r.Failure( ) ) )
+        if r.Value( ) = 0 then exit do                  '' it became shorter meanwhile
+        got += r.Value( )
+    loop
+    return Ok( of string, SlFailure )( left( s, got ) )
+end function
+
+public const PUT_REPLACE = 0
+public const PUT_APPEND = -1
+
+'' position: PUT_REPLACE, PUT_APPEND, or where to write over what is there. Makes the file when needed.
+public function PutFile( byref path as const string, byref s as const string, byval position as int64 = PUT_REPLACE ) as BoolResult
+    if position < PUT_APPEND then return Refuse( SL_INVALID_STRING_OR_REQUEST )
+    dim as fs.OpenOptions o
+    if position = PUT_REPLACE then
+        o = fs.OpenOptionsWrite( )
+    elseif position = PUT_APPEND then
+        o = fs.OpenOptionsAppend( )
+    else
+        o.Write = true
+        o.Create = true
+    end if
+    dim as fs.File f
+    dim as fs.FsResultBool opened = f.Open( path, o )
+    if opened.IsOk( ) = false then return Fail( of boolean, SlFailure )( RefuseFile( opened.Failure( ) ) )
+    dim as int64 done_ = 0
+    do while done_ < len( s )
+        dim as const ubyte ptr p = cast( const ubyte ptr, strptr( s ) ) + done_
+        dim as fs.FsResultI64 r
+        if position > 0 then r = f.WriteAt( position - 1 + done_, p, len( s ) - done_ ) else r = f.Write( p, len( s ) - done_ )
+        if r.IsOk( ) = false then return Fail( of boolean, SlFailure )( RefuseFile( r.Failure( ) ) )
+        done_ += r.Value( )
+    loop
+    if f.Close( ).IsOk( ) = false then return Refuse( SL_FILE_OPEN_GET_PUT_ERROR )
+    return Done( )
+end function

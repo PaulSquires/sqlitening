@@ -239,6 +239,7 @@ Each of these goes in the migration guide.
 | FTS3 and R-Tree tables do not work | Decision D7 (section 4.3) |
 | `REAL` values read as text show up to 17 digits | A third is `0.33333333333333332` in SQLite 3.54.0 and was `0.333333333333333` in 3.7.13 [ran] |
 | `slGetFile` refuses a database that is open in write-ahead mode | The copy could miss recent changes (section 5.5) |
+| Decrypting with the wrong key gives -17, and uncompressing data that is not compressed gives -19 | The original returns rubbish and reports success [ran] |
 | Table names are always checked and quoted in internal SQL | The original builds some internal SQL from client text [read] |
 | `slSetProcessMods "L0"` and `"L1"` switch mode but load no DLL | Both modes are compiled in |
 | `slGetError` after a success is always `0 = No error` | The original gives several texts, depending on the call before [ran] |
@@ -283,6 +284,7 @@ The server never uses these paths. It always handles errors itself.
 | `sqlitening` | The `sl*` routines, ModChar parsing, per-thread state, error display |
 | `engine` | Databases, statements, statement cache, binding, row encoding, file access |
 | `codec` | Compression, both encryption formats, BindDat, hexadecimal |
+| `slerror` | The one failure type of these modules: a number and its text |
 | `wire` | Protocol messages and framing, shared by client and server |
 | `client` | Connecting, TLS, login, requests |
 | `server` | Listeners, sessions, locks, permissions, procs, admin, logging |
@@ -614,7 +616,7 @@ Each phase ends with something that works and can be reviewed. Later phases do n
 | TLS with private certificates, Windows and Linux | Done: section 7.1 |
 | Certificates, AES-GCM and password hashing from system libraries | Done: sections 5.10, 7.1 and 7.2 |
 | One package with several modules | Done: section 4.4. The publishing check still needs the real GitHub address |
-| Create the repository: Unlicense, `.gitignore`, `.gitattributes`, `tiko.toml`, scripts | **Open.** Waits for the author |
+| Create the repository: Unlicense, `.gitignore`, `.gitattributes`, `tiko.toml` | Done |
 
 Not covered: the original's server exits, procs and named-lock waiting, the shipped server program
 itself, and connections between two physical machines.
@@ -624,6 +626,19 @@ itself, and connections between two physical machines.
 `engine` and `codec`, tested directly.
 
 *Done when:* golden values from the original match for encryption, compression and BindDat.
+
+**Done.** `tiko test` passes 33 tests on Windows and on Linux x86-64 [ran].
+
+- `tests/golden/codec.txt` holds 80 conversions recorded from the original DLL, and `codec.bas` beside it
+  records them again. 75 match, including the errors and every compressed byte. The other five are damaged
+  or wrongly keyed values: the original returns rubbish as a success, the new codec returns -17 or -19.
+- `slerror` was added as a module of its own, because both `engine` and `codec` need it.
+- `ATTACH` and `VACUUM INTO` in SQL give -15 in local mode too, since the check is in `engine`.
+- Column names and counts are certain only after the first row is asked for. SQLite may compile a cached
+  `select *` again at that point, so the server must send names after its first step, not before.
+- Measured on Windows, in memory: a cached single-row lookup 0.53 µs, uncached 2.2 µs; 100,000 rows of
+  three columns into chunks and out again 64 ms; both encryptions about 2,500 MB/s.
+- INI sections in `slGetFile` and `slPutFile` are left for phase 2. `engine` has whole files and parts.
 
 ### Phase 2: `sl*` in local mode
 

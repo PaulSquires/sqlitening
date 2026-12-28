@@ -1,0 +1,107 @@
+#module "slerror"
+#import "std/outcome"
+'' slerror -- the one failure type of every module below the sl* calls
+''
+''     function Load( ) as outcome.Result( of string, slerror.SlFailure )
+''         if missing then return outcome.Fail( slerror.SlFailure( slerror.SL_FILE_DOES_NOT_EXIST ) )
+''
+'' Number( ) is what slGetErrorNumber gives: below zero is SQLitening's own, above zero is
+'' SQLite's result code. Text( ) is what follows ' = ' in slGetError.
+
+public const SL_NO_OPEN_DATABASE = -7
+public const SL_ACCESS_DENIED = -8
+public const SL_FILE_DOES_NOT_EXIST = -9
+public const SL_FILE_OPEN_GET_PUT_ERROR = -10
+public const SL_LOCK_TIMEOUT = -11
+public const SL_NO_CHANGED_ROWS = -12
+public const SL_INVALID_COLUMN = -13
+public const SL_INVALID_SET_NUMBER = -14
+public const SL_ATTACH_IS_INVALID = -15
+public const SL_CAN_NOT_CONNECT = -16
+public const SL_INVALID_KEY_OR_NOT_FOUND = -17
+public const SL_SEND_OR_RECEIVE_ERROR = -18
+public const SL_INVALID_STRING_OR_REQUEST = -19
+public const SL_ERROR_AT_SERVER = -20
+public const SL_MISC_ERROR = -21
+public const SL_MAX_CONNECTIONS = -22
+public const SL_VERSION_CONFLICT = -23
+
+public type SlFailure
+    implements outcome.IError
+    declare constructor( )
+    declare constructor( byval number_ as int32 )
+    declare constructor( byval number_ as int32, byref text_ as const string )
+    declare const function Number( ) as int32
+    declare const function Text( ) as string
+    declare const function Message( ) as ustring implements outcome.IError.Message     '' "-7 = No open database"
+private:
+    declare const function Domain_( ) as ustring implements outcome.IError.Domain
+    declare const function Code_( ) as int32 implements outcome.IError.Code
+    declare const function OsCode_( ) as int32 implements outcome.IError.OsCode
+    as int32 m_number
+    as string m_text
+end type
+
+'' The standard text of one of SQLitening's own numbers.
+public function StandardText( byval number_ as int32 ) as string
+    select case number_
+    case 0                            : return "No error"
+    case SL_NO_OPEN_DATABASE          : return "No open database"
+    case SL_ACCESS_DENIED             : return "Access denied"
+    case SL_FILE_DOES_NOT_EXIST       : return "File does not exist"
+    case SL_FILE_OPEN_GET_PUT_ERROR   : return "File error doing open, get, or put"
+    case SL_LOCK_TIMEOUT              : return "Timeout occurred trying to set a lock"
+    case SL_NO_CHANGED_ROWS           : return "No changed rows"
+    case SL_INVALID_COLUMN            : return "Invalid column name or number"
+    case SL_INVALID_SET_NUMBER        : return "Invalid set number"
+    case SL_ATTACH_IS_INVALID         : return "Can not use SQL Attach"
+    case SL_CAN_NOT_CONNECT           : return "Can not connect"
+    case SL_INVALID_KEY_OR_NOT_FOUND  : return "Invalid string/key or key not found"
+    case SL_SEND_OR_RECEIVE_ERROR     : return "Error sending or receiving a message"
+    case SL_INVALID_STRING_OR_REQUEST : return "Invalid string or request"
+    case SL_ERROR_AT_SERVER           : return "An error occurred at server -- check server log"
+    case SL_MISC_ERROR                : return "Miscellaneous error"
+    case SL_MAX_CONNECTIONS           : return "Max connections exceeded"
+    case SL_VERSION_CONFLICT          : return "Version conflict"
+    end select
+    return "Unknown error"
+end function
+
+constructor SlFailure( )
+    this.m_number = SL_MISC_ERROR
+    this.m_text = StandardText( SL_MISC_ERROR )
+end constructor
+
+constructor SlFailure( byval number_ as int32 )
+    this.m_number = number_
+    this.m_text = StandardText( number_ )
+end constructor
+
+constructor SlFailure( byval number_ as int32, byref text_ as const string )
+    this.m_number = number_
+    this.m_text = text_
+end constructor
+
+const function SlFailure.Number( ) as int32
+    return this.m_number
+end function
+
+const function SlFailure.Text( ) as string
+    return this.m_text
+end function
+
+const function SlFailure.Message( ) as ustring
+    return str( this.m_number ) & " = " & this.m_text
+end function
+
+const function SlFailure.Domain_( ) as ustring
+    return "sqlitening"
+end function
+
+const function SlFailure.Code_( ) as int32
+    return this.m_number
+end function
+
+const function SlFailure.OsCode_( ) as int32
+    return 0
+end function

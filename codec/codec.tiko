@@ -1,0 +1,226 @@
+#module "codec"
+#import "std/outcome"
+#import "std/numeric"
+#import "vendor/compression" link static
+#import "sqlitening/slerror"
+using outcome
+using slerror
+'' codec -- the stored formats: compression, encryption, BindDats, hexadecimal
+''
+''     dim as codec.Cipher c
+''     c.SetKey( "0123456789ABCDEF" )?
+''     dim as string stored = c.EncryptLegacy( codec.Compress( "hello" )? )?
+''
+'' Every value is a string of bytes. The formats are SQLitening 1.70's and stay readable and
+'' writable byte for byte (docs/DESIGN.md, appendix A); Seal( ) adds the one that is new.
+'' Where 1.70 returned damaged data as a success, these return a failure.
+''
+'' cipherwin.tiko and cipherunix.tiko hold what differs by system. No cipher is implemented
+'' here: Windows CNG does the work, or OpenSSL 3, loaded when a key is first set.
+
+public type StringResult as Result( of string, SlFailure )
+public type BoolResult as Result( of boolean, SlFailure )
+
+'' The largest value Uncompress will make, as in 1.70.
+public const MAX_UNCOMPRESSED = 500000000
+
+function Refuse( byval number as int32 ) as StringResult
+    return Fail( of string, SlFailure )( SlFailure( number ) )
+end function
+
+'' -------------------------------------------------------------- little-endian numbers
+
+public function PackU32( byval v as uint32 ) as string
+    return chr( v and 255, ( v shr 8 ) and 255, ( v shr 16 ) and 255, v shr 24 )
+end function
+
+'' The number at byte position 'at', counting from 0. The caller has checked that four bytes are there.
+public function UnpackU32( byref s as const string, byval at as integer ) as uint32
+    return cuint( s[ at ] ) or ( cuint( s[ at + 1 ] ) shl 8 ) or ( cuint( s[ at + 2 ] ) shl 16 ) or ( cuint( s[ at + 3 ] ) shl 24 )
+end function
+
+'' -------------------------------------------------------------- hexadecimal
+
+public function ToHex( byref s as const string ) as string
+    dim as string digits = "0123456789ABCDEF"
+    dim as string r = space( len( s ) * 2 )
+    for i as integer = 0 to len( s ) - 1
+        r[ i * 2 ] = digits[ s[ i ] shr 4 ]
+        r[ i * 2 + 1 ] = digits[ s[ i ] and 15 ]
+    next
+    return r
+end function
+
+'' The bytes that hexadecimal digits stand for. The caller passes digits only, in pairs.
+public function FromHex( byref s as const string ) as string
+    dim as string r = space( len( s ) \ 2 )
+    for i as integer = 0 to len( r ) - 1
+        r[ i ] = valint( "&h" & mid( s, i * 2 + 1, 2 ) )
+    next
+    return r
+end function
+
+'' -------------------------------------------------------------- compression
+
+'' The length before compression, then a zlib stream.
+public function Compress( byref s as const string ) as StringResult
+    if len( s ) > MAX_UNCOMPRESSED then return Refuse( SL_INVALID_STRING_OR_REQUEST )
+    dim as uLongf n = compressBound( len( s ) )
+    dim as string r = space( 4 + n )
+    if compress2( cast( Bytef ptr, strptr( r ) + 4 ), @n, cast( const Bytef ptr, strptr( s ) ), len( s ), Z_DEFAULT_COMPRESSION ) <> Z_OK then
+        return Refuse( SL_INVALID_STRING_OR_REQUEST )
+    end if
+    dim as string size = PackU32( len( s ) )
+    for i as integer = 0 to 3
+        r[ i ] = size[ i ]
+    next
+    return Ok( of string, SlFailure )( left( r, 4 + n ) )
+end function
+
+public function Uncompress( byref s as const string ) as StringResult
+    if len( s ) = 0 then return Ok( of string, SlFailure )( "" )
+    if len( s ) < 5 then return Refuse( SL_INVALID_STRING_OR_REQUEST )
+    dim as uint32 size = UnpackU32( s, 0 )
+    if size > MAX_UNCOMPRESSED then return Refuse( SL_INVALID_STRING_OR_REQUEST )
+    '' A deflate stream grows at most about 1032 times: refuse a false size before reserving it.
+    if size > ( len( s ) - 4 ) * 1040 then return Refuse( SL_INVALID_STRING_OR_REQUEST )
+    dim as string r = space( size + 1 )              '' never empty, so there is always a buffer
+    dim as uLongf n = size
+    dim as int32 rc = uncompress( cast( Bytef ptr, strptr( r ) ), @n, cast( const Bytef ptr, strptr( s ) + 4 ), len( s ) - 4 )
+    if rc <> Z_OK orelse n <> size then return Refuse( SL_INVALID_STRING_OR_REQUEST )
+    return Ok( of string, SlFailure )( left( r, size ) )
+end function
+
+'' -------------------------------------------------------------- encryption
+
+const BLOCK = 16
+const NONCE_SIZE = 12
+const TAG_SIZE = 16
+
+'' What a sealed value begins with. An old value could begin with it only by chance, once in 2^64.
+function SealMark( ) as string
+    return chr( &h89, asc( "S" ), asc( "L" ), asc( "A" ), &h0D, &h0A, &h1A, 1 )
+end function
+
+'' One key. Keep one for each thread: a Cipher must not be used by two threads at the same time.
+public type Cipher
+    declare constructor( )
+    declare destructor( )
+    '' 16, 24 or 32 bytes, used as they are. An empty key forgets the present one.
+    declare function SetKey( byref key as const string ) as BoolResult
+    declare const function HasKey( ) as boolean
+    '' 1.70's format: AES-ECB with PKCS#7 padding. Equal values give equal results.
+    declare function EncryptLegacy( byref s as const string ) as StringResult
+    '' AES-GCM with a random nonce. Equal values give different results, and Decrypt refuses a changed one.
+    declare function Seal( byref s as const string ) as StringResult
+    '' Reads both formats. SL_INVALID_KEY_OR_NOT_FOUND when the key is wrong or missing, or the value is damaged.
+    declare function Decrypt( byref s as const string ) as StringResult
+private:
+    declare constructor( byref other as const Cipher )
+    declare operator let( byref other as const Cipher )
+    as CipherKeys m_keys                             '' the system's handles
+    as boolean m_hasKey
+end type
+
+constructor Cipher( )
+end constructor
+
+destructor Cipher( )
+    KeysClear( this.m_keys )
+end destructor
+
+const function Cipher.HasKey( ) as boolean
+    return this.m_hasKey
+end function
+
+function Cipher.SetKey( byref key as const string ) as BoolResult
+    KeysClear( this.m_keys )
+    this.m_hasKey = false
+    select case len( key )
+    case 0
+        return Ok( of boolean, SlFailure )( true )
+    case 16, 24, 32
+        this.m_hasKey = KeysSet( this.m_keys, key )
+    end select
+    if this.m_hasKey = false then return Fail( of boolean, SlFailure )( SlFailure( SL_INVALID_KEY_OR_NOT_FOUND ) )
+    return Ok( of boolean, SlFailure )( true )
+end function
+
+function Cipher.EncryptLegacy( byref s as const string ) as StringResult
+    if this.m_hasKey = false then return Refuse( SL_INVALID_KEY_OR_NOT_FOUND )
+    dim as integer padding = BLOCK - ( len( s ) mod BLOCK )
+    dim as string buf = s & string( padding, padding )
+    if EcbBlocks( this.m_keys, true, buf ) = false then return Refuse( SL_INVALID_KEY_OR_NOT_FOUND )
+    return Ok( of string, SlFailure )( buf )
+end function
+
+function Cipher.Seal( byref s as const string ) as StringResult
+    if this.m_hasKey = false then return Refuse( SL_INVALID_KEY_OR_NOT_FOUND )
+    dim as string nonce = space( NONCE_SIZE ), tag = space( TAG_SIZE ), buf = s
+    if numeric.CryptoBytes( strptr( nonce ), NONCE_SIZE ) = false then return Refuse( SL_MISC_ERROR )
+    if GcmText( this.m_keys, true, nonce, SealMark( ), buf, tag ) = false then return Refuse( SL_INVALID_KEY_OR_NOT_FOUND )
+    return Ok( of string, SlFailure )( SealMark( ) & nonce & tag & buf )
+end function
+
+function Cipher.Decrypt( byref s as const string ) as StringResult
+    if len( s ) = 0 then return Ok( of string, SlFailure )( "" )
+    if this.m_hasKey = false then return Refuse( SL_INVALID_KEY_OR_NOT_FOUND )
+    dim as string mark = SealMark( )
+    if left( s, len( mark ) ) = mark then
+        '' Never retried as the old format: a changed value must not come back as anything.
+        if len( s ) < len( mark ) + NONCE_SIZE + TAG_SIZE then return Refuse( SL_INVALID_KEY_OR_NOT_FOUND )
+        dim as string nonce = mid( s, len( mark ) + 1, NONCE_SIZE )
+        dim as string tag = mid( s, len( mark ) + NONCE_SIZE + 1, TAG_SIZE )
+        dim as string text = mid( s, len( mark ) + NONCE_SIZE + TAG_SIZE + 1 )
+        if GcmText( this.m_keys, false, nonce, mark, text, tag ) = false then return Refuse( SL_INVALID_KEY_OR_NOT_FOUND )
+        return Ok( of string, SlFailure )( text )
+    end if
+    if len( s ) mod BLOCK <> 0 then return Refuse( SL_INVALID_KEY_OR_NOT_FOUND )
+    dim as string buf = s
+    if EcbBlocks( this.m_keys, false, buf ) = false then return Refuse( SL_INVALID_KEY_OR_NOT_FOUND )
+    dim as integer padding = buf[ len( buf ) - 1 ]
+    if padding < 1 orelse padding > BLOCK then return Refuse( SL_INVALID_KEY_OR_NOT_FOUND )
+    for i as integer = len( buf ) - padding to len( buf ) - 1
+        if buf[ i ] <> padding then return Refuse( SL_INVALID_KEY_OR_NOT_FOUND )
+    next
+    return Ok( of string, SlFailure )( left( buf, len( buf ) - padding ) )
+end function
+
+'' -------------------------------------------------------------- BindDats
+
+public enum BindKind
+    BIND_BLOB = 66          '' B
+    BIND_TEXT = 84          '' T
+    BIND_INT32 = 105        '' i
+    BIND_INT64 = 73         '' I
+    BIND_FLOAT64 = 68       '' D
+    BIND_NULL = 90          '' Z
+end enum
+
+'' The length of the data plus one, the kind's letter, the data. Numbers are passed as text.
+public function BindDat( byref dat as const string, byval kind as BindKind ) as string
+    return PackU32( len( dat ) + 1 ) & chr( kind ) & dat
+end function
+
+public type BindValue
+    as BindKind Kind
+    as string Dat
+end type
+
+'' The BindDat that starts at byte position 'at', counting from 0; moves 'at' past it. Check
+'' that at < len( dats ) first.
+public function NextBindDat( byref dats as const string, byref at as integer ) as Result( of BindValue, SlFailure )
+    dim as BindValue v
+    if at < 0 orelse at + 5 > len( dats ) then return Fail( of BindValue, SlFailure )( SlFailure( SL_INVALID_STRING_OR_REQUEST ) )
+    dim as int64 size = UnpackU32( dats, at )
+    if size < 1 orelse at + 4 + size > len( dats ) then return Fail( of BindValue, SlFailure )( SlFailure( SL_INVALID_STRING_OR_REQUEST ) )
+    select case dats[ at + 4 ]
+    case BIND_BLOB, BIND_TEXT, BIND_INT32, BIND_INT64, BIND_FLOAT64, BIND_NULL
+        v.Kind = cast( BindKind, dats[ at + 4 ] )
+    case else
+        return Fail( of BindValue, SlFailure )( SlFailure( SL_INVALID_STRING_OR_REQUEST ) )
+    end select
+    v.Dat = mid( dats, at + 6, size - 1 )
+    at += 4 + size
+    return Ok( of BindValue, SlFailure )( v )
+end function

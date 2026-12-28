@@ -1,0 +1,369 @@
+#module "engine"
+#import "std/outcome"
+#import "sqlitening/slerror"
+#import "sqlitening/codec"
+#import "std/testing"
+#import "std/fs"
+using outcome
+using slerror
+
+'' The failure's number, or 0.
+function Why( byval r as BoolResult ) as int32
+    if r.IsOk( ) then return 0
+    return r.Failure( ).Number( )
+end function
+
+'' The rows as "a,b;c,d;", with NULL as ~, or the failure as "!number".
+function Rows( byref db as Database, byref sql as const string ) as string
+    dim as Statement st
+    dim as BoolResult r = db.Prepare( st, sql )
+    if r.IsOk( ) = false then return "!" & Why( r )
+    dim as string s
+    do
+        r = st.NextRow( )
+        if r.IsOk( ) = false then return "!" & Why( r )
+        if r.Value( ) = false then return s
+        for c as int32 = 0 to st.ColumnCount( ) - 1
+            if c > 0 then s &= ","
+            s &= iif( st.IsNull( c ), "~", st.Text( c ) )
+        next
+        s &= ";"
+    loop
+end function
+
+type Folder
+    declare constructor( )
+    declare destructor( )
+    declare function File( byref nm as const string ) as string
+    as string path
+end type
+
+constructor Folder( )
+    this.path = fs.CreateTempDir( "slengine" ).Value( )
+end constructor
+
+destructor Folder( )
+    discard fs.RemoveDirAll( this.path )
+end destructor
+
+function Folder.File( byref nm as const string ) as string
+    return this.path & "/" & nm
+end function
+
+test "Exec runs every statement and stops at the first failure"
+    dim as Database db
+    testing.Require( db.Open( ":memory:" ).IsOk( ) )
+    testing.Expect( db.Exec( "-- a comment; with a semicolon" & chr( 10 ) & "create table t(a); insert into t values('x;y');; /* z */ insert into t values(2);" ).IsOk( ) )
+    testing.ExpectEq( Rows( db, "select a from t" ), "x;y;2;" )
+    dim as BoolResult r = db.Exec( "insert into t values(3); insert into nothere values(1); insert into t values(4)" )
+    if r.IsOk( ) then
+        testing.Fail( "the second statement did not fail" )
+    else
+        testing.ExpectEq( r.Failure( ).Number( ), 1 )
+        testing.ExpectEq( r.Failure( ).Text( ), "no such table: nothere" )
+    end if
+    testing.ExpectEq( Rows( db, "select count(*) from t" ), "3;" )
+    testing.ExpectEq( Why( db.Exec( "" ) ), 0 )
+    testing.ExpectEq( Rows( db, "" ), "" )
+end test
+
+test "opening: missing files, creating, read-only, not a database"
+    dim as Folder d
+    dim as Database db
+    testing.ExpectEq( Why( db.Exec( "select 1" ) ), SL_NO_OPEN_DATABASE )
+    testing.ExpectEq( Why( db.Open( d.File( "a.db3" ) ) ), 14 )
+    testing.ExpectFalse( db.IsOpen( ) )
+    testing.Expect( db.Open( d.File( "a.db3" ), OPEN_CREATE ).IsOk( ) )
+    testing.Expect( db.Exec( "create table t(a); insert into t values(1)" ).IsOk( ) )
+    testing.Expect( db.Open( d.File( "a.db3" ), OPEN_READ_ONLY ).IsOk( ) )
+    testing.Expect( db.IsReadOnly( ) )
+    testing.ExpectEq( Rows( db, "select a from t" ), "1;" )
+    testing.ExpectEq( Why( db.Exec( "insert into t values(2)" ) ), 8 )
+    testing.Expect( PutFile( d.File( "junk" ), string( 4096, "j" ) ).IsOk( ) )
+    testing.Expect( db.Open( d.File( "junk" ) ).IsOk( ) )
+    testing.ExpectEq( Rows( db, "select * from sqlite_master" ), "!26" )
+end test
+
+test "a file name with letters outside ASCII reaches the same file everywhere"
+    dim as Folder d
+    dim as string nm = d.File( "J" & chr( &hC3, &hBC ) & "rgen " & chr( &hE6, &h97, &hA5 ) & ".db3" )
+    dim as Database db
+    testing.Require( db.Open( nm, OPEN_CREATE ).IsOk( ) )
+    testing.Expect( db.Exec( "create table t(a)" ).IsOk( ) )
+    db.Close( )
+    testing.Expect( cbool( left( GetFile( nm ).Value( ), 15 ) = "SQLite format 3" ) )
+end test
+
+test "foreign keys are on unless they are turned off"
+    dim as Database db
+    dim as string sql = "create table p(id integer primary key); create table c(pid references p(id)); insert into c values(9)"
+    testing.Require( db.Open( ":memory:" ).IsOk( ) )
+    testing.ExpectEq( Why( db.Exec( sql ) ), 19 )
+    testing.Require( db.Open( ":memory:", OPEN_NO_FOREIGN_KEYS ).IsOk( ) )
+    testing.ExpectEq( Why( db.Exec( sql ) ), 0 )
+end test
+
+test "every kind of BindDat is stored with its type"
+    dim as Database db
+    testing.Require( db.Open( ":memory:" ).IsOk( ) )
+    testing.Require( db.Exec( "create table t(a,b,c,d,e,f,g)" ).IsOk( ) )
+    dim as string dats = codec.BindDat( "txt", codec.BIND_TEXT ) & codec.BindDat( chr( 0, 1 ), codec.BIND_BLOB ) _
+        & codec.BindDat( "-12", codec.BIND_INT32 ) & codec.BindDat( "9007199254740993", codec.BIND_INT64 ) _
+        & codec.BindDat( "1.5", codec.BIND_FLOAT64 ) & codec.BindDat( "", codec.BIND_NULL ) & codec.BindDat( "", codec.BIND_TEXT )
+    testing.ExpectEq( Why( db.ExecBind( "insert into t values(?,?,?,?,?,?,?)", dats ) ), 0 )
+    testing.ExpectEq( Rows( db, "select a, hex(b), c, d, e, f, g from t" ), "txt,0001,-12,9007199254740993,1.5,~,;" )
+    testing.ExpectEq( Rows( db, "select typeof(a),typeof(b),typeof(c),typeof(d),typeof(e),typeof(f),typeof(g) from t" ), _
+        "text,blob,integer,integer,real,null,text;" )
+end test
+
+test "binding many rows, too few and too many values"
+    dim as Database db
+    testing.Require( db.Open( ":memory:" ).IsOk( ) )
+    testing.Require( db.Exec( "create table t(a integer primary key, b)" ).IsOk( ) )
+    dim as string dats
+    for i as integer = 1 to 50
+        dats &= codec.BindDat( str( i ), codec.BIND_INT32 ) & codec.BindDat( "row" & i, codec.BIND_TEXT )
+    next
+    testing.ExpectEq( Why( db.ExecBind( "insert into t values(?,?)", dats, 2 ) ), 0 )
+    testing.ExpectEq( Rows( db, "select count(*), max(b) from t where b = 'row' || a" ), "50,row9;" )
+    '' Too few: null. Not carried over from the statement's last use, either.
+    testing.ExpectEq( Why( db.ExecBind( "insert into t values(?,?)", codec.BindDat( "99", codec.BIND_INT32 ) ) ), 0 )
+    testing.ExpectEq( Rows( db, "select * from t where a = 99" ), "99,~;" )
+    testing.ExpectEq( Why( db.ExecBind( "insert into t values(?,?)", dats ) ), 25 )
+    '' A failure in the middle is reported, and the rows before it stay (1.70 lost it in remote mode).
+    dats = codec.BindDat( "200", codec.BIND_INT32 ) & codec.BindDat( "1", codec.BIND_INT32 ) & codec.BindDat( "201", codec.BIND_INT32 )
+    testing.ExpectEq( Why( db.ExecBind( "insert into t(a) values(?)", dats, 1 ) ), 19 )
+    testing.ExpectEq( Rows( db, "select a from t where a >= 200" ), "200;" )
+    testing.ExpectEq( Why( db.ExecBind( "insert into t(a) values(?)", "junk" ) ), SL_INVALID_STRING_OR_REQUEST )
+end test
+
+test "change counts, the last id and transactions"
+    dim as Database db
+    testing.Require( db.Open( ":memory:" ).IsOk( ) )
+    testing.Require( db.Exec( "create table t(a integer primary key, b); insert into t(b) values(1),(2),(3)" ).IsOk( ) )
+    testing.ExpectEq( db.LastInsertId( ), 3 )
+    testing.Require( db.Exec( "begin; update t set b = 0 where a > 1" ).IsOk( ) )
+    testing.ExpectEq( db.Changes( ), 2 )
+    testing.ExpectEq( db.TotalChanges( ), 5 )
+    testing.Expect( db.InTransaction( ) )
+    testing.Require( db.Exec( "rollback" ).IsOk( ) )
+    testing.ExpectFalse( db.InTransaction( ) )
+end test
+
+test "columns: names, kinds, null and empty are different, outside is null"
+    dim as Database db
+    testing.Require( db.Open( ":memory:" ).IsOk( ) )
+    dim as Statement st
+    testing.Require( db.Prepare( st, "select 7 as id, 2.5 as ""my col"", 'x' || char(0) || 'y' as t, x'' as b, null as n" ).IsOk( ) )
+    testing.ExpectEq( st.ColumnCount( ), 5 )
+    testing.ExpectEq( st.ColumnName( 1 ), "my col" )
+    testing.ExpectEq( st.ColumnName( 5 ), "" )
+    testing.Require( st.NextRow( ).Value( ) )
+    testing.ExpectEq( st.Int64Value( 0 ), 7 )
+    testing.ExpectEq( st.Float64Value( 1 ), 2.5 )
+    testing.Expect( cbool( st.Text( 2 ) = "x" & chr( 0 ) & "y" ) )
+    testing.ExpectEq( st.Kind( 3 ), COLUMN_BLOB )
+    testing.ExpectFalse( st.IsNull( 3 ) )
+    testing.Expect( st.IsNull( 4 ) )
+    testing.Expect( st.IsNull( -1 ) )
+    testing.Expect( st.IsNull( 5 ) )
+    testing.ExpectFalse( st.NextRow( ).Value( ) )
+end test
+
+test "the cache gives statements back, clean, and forgets the oldest"
+    dim as Database db
+    testing.Require( db.Open( ":memory:" ).IsOk( ) )
+    db.SetCacheSize( 2 )
+    testing.ExpectEq( Rows( db, "select 1" ), "1;" )
+    testing.ExpectEq( Rows( db, "select 1" ), "1;" )
+    testing.ExpectEq( db.CacheHits( ), 1 )
+    testing.ExpectEq( Rows( db, "select 2" ), "2;" )
+    testing.ExpectEq( Rows( db, "select 1" ), "1;" )
+    testing.ExpectEq( Rows( db, "select 3" ), "3;" )         '' "select 2" goes
+    testing.ExpectEq( db.CachedCount( ), 2 )
+    testing.ExpectEq( Rows( db, "select 1" ), "1;" )
+    testing.ExpectEq( db.CacheHits( ), 3 )
+    testing.ExpectEq( Rows( db, "select 2" ), "2;" )
+    testing.ExpectEq( db.CacheHits( ), 3 )
+    '' Two at once with the same text are two statements.
+    dim as Statement a, b
+    testing.Require( db.Prepare( a, "select 1 union select 2" ).IsOk( ) )
+    testing.Require( a.NextRow( ).Value( ) )
+    testing.Require( db.Prepare( b, "select 1 union select 2" ).IsOk( ) )
+    testing.Require( b.NextRow( ).Value( ) )
+    testing.Require( a.NextRow( ).Value( ) )
+    testing.ExpectEq( a.Text( 0 ) & b.Text( 0 ), "21" )
+end test
+
+test "a cached statement survives a change of the table"
+    dim as Database db
+    testing.Require( db.Open( ":memory:" ).IsOk( ) )
+    testing.Require( db.Exec( "create table t(a); insert into t values(1)" ).IsOk( ) )
+    testing.ExpectEq( Rows( db, "select a from t" ), "1;" )
+    testing.Require( db.Exec( "alter table t add column b default 5" ).IsOk( ) )
+    testing.ExpectEq( Rows( db, "select a from t" ), "1;" )
+    testing.ExpectEq( Rows( db, "select * from t" ), "1,5;" )
+    testing.Require( db.Exec( "alter table t add column c default 6" ).IsOk( ) )
+    testing.ExpectEq( Rows( db, "select * from t" ), "1,5,6;" )
+end test
+
+test "a statement outlives closing its database"
+    dim as Database db
+    dim as Statement st
+    testing.Require( db.Open( ":memory:" ).IsOk( ) )
+    testing.Require( db.Prepare( st, "select 1" ).IsOk( ) )
+    testing.Require( st.NextRow( ).Value( ) )
+    db.Close( )
+    testing.Require( db.Open( ":memory:" ).IsOk( ) )
+    st.Close( )
+    testing.ExpectEq( db.CachedCount( ), 0 )
+end test
+
+test "a statement outlives its database altogether"
+    dim as Statement st
+    scope
+        dim as Database db
+        testing.Require( db.Open( ":memory:" ).IsOk( ) )
+        testing.Require( db.Prepare( st, "select 1" ).IsOk( ) )
+    end scope
+    testing.Expect( st.NextRow( ).Value( ) )
+end test
+
+test "ATTACH works only through Attach"
+    dim as Folder d
+    dim as Database db
+    testing.Require( db.Open( d.File( "a.db3" ), OPEN_CREATE ).IsOk( ) )
+    testing.Expect( db.Attach( d.File( "b.db3" ), "other" ).IsOk( ) )
+    testing.Expect( db.Exec( "create table other.t(a); insert into other.t values(7)" ).IsOk( ) )
+    testing.ExpectEq( Rows( db, "select a from other.t" ), "7;" )
+    dim as string f = d.File( "c.db3" )
+    testing.ExpectEq( Why( db.Exec( "attach '" & f & "' as c" ) ), SL_ATTACH_IS_INVALID )
+    testing.ExpectEq( Why( db.Exec( "/* x */ select 1; aTTach/**/'" & f & "' as c" ) ), SL_ATTACH_IS_INVALID )
+    testing.ExpectEq( Why( db.ExecBind( "attach ? as ?", codec.BindDat( f, codec.BIND_TEXT ) & codec.BindDat( "c", codec.BIND_TEXT ) ) ), SL_ATTACH_IS_INVALID )
+    testing.ExpectEq( Why( db.Exec( "vacuum into '" & f & "'" ) ), SL_ATTACH_IS_INVALID )
+    testing.ExpectFalse( fs.Exists( f ) )
+    testing.ExpectEq( Why( db.Exec( "vacuum" ) ), 0 )
+    testing.ExpectEq( Why( db.Exec( "detach other" ) ), 0 )
+end test
+
+test "load_extension is refused"
+    dim as Database db
+    testing.Require( db.Open( ":memory:" ).IsOk( ) )
+    testing.ExpectEq( left( Rows( db, "select load_extension('x')" ), 1 ), "!" )
+end test
+
+test "CopyTo copies over a file, to a new one, and an attached database"
+    dim as Folder d
+    dim as Database db, other
+    testing.Require( db.Open( d.File( "a.db3" ), OPEN_CREATE ).IsOk( ) )
+    testing.Require( db.Exec( "create table t(a); insert into t values(zeroblob(1000000)); create temp table m(a); insert into m values(5)" ).IsOk( ) )
+    testing.ExpectEq( Why( db.CopyTo( d.File( "b.db3" ), "main", 50, 1 ) ), 0 )
+    testing.Require( other.Open( d.File( "b.db3" ) ).IsOk( ) )
+    testing.ExpectEq( Rows( other, "select length(a) from t" ), "1000000;" )
+    other.Close( )
+    testing.ExpectEq( Why( db.CopyTo( d.File( "b.db3" ), "temp", -1 ) ), 0 )
+    testing.Require( other.Open( d.File( "b.db3" ) ).IsOk( ) )
+    testing.ExpectEq( Rows( other, "select a from m" ), "5;" )
+    testing.ExpectEq( Why( db.CopyTo( d.File( "c.db3" ), "nothere" ) ), 1 )
+end test
+
+test "a locked database gives busy after the wait"
+    dim as Folder d
+    dim as Database a, b
+    testing.Require( a.Open( d.File( "a.db3" ), OPEN_CREATE ).IsOk( ) )
+    testing.Require( a.Exec( "create table t(a); begin immediate" ).IsOk( ) )
+    testing.Require( b.Open( d.File( "a.db3" ), 0, 100 ).IsOk( ) )
+    dim as float64 t = timer
+    testing.ExpectEq( Why( b.Exec( "insert into t values(1)" ) ), 5 )
+    testing.Expect( cbool( timer - t > 0.08 ) )
+    testing.Require( a.Exec( "commit" ).IsOk( ) )
+    testing.ExpectEq( Why( b.Exec( "insert into t values(1)" ) ), 0 )
+end test
+
+sub StopSoon( byval p as any ptr )
+    sleep 100, 1
+    cast( Database ptr, p )->Interrupt( )
+end sub
+
+test "Interrupt from another thread stops a long statement"
+    dim as Database db
+    testing.Require( db.Open( ":memory:" ).IsOk( ) )
+    dim as any ptr t = threadcreate( @StopSoon, @db )
+    testing.ExpectEq( Rows( db, "with recursive n(i) as (select 1 union all select i + 1 from n) select max(i) from n" ), "!9" )
+    threadwait( t )
+    testing.ExpectEq( Rows( db, "select 1" ), "1;" )
+end test
+
+test "chunks carry every value, and the last one says so"
+    dim as Database db
+    testing.Require( db.Open( ":memory:" ).IsOk( ) )
+    testing.Require( db.Exec( "create table t(a, b); insert into t with recursive n(i) as (select 1 union all select i + 1 from n where i < 300) " _
+        & "select i, case i % 4 when 0 then null when 1 then '' else zeroblob(i * 70) end from n" ).IsOk( ) )
+    dim as Statement st, check
+    testing.Require( db.Prepare( st, "select a, b from t order by a" ).IsOk( ) )
+    testing.Require( db.Prepare( check, "select a, b from t order by a " ).IsOk( ) )
+    dim as ChunkWriter w
+    dim as ChunkReader rd
+    dim as int32 chunks = 0, total = 0
+    do
+        dim as BoolResult more = w.Fill( st, 100000 )
+        if more.IsOk( ) = false then testing.Fail( "Fill" ) : exit do
+        chunks += 1
+        rd.Load( w.Bytes( ), 2 )
+        dim as int32 inChunk = 0
+        do while rd.NextRow( ).Value( )
+            inChunk += 1
+            testing.Require( check.NextRow( ).Value( ) )
+            testing.ExpectEq( rd.Text( 0 ), check.Text( 0 ) )
+            testing.ExpectEq( rd.IsNull( 1 ), check.IsNull( 1 ) )
+            testing.Expect( cbool( rd.Text( 1 ) = check.Text( 1 ) ) )
+        loop
+        testing.ExpectEq( inChunk, w.RowCount( ) )
+        total += inChunk
+        if more.Value( ) = false then exit do
+    loop
+    testing.ExpectEq( total, 300 )
+    testing.Expect( cbool( chunks > 10 ) )
+end test
+
+test "a damaged chunk is refused, never read past its end"
+    dim as string bad( 0 to 3 ) = { chr( 5 ) & "abc", chr( 1 ), chr( 255, 255, 255 ), string( 12, 255 ) }
+    for i as integer = 0 to 3
+        dim as ChunkReader rd
+        rd.Load( bad( i ), 2 )
+        testing.ExpectEq( Why( rd.NextRow( ) ), SL_SEND_OR_RECEIVE_ERROR )
+    next
+end test
+
+test "files: replace, write over, append, read a part"
+    dim as Folder d
+    dim as string f = d.File( "x.bin" )
+    testing.ExpectEq( GetFile( f ).Failure( ).Number( ), SL_FILE_DOES_NOT_EXIST )
+    testing.Expect( PutFile( f, "0123456789" ).IsOk( ) )
+    testing.Expect( PutFile( f, "abc", 4 ).IsOk( ) )
+    testing.Expect( PutFile( f, "end", PUT_APPEND ).IsOk( ) )
+    testing.ExpectEq( GetFile( f ).Value( ), "012abc6789end" )
+    testing.ExpectEq( GetFile( f, 4, 3 ).Value( ), "abc" )
+    testing.ExpectEq( GetFile( f, 11, 100 ).Value( ), "end" )
+    testing.ExpectEq( GetFile( f, 50 ).Value( ), "" )
+    testing.Expect( PutFile( f, "abc" ).IsOk( ) )
+    testing.ExpectEq( GetFile( f ).Value( ), "abc" )
+    testing.Expect( PutFile( f, "" ).IsOk( ) )
+    testing.ExpectEq( GetFile( f ).Value( ), "" )
+    testing.ExpectEq( GetFile( f, 0 ).Failure( ).Number( ), SL_INVALID_STRING_OR_REQUEST )
+end test
+
+test "GetFile refuses a write-ahead database with pending changes"
+    dim as Folder d
+    dim as Database db
+    testing.Require( db.Open( d.File( "a.db3" ), OPEN_CREATE ).IsOk( ) )
+    testing.Require( db.Exec( "pragma journal_mode = wal; create table t(a)" ).IsOk( ) )
+    testing.ExpectEq( db.JournalMode( ), "wal" )
+    testing.ExpectEq( GetFile( d.File( "a.db3" ) ).Failure( ).Number( ), SL_FILE_OPEN_GET_PUT_ERROR )
+    db.Close( )
+    testing.Expect( GetFile( d.File( "a.db3" ) ).IsOk( ) )
+end test
+
+test "QuoteName doubles the quotes"
+    testing.ExpectEq( QuoteName( "a""b" ), """a""""b""" )
+end test

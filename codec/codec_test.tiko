@@ -1,0 +1,120 @@
+#module "codec"
+#import "std/testing"
+
+function Pattern( byval n as integer ) as string
+    dim as string s = space( n )
+    for i as integer = 0 to n - 1
+        s[ i ] = ( i * 7 + i \ 251 ) and 255
+    next
+    return s
+end function
+
+'' The failure's number, or 0.
+function Why( byval r as StringResult ) as int32
+    if r.IsOk( ) then return 0
+    return r.Failure( ).Number( )
+end function
+
+test "PackU32 is little-endian and UnpackU32 reverses it"
+    testing.ExpectEq( ToHex( PackU32( &h12345678 ) ), "78563412" )
+    testing.ExpectEq( UnpackU32( "x" & PackU32( 4294967295 ), 1 ), 4294967295u )
+end test
+
+test "Compress and Uncompress give back every size and byte"
+    dim as integer sizes( 0 to 4 ) = { 0, 1, 100, 70000, 2000000 }
+    for i as integer = 0 to 4
+        dim as string s = Pattern( sizes( i ) )
+        testing.Expect( cbool( Uncompress( Compress( s ).Value( ) ).Value( ) = s ) )
+    next
+    '' The best case for deflate must pass the check on false sizes.
+    dim as string same = string( 5000000, "a" )
+    testing.Expect( cbool( Uncompress( Compress( same ).Value( ) ).Value( ) = same ) )
+end test
+
+test "Uncompress refuses damaged data"
+    dim as string good = Compress( Pattern( 1000 ) ).Value( )
+    testing.ExpectEq( Why( Uncompress( "abc" ) ), SL_INVALID_STRING_OR_REQUEST )
+    testing.ExpectEq( Why( Uncompress( left( good, len( good ) - 5 ) ) ), SL_INVALID_STRING_OR_REQUEST )
+    testing.ExpectEq( Why( Uncompress( PackU32( 999 ) & mid( good, 5 ) ) ), SL_INVALID_STRING_OR_REQUEST )
+    testing.ExpectEq( Why( Uncompress( PackU32( 1001 ) & mid( good, 5 ) ) ), SL_INVALID_STRING_OR_REQUEST )
+    testing.ExpectEq( Why( Uncompress( PackU32( 499999999 ) & mid( good, 5 ) ) ), SL_INVALID_STRING_OR_REQUEST )
+end test
+
+test "a key must be 16, 24 or 32 bytes"
+    dim as Cipher c
+    testing.ExpectEq( Why( c.EncryptLegacy( "x" ) ), SL_INVALID_KEY_OR_NOT_FOUND )
+    for n as integer = 1 to 40
+        testing.ExpectEq( c.SetKey( string( n, "k" ) ).IsOk( ), cbool( n = 16 orelse n = 24 orelse n = 32 ) )
+        testing.ExpectEq( c.HasKey( ), cbool( n = 16 orelse n = 24 orelse n = 32 ) )
+    next
+    testing.Expect( c.SetKey( string( 16, "k" ) ).IsOk( ) )
+    testing.Expect( c.SetKey( "" ).IsOk( ) )
+    testing.ExpectFalse( c.HasKey( ) )
+end test
+
+test "both encryptions come back through Decrypt"
+    dim as Cipher c
+    for k as integer = 16 to 32 step 8
+        testing.Require( c.SetKey( Pattern( k ) ).IsOk( ) )
+        for n as integer = 0 to 50
+            dim as string s = Pattern( n )
+            testing.Expect( cbool( c.Decrypt( c.EncryptLegacy( s ).Value( ) ).Value( ) = s ) )
+            testing.Expect( cbool( c.Decrypt( c.Seal( s ).Value( ) ).Value( ) = s ) )
+        next
+    next
+end test
+
+test "AES-GCM gives the published result (NIST case 16)"
+    dim as CipherKeys keys
+    dim as string key, nonce, aad, buf, tag = space( 16 )
+    dim as string kh = "FEFFE9928665731C6D6A8F9467308308"
+    key = FromHex( kh & kh ) : nonce = FromHex( "CAFEBABEFACEDBADDECAF888" ) : aad = FromHex( "FEEDFACEDEADBEEFFEEDFACEDEADBEEFABADDAD2" )
+    buf = FromHex( "D9313225F88406E5A55909C5AFF5269A86A7A9531534F7DA2E4C303D8A318A721C3C0C95956809532FCF0E2449A6B525B16AEDF5AA0DE657BA637B39" )
+    testing.Require( KeysSet( keys, key ) )
+    defer KeysClear( keys )
+    testing.Require( GcmText( keys, true, nonce, aad, buf, tag ) )
+    testing.ExpectEq( ToHex( tag ), "76FC6ECE0F4E1768CDDF8853BB2D551B" )
+    testing.ExpectEq( ToHex( left( buf, 8 ) ), "522DC1F099567D07" )
+end test
+
+test "a sealed value is different each time, and any changed byte is refused"
+    dim as Cipher c
+    testing.Require( c.SetKey( string( 32, "k" ) ).IsOk( ) )
+    dim as string a = c.Seal( "salary 1000" ).Value( )
+    testing.Expect( cbool( a <> c.Seal( "salary 1000" ).Value( ) ) )
+    for i as integer = len( SealMark( ) ) to len( a ) - 1
+        dim as string bad = a
+        bad[ i ] = bad[ i ] xor 1
+        testing.ExpectEq( Why( c.Decrypt( bad ) ), SL_INVALID_KEY_OR_NOT_FOUND )
+    next
+    testing.ExpectEq( Why( c.Decrypt( left( a, 20 ) ) ), SL_INVALID_KEY_OR_NOT_FOUND )
+end test
+
+test "the wrong key is refused"
+    dim as Cipher c, d
+    testing.Require( c.SetKey( "0123456789ABCDEF" ).IsOk( ) )
+    testing.Require( d.SetKey( "another key 1234" ).IsOk( ) )
+    testing.ExpectEq( Why( d.Decrypt( c.EncryptLegacy( "hello world" ).Value( ) ) ), SL_INVALID_KEY_OR_NOT_FOUND )
+    testing.ExpectEq( Why( d.Decrypt( c.Seal( "hello world" ).Value( ) ) ), SL_INVALID_KEY_OR_NOT_FOUND )
+end test
+
+test "BindDats are read back in order"
+    dim as string s = BindDat( "abc", BIND_TEXT ) & BindDat( "", BIND_NULL ) & BindDat( "12", BIND_INT32 )
+    dim as integer at = 0
+    dim as BindValue v = NextBindDat( s, at ).Value( )
+    testing.ExpectEq( v.Dat, "abc" ) : testing.ExpectEq( v.Kind, BIND_TEXT )
+    v = NextBindDat( s, at ).Value( )
+    testing.ExpectEq( v.Dat, "" ) : testing.ExpectEq( v.Kind, BIND_NULL )
+    v = NextBindDat( s, at ).Value( )
+    testing.ExpectEq( v.Dat, "12" ) : testing.ExpectEq( v.Kind, BIND_INT32 )
+    testing.ExpectEq( at, len( s ) )
+end test
+
+test "damaged BindDats are refused"
+    dim as string bad( 0 to 4 ) = { "", "abc", PackU32( 0 ) & "T", PackU32( 9 ) & "Tabc", PackU32( 4 ) & "Qabc" }
+    for i as integer = 0 to 4
+        dim as integer at = 0
+        testing.ExpectFalse( NextBindDat( bad( i ), at ).IsOk( ) )
+        testing.ExpectEq( at, 0 )
+    next
+end test

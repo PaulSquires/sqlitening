@@ -1,0 +1,83 @@
+#module "codec"
+'' The Windows half of the ciphers: CNG (bcrypt.dll). cipherunix.tiko is the other half.
+#ifdef TIKO_OS_WINDOWS
+#inclib "bcrypt"
+
+type CngAuthInfo                    '' BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO
+    as uint32 cbSize, version
+    as const any ptr nonce
+    as uint32 cbNonce
+    as const any ptr aad
+    as uint32 cbAad
+    as any ptr tag
+    as uint32 cbTag
+    as any ptr macContext
+    as uint32 cbMacContext, cbAadTotal
+    as uint64 cbDataTotal
+    as uint32 flags
+end type
+
+extern "Windows"
+    declare function CngOpen alias "BCryptOpenAlgorithmProvider" ( byval h as any ptr ptr, byval alg as const any ptr, _
+        byval provider as const any ptr, byval flags as uint32 ) as int32
+    declare function CngClose alias "BCryptCloseAlgorithmProvider" ( byval h as any ptr, byval flags as uint32 ) as int32
+    declare function CngSetProperty alias "BCryptSetProperty" ( byval h as any ptr, byval prop as const any ptr, _
+        byval value as const any ptr, byval cb as uint32, byval flags as uint32 ) as int32
+    declare function CngNewKey alias "BCryptGenerateSymmetricKey" ( byval alg as any ptr, byval key as any ptr ptr, _
+        byval obj as any ptr, byval cbObj as uint32, byval secret as const any ptr, byval cbSecret as uint32, byval flags as uint32 ) as int32
+    declare function CngDestroyKey alias "BCryptDestroyKey" ( byval key as any ptr ) as int32
+    declare function CngEncrypt alias "BCryptEncrypt" ( byval key as any ptr, byval src as const any ptr, byval cbSrc as uint32, _
+        byval padding as any ptr, byval iv as any ptr, byval cbIv as uint32, byval dst as any ptr, byval cbDst as uint32, _
+        byval done as uint32 ptr, byval flags as uint32 ) as int32
+    declare function CngDecrypt alias "BCryptDecrypt" ( byval key as any ptr, byval src as const any ptr, byval cbSrc as uint32, _
+        byval padding as any ptr, byval iv as any ptr, byval cbIv as uint32, byval dst as any ptr, byval cbDst as uint32, _
+        byval done as uint32 ptr, byval flags as uint32 ) as int32
+end extern
+
+type CipherKeys
+    as any ptr ecbAlg, gcmAlg, ecbKey, gcmKey
+end type
+
+sub KeysClear( byref k as CipherKeys )
+    if k.ecbKey <> nullptr then discard CngDestroyKey( k.ecbKey )
+    if k.gcmKey <> nullptr then discard CngDestroyKey( k.gcmKey )
+    if k.ecbAlg <> nullptr then discard CngClose( k.ecbAlg, 0 )
+    if k.gcmAlg <> nullptr then discard CngClose( k.gcmAlg, 0 )
+    k.ecbKey = nullptr : k.gcmKey = nullptr : k.ecbAlg = nullptr : k.gcmAlg = nullptr
+end sub
+
+function NewKey( byref mode as const ustring, byref key as const string, byref alg as any ptr, byref h as any ptr ) as boolean
+    dim as ustring aes = "AES", prop = "ChainingMode"
+    if CngOpen( @alg, strptr( aes ), nullptr, 0 ) <> 0 then return false
+    if CngSetProperty( alg, strptr( prop ), strptr( mode ), ( len( mode ) + 1 ) * 2, 0 ) <> 0 then return false
+    return cbool( CngNewKey( alg, @h, nullptr, 0, strptr( key ), len( key ), 0 ) = 0 )
+end function
+
+function KeysSet( byref k as CipherKeys, byref key as const string ) as boolean
+    if NewKey( "ChainingModeECB", key, k.ecbAlg, k.ecbKey ) andalso NewKey( "ChainingModeGCM", key, k.gcmAlg, k.gcmKey ) then return true
+    KeysClear( k )
+    return false
+end function
+
+'' Whole blocks, in place.
+function EcbBlocks( byref k as CipherKeys, byval encrypting as boolean, byref buf as string ) as boolean
+    dim as uint32 n
+    dim as any ptr p = strptr( buf )
+    if encrypting then return cbool( CngEncrypt( k.ecbKey, p, len( buf ), nullptr, nullptr, 0, p, len( buf ), @n, 0 ) = 0 )
+    return cbool( CngDecrypt( k.ecbKey, p, len( buf ), nullptr, nullptr, 0, p, len( buf ), @n, 0 ) = 0 )
+end function
+
+'' In place. Encrypting fills 'tag'; decrypting checks it.
+function GcmText( byref k as CipherKeys, byval encrypting as boolean, byref nonce as const string, byref aad as const string, _
+                  byref buf as string, byref tag as string ) as boolean
+    dim as CngAuthInfo info
+    info.cbSize = sizeof( info ) : info.version = 1
+    info.nonce = strptr( nonce ) : info.cbNonce = len( nonce )
+    info.aad = strptr( aad ) : info.cbAad = len( aad )
+    info.tag = strptr( tag ) : info.cbTag = len( tag )
+    dim as uint32 n
+    dim as any ptr p = strptr( buf )
+    if encrypting then return cbool( CngEncrypt( k.gcmKey, p, len( buf ), @info, nullptr, 0, p, len( buf ), @n, 0 ) = 0 )
+    return cbool( CngDecrypt( k.gcmKey, p, len( buf ), @info, nullptr, 0, p, len( buf ), @n, 0 ) = 0 )
+end function
+#endif

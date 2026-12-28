@@ -1,0 +1,289 @@
+#module "engine"
+#import "std/outcome"
+#import "vendor/sqlite3" link static
+#import "sqlitening/slerror"
+#import "sqlitening/codec"
+using outcome
+using slerror
+'' Statement: one prepared statement, lent by its database's cache.
+''
+'' THE CACHE. Preparing costs far more than running a small query, and programs repeat their SQL.
+'' Closing a Statement gives it back, reset and unbound, and the next Prepare of the same text
+'' takes it from there. The least recently used one goes when the cache is full.
+
+const DEFAULT_CACHE_SIZE = 64
+const MAX_CACHED_SQL = 10000            '' bytes: longer ones are seldom repeated
+
+type Prepared
+    as string sql
+    as sqlite3_stmt ptr h
+    as int64 used                       '' the cache's clock when it was given back
+end type
+
+type Cache
+    as Prepared ptr ptr slots
+    as int32 count, size
+    as int64 clock, hits
+end type
+
+sub PreparedFree( byval p as Prepared ptr )
+    discard sqlite3_finalize( p->h )
+    delete p
+end sub
+
+sub CacheClear( byref c as Cache )
+    for i as int32 = 0 to c.count - 1
+        PreparedFree( c.slots[ i ] )
+    next
+    deallocate( c.slots )
+    c.slots = nullptr : c.count = 0
+end sub
+
+function CacheTake( byref c as Cache, byref sql as const string ) as Prepared ptr
+    for i as int32 = 0 to c.count - 1
+        dim as Prepared ptr p = c.slots[ i ]
+        if len( p->sql ) = len( sql ) andalso p->sql = sql then
+            c.count -= 1
+            c.slots[ i ] = c.slots[ c.count ]
+            c.hits += 1
+            return p
+        end if
+    next
+    return nullptr
+end function
+
+sub CacheGive( byref c as Cache, byval p as Prepared ptr )
+    if c.size <= 0 orelse len( p->sql ) > MAX_CACHED_SQL then
+        PreparedFree( p )
+        exit sub
+    end if
+    if c.slots = nullptr then c.slots = callocate( c.size, sizeof( any ptr ) )
+    if c.count = c.size then
+        dim as int32 oldest = 0
+        for i as int32 = 1 to c.count - 1
+            if c.slots[ i ]->used < c.slots[ oldest ]->used then oldest = i
+        next
+        PreparedFree( c.slots[ oldest ] )
+        c.count -= 1
+        c.slots[ oldest ] = c.slots[ c.count ]
+    end if
+    c.clock += 1
+    p->used = c.clock
+    c.slots[ c.count ] = p
+    c.count += 1
+end sub
+
+public enum ColumnKind                  '' SQLite's numbers
+    COLUMN_INT64 = 1
+    COLUMN_FLOAT64 = 2
+    COLUMN_TEXT = 3
+    COLUMN_BLOB = 4
+    COLUMN_NULL = 5
+end enum
+
+public type Statement nomove
+    declare constructor( )
+    declare destructor( )
+    declare sub Close( )
+    declare const function IsOpen( ) as boolean
+
+    '' True when there is a row to read, false after the last one.
+    declare function NextRow( ) as BoolResult
+    '' Ready to run again, with nothing bound.
+    declare sub Reset( )
+
+    '' Binds BindDats from byte position 'at' on, and moves 'at' past them: 'count' of them, or
+    '' with count = 0 all there are. Parameters without one are null; one too many is a failure.
+    declare function Bind( byref dats as const string, byref at as integer, byval count as int32 = 0 ) as BoolResult
+
+    '' Read these after the first NextRow: if the tables have changed since the SQL was prepared,
+    '' that is when SQLite compiles it again, and "select *" may have other columns.
+    declare const function ColumnCount( ) as int32
+    declare const function ColumnName( byval column as int32 ) as string
+    '' The present row. A column that does not exist reads as null.
+    declare const function Kind( byval column as int32 ) as ColumnKind
+    declare const function IsNull( byval column as int32 ) as boolean
+    declare const function Text( byval column as int32 ) as string      '' any type, as bytes; "" for null
+    declare const function Int64Value( byval column as int32 ) as int64
+    declare const function Float64Value( byval column as int32 ) as float64
+
+    '' For the engine itself. Bytes_: the value's bytes, good until the next row; nullptr for null.
+    declare function Prepare_( byval conn as any ptr, byref sql as const string ) as BoolResult      '' for Database
+    declare const function Bytes_( byval column as int32, byref n as integer ) as const ubyte ptr
+
+private:
+    declare constructor( byref other as const Statement )
+    declare operator let( byref other as const Statement )
+    as Connection ptr m_conn
+    as Prepared ptr m_p
+    as int32 m_columns
+end type
+
+constructor Statement( )
+end constructor
+
+destructor Statement( )
+    this.Close( )
+end destructor
+
+function Database.Prepare( byref st as Statement, byref sql as const string ) as BoolResult
+    st.Close( )
+    if this.m_conn = nullptr then return Refuse( SL_NO_OPEN_DATABASE )
+    return st.Prepare_( this.m_conn, sql )
+end function
+
+function Statement.Prepare_( byval conn as any ptr, byref sql as const string ) as BoolResult
+    dim as Connection ptr c = conn
+    dim as Prepared ptr p = CacheTake( c->cache, sql )
+    if p = nullptr then
+        dim as sqlite3_stmt ptr h = nullptr
+        dim as const zstring ptr tail = nullptr
+        if len( sql ) > 0 then
+            dim as int32 rc = ConnCompile( *c, strptr( sql ), len( sql ) + 1, h, tail, SQLITE_PREPARE_PERSISTENT )
+            if rc <> SQLITE_OK then return ConnRefuse( *c, rc )
+        end if
+        p = new Prepared
+        p->sql = sql
+        p->h = h
+    end if
+    c->users += 1
+    this.m_conn = c
+    this.m_p = p
+    this.m_columns = iif( p->h = nullptr, 0, sqlite3_column_count( p->h ) )
+    return Done( )
+end function
+
+sub Statement.Close( )
+    if this.m_p = nullptr then exit sub
+    if this.m_conn->db = nullptr then
+        PreparedFree( this.m_p )                '' the database has been closed
+    else
+        this.Reset( )
+        CacheGive( this.m_conn->cache, this.m_p )
+    end if
+    ConnRelease( this.m_conn )
+    this.m_conn = nullptr
+    this.m_p = nullptr
+    this.m_columns = 0
+end sub
+
+const function Statement.IsOpen( ) as boolean
+    return cbool( this.m_p <> nullptr )
+end function
+
+function Statement.NextRow( ) as BoolResult
+    if this.m_p = nullptr then return Refuse( SL_NO_OPEN_DATABASE )
+    if this.m_p->h = nullptr then return Done( false )      '' the SQL was empty
+    dim as int32 rc = sqlite3_step( this.m_p->h )
+    this.m_columns = sqlite3_column_count( this.m_p->h )
+    if rc = SQLITE_ROW then return Done( true )
+    if rc = SQLITE_DONE then return Done( false )
+    return ConnRefuse( *this.m_conn, rc )
+end function
+
+sub Statement.Reset( )
+    if this.m_p = nullptr orelse this.m_p->h = nullptr then exit sub
+    discard sqlite3_reset( this.m_p->h )
+    discard sqlite3_clear_bindings( this.m_p->h )
+end sub
+
+'' All 64 bits of "9007199254740993", and 1000 for "1e3".
+function WholeNumber( byref s as const string ) as int64
+    if instr( s, any ".eEdD" ) > 0 then return clngint( val( s ) )
+    return vallng( s )
+end function
+
+function Statement.Bind( byref dats as const string, byref at as integer, byval count as int32 ) as BoolResult
+    if this.m_p = nullptr then return Refuse( SL_NO_OPEN_DATABASE )
+    dim as sub cdecl( byval p as any ptr ) copyIt = cast( any ptr, -1 )       '' SQLITE_TRANSIENT
+    dim as int32 n = 0
+    do while at < len( dats ) andalso ( count = 0 orelse n < count )
+        dim as Result( of codec.BindValue, SlFailure ) g = codec.NextBindDat( dats, at )
+        if g.IsOk( ) = false then return Fail( of boolean, SlFailure )( g.Failure( ) )
+        dim as codec.BindValue v = g.Value( )
+        n += 1
+        dim as int32 rc
+        dim as int32 cb = len( v.Dat )
+        '' An empty value must not become null, as it would with a null pointer.
+        dim as const zstring ptr p = iif( cb = 0, cast( const zstring ptr, @"" ), cast( const zstring ptr, strptr( v.Dat ) ) )
+        select case v.Kind
+        case codec.BIND_TEXT    : rc = sqlite3_bind_text( this.m_p->h, n, p, cb, copyIt )
+        case codec.BIND_INT32   : rc = sqlite3_bind_int( this.m_p->h, n, clng( val( v.Dat ) ) )
+        case codec.BIND_INT64   : rc = sqlite3_bind_int64( this.m_p->h, n, WholeNumber( v.Dat ) )
+        case codec.BIND_FLOAT64 : rc = sqlite3_bind_double( this.m_p->h, n, val( v.Dat ) )
+        case codec.BIND_NULL    : rc = sqlite3_bind_null( this.m_p->h, n )
+        case else               : rc = sqlite3_bind_blob( this.m_p->h, n, p, cb, copyIt )
+        end select
+        if rc <> SQLITE_OK then return ConnRefuse( *this.m_conn, rc )
+    loop
+    if count > 0 andalso n < count andalso n > 0 then return Refuse( SL_INVALID_STRING_OR_REQUEST )   '' an unfinished row
+    return Done( )
+end function
+
+const function Statement.ColumnCount( ) as int32
+    return this.m_columns
+end function
+
+const function Statement.ColumnName( byval column as int32 ) as string
+    if column < 0 orelse column >= this.m_columns then return ""
+    return *sqlite3_column_name( this.m_p->h, column )
+end function
+
+const function Statement.Kind( byval column as int32 ) as ColumnKind
+    if column < 0 orelse column >= this.m_columns then return COLUMN_NULL
+    return cast( ColumnKind, sqlite3_column_type( this.m_p->h, column ) )
+end function
+
+const function Statement.IsNull( byval column as int32 ) as boolean
+    return cbool( this.Kind( column ) = COLUMN_NULL )
+end function
+
+const function Statement.Bytes_( byval column as int32, byref n as integer ) as const ubyte ptr
+    n = 0
+    if column < 0 orelse column >= this.m_columns then return nullptr
+    dim as const ubyte ptr p
+    select case sqlite3_column_type( this.m_p->h, column )
+    case SQLITE_NULL : return nullptr
+    case SQLITE_BLOB : p = sqlite3_column_blob( this.m_p->h, column )
+    case else        : p = cast( const ubyte ptr, sqlite3_column_text( this.m_p->h, column ) )
+    end select
+    n = sqlite3_column_bytes( this.m_p->h, column )
+    if p = nullptr then p = cast( const ubyte ptr, @"" )       '' an empty blob is not null
+    return p
+end function
+
+const function Statement.Text( byval column as int32 ) as string
+    dim as integer n
+    dim as const ubyte ptr p = this.Bytes_( column, n )
+    if n = 0 then return ""
+    dim as string s = space( n )
+    fb_memcopy( s[ 0 ], *p, n )
+    return s
+end function
+
+const function Statement.Int64Value( byval column as int32 ) as int64
+    if column < 0 orelse column >= this.m_columns then return 0
+    return sqlite3_column_int64( this.m_p->h, column )
+end function
+
+const function Statement.Float64Value( byval column as int32 ) as float64
+    if column < 0 orelse column >= this.m_columns then return 0
+    return sqlite3_column_double( this.m_p->h, column )
+end function
+
+sub Database.SetCacheSize( byval n as int32 )
+    this.m_cacheSize = iif( n < 0, 0, n )
+    if this.m_conn = nullptr then exit sub
+    CacheClear( this.m_conn->cache )
+    this.m_conn->cache.size = this.m_cacheSize
+end sub
+
+const function Database.CachedCount( ) as int32
+    if this.m_conn = nullptr then return 0
+    return this.m_conn->cache.count
+end function
+
+const function Database.CacheHits( ) as int64
+    if this.m_conn = nullptr then return 0
+    return this.m_conn->cache.hits
+end function

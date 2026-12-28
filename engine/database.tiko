@@ -1,0 +1,311 @@
+#module "engine"
+#import "std/outcome"
+#import "vendor/sqlite3" link static
+#import "sqlitening/slerror"
+using outcome
+using slerror
+'' Database: one open SQLite connection.
+
+public const OPEN_READ_ONLY = 1
+public const OPEN_CREATE = 2                '' make the file when it is not there
+public const OPEN_NO_FOREIGN_KEYS = 4
+
+public const DEFAULT_BUSY_MS = 10000        '' as in 1.70
+
+public type Database nomove
+    declare constructor( )
+    declare destructor( )
+
+    '' ":memory:" is a database in memory; "" is a temporary one on disk.
+    declare function Open( byref path as const string, byval flags as int32 = 0, byval busyMs as int32 = DEFAULT_BUSY_MS ) as BoolResult
+    declare sub Close( )
+    declare const function IsOpen( ) as boolean
+
+    '' Runs every statement in the SQL, in order, and stops at the first that fails. Rows are ignored.
+    declare function Exec( byref sql as const string ) as BoolResult
+    '' Runs one statement with BindDats. With perRow = 0 they are all for one run; otherwise the
+    '' statement runs once for every perRow of them. Stops at the first run that fails.
+    declare function ExecBind( byref sql as const string, byref dats as const string, byval perRow as int32 = 0 ) as BoolResult
+    '' Makes st ready to step. SQL after the first statement is ignored.
+    declare function Prepare( byref st as Statement, byref sql as const string ) as BoolResult
+
+    '' Files are attached only through here: ATTACH and VACUUM INTO in SQL give SL_ATTACH_IS_INVALID.
+    declare function Attach( byref path as const string, byref asName as const string ) as BoolResult
+    '' Copies the database called dbName over the file 'path', making it when needed. Sleeps
+    '' sleepMs after every 'pages' pages so that others can write; pages = -1 copies all at once.
+    declare function CopyTo( byref path as const string, byref dbName as const string = "main", byval pages as int32 = 100, _
+        byval sleepMs as int32 = 25 ) as BoolResult
+
+    declare function Changes( ) as int64               '' rows changed by the last statement
+    declare function TotalChanges( ) as int64
+    declare function LastInsertId( ) as int64
+    declare function InTransaction( ) as boolean
+    declare function IsReadOnly( ) as boolean
+    declare function JournalMode( ) as string          '' "delete", "wal", ...
+    declare function SetBusyMs( byval ms as int32 ) as BoolResult
+    declare function Handle( ) as any ptr              '' SQLite's own; nullptr when closed
+
+    '' Stops the statement that is running. Safe from any thread while the database is open.
+    declare sub Interrupt( )
+    '' SQLite's extended code of the last failure, e.g. SQLITE_BUSY_SNAPSHOT.
+    declare function ExtendedCode( ) as int32
+
+    '' How many prepared statements to keep. 0 keeps none.
+    declare sub SetCacheSize( byval n as int32 )
+    declare const function CachedCount( ) as int32
+    declare const function CacheHits( ) as int64
+
+private:
+    declare constructor( byref other as const Database )
+    declare operator let( byref other as const Database )
+    as Connection ptr m_conn            '' nullptr when closed
+    as int32 m_cacheSize
+end type
+
+'' What the authorizer sees.
+type Guard
+    as boolean allowAttach              '' Attach( ) is running
+    as boolean refusedAttach            '' the statement just compiled tried to attach
+end type
+
+'' SQLite asks this while it compiles a statement. Judging the compiled statement, not the text,
+'' leaves no way round it with comments or odd spacing. VACUUM attaches a temporary database
+'' called "" itself, which is harmless; VACUUM INTO attaches a file and is refused.
+function AskGuard cdecl ( byval user as any ptr, byval action as int32, byval a as const zstring ptr, byval b as const zstring ptr, _
+                          byval c as const zstring ptr, byval d as const zstring ptr ) as int32
+    dim as Guard ptr g = user
+    if action <> SQLITE_ATTACH then return SQLITE_OK
+    if g->allowAttach then return SQLITE_OK
+    if a <> nullptr andalso len( *a ) = 0 then return SQLITE_OK
+    g->refusedAttach = true
+    return SQLITE_DENY
+end function
+
+'' What a Database and its Statements share. It goes when the last of them does, so that a
+'' Statement may outlive its Database.
+type Connection
+    as sqlite3 ptr db                   '' nullptr once the Database is closed
+    as Guard guard
+    as Cache cache
+    as int32 users
+end type
+
+function ConnFailure( byref c as Connection, byval rc as int32 ) as SlFailure
+    if c.guard.refusedAttach then
+        c.guard.refusedAttach = false
+        return SlFailure( SL_ATTACH_IS_INVALID )
+    end if
+    if c.db = nullptr then return SlFailure( SL_NO_OPEN_DATABASE )
+    return SlFailure( rc and 255, *sqlite3_errmsg( c.db ) )
+end function
+
+function ConnRefuse( byref c as Connection, byval rc as int32 ) as BoolResult
+    return Fail( of boolean, SlFailure )( ConnFailure( c, rc ) )
+end function
+
+function ConnCompile( byref c as Connection, byval p as const zstring ptr, byval cb as int32, byref st as sqlite3_stmt ptr, _
+                      byref tail as const zstring ptr, byval flags as uint32 = 0 ) as int32
+    c.guard.refusedAttach = false
+    return sqlite3_prepare_v3( c.db, p, cb, flags, @st, @tail )
+end function
+
+sub ConnRelease( byval c as Connection ptr )
+    c->users -= 1
+    if c->users = 0 then delete c
+end sub
+
+constructor Database( )
+    this.m_cacheSize = DEFAULT_CACHE_SIZE
+end constructor
+
+destructor Database( )
+    this.Close( )
+end destructor
+
+function Database.Open( byref path as const string, byval flags as int32, byval busyMs as int32 ) as BoolResult
+    this.Close( )
+    if instr( path, chr( 0 ) ) > 0 then return Refuse( SL_INVALID_STRING_OR_REQUEST )
+    dim as int32 mode = SQLITE_OPEN_READWRITE
+    if ( flags and OPEN_READ_ONLY ) <> 0 then
+        mode = SQLITE_OPEN_READONLY
+    elseif ( flags and OPEN_CREATE ) <> 0 then
+        mode or= SQLITE_OPEN_CREATE
+    end if
+    '' A temporary database has no file to be missing, and cannot be opened read-only.
+    if len( path ) = 0 orelse path = ":memory:" then mode = SQLITE_OPEN_READWRITE or SQLITE_OPEN_CREATE
+    dim as string p = path & chr( 0 )
+    this.m_conn = new Connection
+    this.m_conn->users = 1
+    this.m_conn->cache.size = this.m_cacheSize
+    dim as int32 rc = sqlite3_open_v2( strptr( p ), @this.m_conn->db, mode, nullptr )
+    if rc = SQLITE_OK then rc = sqlite3_busy_timeout( this.m_conn->db, busyMs )
+    if rc = SQLITE_OK then rc = sqlite3_db_config( this.m_conn->db, SQLITE_DBCONFIG_ENABLE_FKEY, iif( ( flags and OPEN_NO_FOREIGN_KEYS ) <> 0, 0, 1 ), nullptr )
+    if rc = SQLITE_OK then rc = sqlite3_set_authorizer( this.m_conn->db, @AskGuard, @this.m_conn->guard )
+    if rc <> SQLITE_OK then
+        dim as SlFailure f = ConnFailure( *this.m_conn, rc )
+        this.Close( )
+        return Fail( of boolean, SlFailure )( f )
+    end if
+    return Done( )
+end function
+
+sub Database.Close( )
+    if this.m_conn = nullptr then exit sub
+    CacheClear( this.m_conn->cache )
+    '' _v2 waits for statements that are still held: they free themselves when they are closed.
+    discard sqlite3_close_v2( this.m_conn->db )
+    this.m_conn->db = nullptr
+    ConnRelease( this.m_conn )
+    this.m_conn = nullptr
+end sub
+
+const function Database.IsOpen( ) as boolean
+    return cbool( this.m_conn <> nullptr )
+end function
+
+function Database.Exec( byref sql as const string ) as BoolResult
+    if this.m_conn = nullptr then return Refuse( SL_NO_OPEN_DATABASE )
+    dim as const zstring ptr p = strptr( sql )
+    dim as const zstring ptr finish = p + len( sql )
+    dim as boolean ran = false
+    do while p < finish
+        dim as sqlite3_stmt ptr h = nullptr
+        dim as const zstring ptr tail = nullptr
+        dim as int32 rc = ConnCompile( *this.m_conn, p, finish - p + 1, h, tail )       '' with the NUL, SQLite need not copy the rest
+        if rc <> SQLITE_OK then return ConnRefuse( *this.m_conn, rc )
+        if tail <= p then exit do                       '' SQL ends at a NUL, as in SQLite
+        p = tail
+        if h = nullptr then continue do                 '' a comment, or nothing between two ';'
+        do
+            rc = sqlite3_step( h )
+        loop while rc = SQLITE_ROW
+        if rc <> SQLITE_DONE then
+            dim as SlFailure f = ConnFailure( *this.m_conn, rc )
+            discard sqlite3_finalize( h )
+            return Fail( of boolean, SlFailure )( f )
+        end if
+        discard sqlite3_finalize( h )
+        ran = true
+    loop
+    return Done( ran )
+end function
+
+function Database.ExecBind( byref sql as const string, byref dats as const string, byval perRow as int32 ) as BoolResult
+    if perRow < 0 then return Refuse( SL_INVALID_STRING_OR_REQUEST )
+    dim as Statement st
+    dim as BoolResult r = this.Prepare( st, sql )
+    if r.IsOk( ) = false then return r
+    dim as integer at = 0
+    do
+        r = st.Bind( dats, at, perRow )
+        if r.IsOk( ) = false then return r
+        do
+            r = st.NextRow( )
+            if r.IsOk( ) = false then return r
+        loop while r.Value( )
+        st.Reset( )
+    loop while at < len( dats )
+    return Done( )
+end function
+
+function Database.Attach( byref path as const string, byref asName as const string ) as BoolResult
+    if this.m_conn = nullptr then return Refuse( SL_NO_OPEN_DATABASE )
+    if instr( path, chr( 0 ) ) > 0 then return Refuse( SL_INVALID_STRING_OR_REQUEST )
+    '' Not through the cache: this statement must not be there for ordinary SQL to find.
+    dim as sqlite3_stmt ptr h = nullptr
+    dim as const zstring ptr tail = nullptr
+    dim as string p = path, nm = asName
+    dim as BoolResult r
+    this.m_conn->guard.allowAttach = true
+    dim as int32 rc = ConnCompile( *this.m_conn, "attach ? as ?", -1, h, tail )
+    if rc = SQLITE_OK then
+        discard sqlite3_bind_text( h, 1, strptr( p ), len( p ), nullptr )
+        discard sqlite3_bind_text( h, 2, strptr( nm ), len( nm ), nullptr )
+        rc = sqlite3_step( h )
+    end if
+    if rc = SQLITE_DONE then r = Done( ) else r = ConnRefuse( *this.m_conn, rc )
+    discard sqlite3_finalize( h )
+    this.m_conn->guard.allowAttach = false
+    return r
+end function
+
+function Database.CopyTo( byref path as const string, byref dbName as const string, byval pages as int32, byval sleepMs as int32 ) as BoolResult
+    if this.m_conn = nullptr then return Refuse( SL_NO_OPEN_DATABASE )
+    if pages = 0 then return Refuse( SL_INVALID_STRING_OR_REQUEST )
+    dim as Database dst
+    dim as BoolResult r = dst.Open( path, OPEN_CREATE )
+    if r.IsOk( ) = false then return r
+    dim as string nm = dbName & chr( 0 )
+    dim as sqlite3_backup ptr b = sqlite3_backup_init( dst.m_conn->db, "main", this.m_conn->db, strptr( nm ) )
+    if b = nullptr then return ConnRefuse( *dst.m_conn, sqlite3_errcode( dst.m_conn->db ) )
+    dim as int32 rc, busy = 0
+    do
+        rc = sqlite3_backup_step( b, pages )
+        if rc = SQLITE_BUSY orelse rc = SQLITE_LOCKED then
+            '' The step has already waited for the busy timeout.
+            busy += 1
+            if busy > 3 then exit do
+        elseif rc <> SQLITE_OK then
+            exit do
+        end if
+        if sleepMs > 0 then sleep sleepMs, 1
+    loop
+    dim as int32 last = sqlite3_backup_finish( b )
+    if rc = SQLITE_DONE then return Done( )
+    if last <> SQLITE_OK then return ConnRefuse( *dst.m_conn, last )
+    return Fail( of boolean, SlFailure )( SlFailure( rc and 255, *sqlite3_errstr( rc ) ) )
+end function
+
+function Database.Changes( ) as int64
+    if this.m_conn = nullptr then return 0
+    return sqlite3_changes64( this.m_conn->db )
+end function
+
+function Database.TotalChanges( ) as int64
+    if this.m_conn = nullptr then return 0
+    return sqlite3_total_changes64( this.m_conn->db )
+end function
+
+function Database.LastInsertId( ) as int64
+    if this.m_conn = nullptr then return 0
+    return sqlite3_last_insert_rowid( this.m_conn->db )
+end function
+
+function Database.InTransaction( ) as boolean
+    if this.m_conn = nullptr then return false
+    return cbool( sqlite3_get_autocommit( this.m_conn->db ) = 0 )
+end function
+
+function Database.IsReadOnly( ) as boolean
+    if this.m_conn = nullptr then return false
+    return cbool( sqlite3_db_readonly( this.m_conn->db, "main" ) = 1 )
+end function
+
+function Database.JournalMode( ) as string
+    dim as Statement st
+    if this.Prepare( st, "pragma journal_mode" ).IsOk( ) = false then return ""
+    dim as BoolResult r = st.NextRow( )
+    if r.IsOk( ) = false then return ""
+    return st.Text( 0 )
+end function
+
+function Database.SetBusyMs( byval ms as int32 ) as BoolResult
+    if this.m_conn = nullptr then return Refuse( SL_NO_OPEN_DATABASE )
+    dim as int32 rc = sqlite3_busy_timeout( this.m_conn->db, ms )
+    if rc <> SQLITE_OK then return ConnRefuse( *this.m_conn, rc )
+    return Done( )
+end function
+
+function Database.Handle( ) as any ptr
+    if this.m_conn = nullptr then return nullptr
+    return this.m_conn->db
+end function
+
+sub Database.Interrupt( )
+    if this.m_conn <> nullptr then sqlite3_interrupt( this.m_conn->db )
+end sub
+
+function Database.ExtendedCode( ) as int32
+    if this.m_conn = nullptr then return 0
+    return sqlite3_extended_errcode( this.m_conn->db )
+end function

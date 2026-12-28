@@ -1,0 +1,106 @@
+#module "codec"
+'' The Linux and macOS half of the ciphers: OpenSSL 3's libcrypto, loaded when the first key is
+'' set. A program that never encrypts does not need it. cipherwin.tiko is the other half.
+#ifndef TIKO_OS_WINDOWS
+
+extern "c"
+    '' dlopen itself: 'dylibload' would also look in the current directory, which anyone may write to.
+    declare function OsDlopen alias "dlopen" ( byval n as const zstring ptr, byval flags as int32 ) as any ptr
+    declare function OsDlsym alias "dlsym" ( byval h as any ptr, byval n as const zstring ptr ) as any ptr
+end extern
+
+type LibCrypto
+    CtxNew as function cdecl( ) as any ptr
+    CtxFree as sub cdecl( byval c as any ptr )
+    CtxCtrl as function cdecl( byval c as any ptr, byval cmd as int32, byval n as int32, byval p as any ptr ) as int32
+    CtxPadding as function cdecl( byval c as any ptr, byval on_ as int32 ) as int32
+    Init as function cdecl( byval c as any ptr, byval alg as any ptr, byval engine as any ptr, byval key as const any ptr, _
+        byval iv as const any ptr, byval encrypting as int32 ) as int32
+    Update as function cdecl( byval c as any ptr, byval dst as any ptr, byval n as int32 ptr, byval src as const any ptr, byval cb as int32 ) as int32
+    Final as function cdecl( byval c as any ptr, byval dst as any ptr, byval n as int32 ptr ) as int32
+    ByName as function cdecl( byval nm as const zstring ptr ) as any ptr
+end type
+
+dim shared as LibCrypto crypto
+dim shared as boolean cryptoLoaded
+dim shared as any ptr cryptoLock
+cryptoLock = mutexcreate( )
+
+function LoadCrypto( ) as boolean
+    mutexlock( cryptoLock )
+    defer mutexunlock( cryptoLock )
+    if cryptoLoaded then return true
+#ifdef TIKO_OS_MACOS
+    dim as any ptr h = OsDlopen( "/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib", 2 )
+    if h = nullptr then h = OsDlopen( "/usr/local/opt/openssl@3/lib/libcrypto.3.dylib", 2 )
+#else
+    dim as any ptr h = OsDlopen( "libcrypto.so.3", 2 )
+#endif
+    if h = nullptr then return false
+    crypto.CtxNew = OsDlsym( h, "EVP_CIPHER_CTX_new" )
+    crypto.CtxFree = OsDlsym( h, "EVP_CIPHER_CTX_free" )
+    crypto.CtxCtrl = OsDlsym( h, "EVP_CIPHER_CTX_ctrl" )
+    crypto.CtxPadding = OsDlsym( h, "EVP_CIPHER_CTX_set_padding" )
+    crypto.Init = OsDlsym( h, "EVP_CipherInit_ex" )
+    crypto.Update = OsDlsym( h, "EVP_CipherUpdate" )
+    crypto.Final = OsDlsym( h, "EVP_CipherFinal_ex" )
+    crypto.ByName = OsDlsym( h, "EVP_get_cipherbyname" )
+    if crypto.CtxNew = nullptr orelse crypto.CtxFree = nullptr orelse crypto.CtxCtrl = nullptr orelse crypto.CtxPadding = nullptr _
+        orelse crypto.Init = nullptr orelse crypto.Update = nullptr orelse crypto.Final = nullptr orelse crypto.ByName = nullptr then return false
+    cryptoLoaded = true
+    return true
+end function
+
+type CipherKeys
+    as string key
+    as any ptr ecb, gcm, ctx
+end type
+
+sub KeysClear( byref k as CipherKeys )
+    if k.ctx <> nullptr then crypto.CtxFree( k.ctx )
+    for i as integer = 0 to len( k.key ) - 1         '' leaves no copy of the key behind
+        k.key[ i ] = 0
+    next
+    k.key = "" : k.ctx = nullptr : k.ecb = nullptr : k.gcm = nullptr
+end sub
+
+function KeysSet( byref k as CipherKeys, byref key as const string ) as boolean
+    if LoadCrypto( ) = false then return false
+    dim as string bits = str( len( key ) * 8 )
+    k.ecb = crypto.ByName( "AES-" & bits & "-ECB" )
+    k.gcm = crypto.ByName( "id-aes" & bits & "-GCM" )
+    k.ctx = crypto.CtxNew( )
+    k.key = key
+    if k.ecb <> nullptr andalso k.gcm <> nullptr andalso k.ctx <> nullptr then return true
+    KeysClear( k )
+    return false
+end function
+
+'' Whole blocks, in place.
+function EcbBlocks( byref k as CipherKeys, byval encrypting as boolean, byref buf as string ) as boolean
+    dim as int32 n
+    dim as any ptr p = strptr( buf )
+    if crypto.Init( k.ctx, k.ecb, nullptr, strptr( k.key ), nullptr, iif( encrypting, 1, 0 ) ) <> 1 then return false
+    discard crypto.CtxPadding( k.ctx, 0 )
+    if crypto.Update( k.ctx, p, @n, p, len( buf ) ) <> 1 then return false
+    return cbool( n = len( buf ) )
+end function
+
+const EVP_CTRL_GCM_GET_TAG = &h10
+const EVP_CTRL_GCM_SET_TAG = &h11
+
+'' In place. Encrypting fills 'tag'; decrypting checks it.
+function GcmText( byref k as CipherKeys, byval encrypting as boolean, byref nonce as const string, byref aad as const string, _
+                  byref buf as string, byref tag as string ) as boolean
+    dim as int32 n
+    dim as any ptr p = strptr( buf )
+    dim as ubyte rest( 0 to 15 )
+    if crypto.Init( k.ctx, k.gcm, nullptr, strptr( k.key ), strptr( nonce ), iif( encrypting, 1, 0 ) ) <> 1 then return false
+    if crypto.Update( k.ctx, nullptr, @n, strptr( aad ), len( aad ) ) <> 1 then return false
+    if len( buf ) > 0 andalso crypto.Update( k.ctx, p, @n, p, len( buf ) ) <> 1 then return false
+    if encrypting = false andalso crypto.CtxCtrl( k.ctx, EVP_CTRL_GCM_SET_TAG, len( tag ), strptr( tag ) ) <> 1 then return false
+    if crypto.Final( k.ctx, @rest( 0 ), @n ) <> 1 then return false
+    if encrypting then return cbool( crypto.CtxCtrl( k.ctx, EVP_CTRL_GCM_GET_TAG, len( tag ), strptr( tag ) ) = 1 )
+    return true
+end function
+#endif

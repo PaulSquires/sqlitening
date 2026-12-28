@@ -1,0 +1,127 @@
+#module "engine"
+#import "std/outcome"
+#import "sqlitening/slerror"
+using outcome
+using slerror
+'' Rows as bytes: what the server sends, a chunk at a time.
+''
+'' A value is its length plus one and then its bytes; null is a single 0. The number is in
+'' groups of seven bits, lowest first, with the top bit set on all but the last. Nothing marks
+'' the end of a row: both sides know the number of columns.
+
+public type ChunkWriter
+    '' Takes rows from st until there are maxBytes or more, or no more rows. True when rows
+    '' remain. The chunk is then in Bytes( ), and has RowCount( ) rows.
+    declare function Fill( byref st as Statement, byval maxBytes as integer ) as BoolResult
+    declare const function Bytes( ) as string
+    declare const function RowCount( ) as int32
+private:
+    declare sub Need( byval n as integer )
+    as string m_buf                     '' larger than the chunk; kept for the next one
+    as integer m_used
+    as int32 m_rows
+end type
+
+sub ChunkWriter.Need( byval n as integer )
+    if this.m_used + n <= len( this.m_buf ) then exit sub
+    dim as integer size = iif( len( this.m_buf ) = 0, 4096, len( this.m_buf ) * 2 )
+    if size < this.m_used + n then size = this.m_used + n
+    dim as string larger = space( size )
+    if this.m_used > 0 then fb_memcopy( larger[ 0 ], this.m_buf[ 0 ], this.m_used )
+    swap this.m_buf, larger
+end sub
+
+function ChunkWriter.Fill( byref st as Statement, byval maxBytes as integer ) as BoolResult
+    this.m_used = 0
+    this.m_rows = 0
+    do
+        dim as BoolResult r = st.NextRow( )
+        if r.IsOk( ) = false orelse r.Value( ) = false then return r
+        for c as int32 = 0 to st.ColumnCount( ) - 1
+            dim as integer n
+            dim as const ubyte ptr p = st.Bytes_( c, n )
+            this.Need( n + 10 )
+            dim as ubyte ptr q = strptr( this.m_buf ) + this.m_used
+            dim as uint64 v = iif( p = nullptr, 0, n + 1 )
+            do while v > 127
+                *q = ( v and 127 ) or 128
+                q += 1 : v shr= 7
+            loop
+            *q = v
+            q += 1
+            if p <> nullptr andalso n > 0 then fb_memcopy( *q, *p, n )
+            this.m_used = q + n - cast( ubyte ptr, strptr( this.m_buf ) )
+        next
+        this.m_rows += 1
+    loop while this.m_used < maxBytes
+    return Done( true )
+end function
+
+const function ChunkWriter.Bytes( ) as string
+    return left( this.m_buf, this.m_used )
+end function
+
+const function ChunkWriter.RowCount( ) as int32
+    return this.m_rows
+end function
+
+public type ChunkReader
+    declare sub Load( byref chunk as const string, byval columns as int32 )
+    '' True when there is a row. SL_SEND_OR_RECEIVE_ERROR when the chunk is damaged.
+    declare function NextRow( ) as BoolResult
+    declare const function IsNull( byval column as int32 ) as boolean
+    declare const function Text( byval column as int32 ) as string
+private:
+    as string m_chunk
+    as integer m_at
+    as int32 m_columns
+    as string m_marks                   '' for each column of the row: its position and its length, -1 for null
+end type
+
+type Mark
+    as integer at, size
+end type
+
+sub ChunkReader.Load( byref chunk as const string, byval columns as int32 )
+    this.m_chunk = chunk
+    this.m_at = 0
+    this.m_columns = columns
+    this.m_marks = string( columns * sizeof( Mark ), 0 )
+    for c as int32 = 0 to columns - 1
+        cast( Mark ptr, strptr( this.m_marks ) )[ c ].size = -1
+    next
+end sub
+
+function ChunkReader.NextRow( ) as BoolResult
+    dim as integer total = len( this.m_chunk )
+    if this.m_at >= total orelse this.m_columns < 1 then return Done( false )
+    dim as Mark ptr marks = cast( Mark ptr, strptr( this.m_marks ) )
+    for c as int32 = 0 to this.m_columns - 1
+        dim as uint64 v = 0
+        dim as int32 shift = 0
+        dim as ubyte b
+        do
+            if this.m_at >= total orelse shift > 56 then return Refuse( SL_SEND_OR_RECEIVE_ERROR )
+            b = this.m_chunk[ this.m_at ]
+            this.m_at += 1
+            v or= culngint( b and 127 ) shl shift
+            shift += 7
+        loop while b > 127
+        if v > total - this.m_at + 1 then return Refuse( SL_SEND_OR_RECEIVE_ERROR )
+        marks[ c ].at = this.m_at
+        marks[ c ].size = v - 1
+        if v > 1 then this.m_at += v - 1
+    next
+    return Done( true )
+end function
+
+const function ChunkReader.IsNull( byval column as int32 ) as boolean
+    if column < 0 orelse column >= this.m_columns then return true
+    return cbool( cast( const Mark ptr, strptr( this.m_marks ) )[ column ].size < 0 )
+end function
+
+const function ChunkReader.Text( byval column as int32 ) as string
+    if this.IsNull( column ) then return ""
+    dim as const Mark ptr m = cast( const Mark ptr, strptr( this.m_marks ) ) + column
+    return mid( this.m_chunk, m->at + 1, m->size )
+end function
