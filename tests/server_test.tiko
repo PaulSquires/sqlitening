@@ -1,0 +1,531 @@
+#import "std/testing"
+#import "std/fs"
+#import "std/net"
+#import "sqlitening/sqlitening"
+#import "sqlitening/server"
+#import "sqlitening/wire"
+using sqlitening
+'' A server on a thread of this program, and its clients on others.
+
+dim shared as server.Settings settings
+dim shared as string folder, failure, logText
+dim shared as any ptr serving, logMutex
+dim shared as int32 port
+logMutex = mutexcreate( )
+
+sub KeepLog( byref t as const string )
+    mutexlock( logMutex )
+    logText &= t & chr( 10 )
+    mutexunlock( logMutex )
+end sub
+
+sub RunIt( byval unused as any ptr )
+    dim as server.BoolResult r = server.Run( settings )
+    if r.IsOk( ) = false then failure = r.Failure( ).Text( )
+end sub
+
+'' Starts one with an empty data folder. Change 'settings' first.
+sub StartServer( )
+    folder = fs.CanonicalPath( fs.CreateTempDir( "slserver" ).Value( ) ).Value( )
+    settings.DataFolder = folder & "/data"
+    settings.Port = 0
+    settings.Log = @KeepLog
+    settings.CreateDatabases = true
+    failure = "" : logText = ""
+    serving = threadcreate( @RunIt, nullptr, 1000000 )
+    testing.Require( server.WaitUntilReady( ) )
+    port = server.Port( )
+    slSetProcessMods( "E0" )
+end sub
+
+'' Also checks that nothing is left open: Windows does not delete an open file.
+sub StopServer( )
+    slDisconnect( )
+    dim as float64 t = timer
+    server.Stop( )
+    threadwait( serving )
+    testing.Expect( cbool( timer - t < 2 ) )
+    testing.ExpectEq( failure, "" )
+    testing.Expect( fs.RemoveDirAll( folder ).IsOk( ) )
+    slSetProcessMods( "e" )
+    dim as server.Settings fresh
+    settings = fresh
+end sub
+
+function Connect( byref mods as const string = "" ) as int32
+    return slConnect( "localhost", port, mods )
+end function
+
+'' -------------------------------------------------------------- busy databases
+
+dim shared as int32 otherResult
+dim shared as float64 otherTook
+
+sub WriteWhenFree( byval p as any ptr )
+    discard Connect( )
+    discard slOpen( "a.db3", iif( p = nullptr, "", "T300" ) )
+    dim as float64 t = timer
+    otherResult = slExe( "insert into T values(1); insert into T values(2)" )
+    otherTook = timer - t
+end sub
+
+test "a write waits for another client's transaction, and gives up in time"
+    StartServer( )
+    testing.RequireEq( Connect( ), 0 )
+    testing.RequireEq( slOpen( "a.db3", "C" ), 0 )
+    testing.ExpectEq( slSelStr( "pragma journal_mode" ), "wal" )
+    testing.ExpectEq( slExe( "create table T( n ); begin immediate" ), 0 )
+    dim as any ptr th = threadcreate( @WriteWhenFree, cast( any ptr, 1 ), 1000000 )
+    threadwait( th )
+    testing.ExpectEq( otherResult, 5 )
+    testing.Expect( cbool( otherTook > 0.25 andalso otherTook < 1 ) )
+    th = threadcreate( @WriteWhenFree, nullptr, 1000000 )
+    sleep 200, 1
+    testing.ExpectEq( slExe( "commit" ), 0 )
+    threadwait( th )
+    testing.ExpectEq( otherResult, 0 )
+    testing.Expect( cbool( otherTook > 0.05 andalso otherTook < 1 ) )
+    testing.ExpectEq( slSelStr( "select group_concat( n ) from T" ), "1,2" )
+    StopServer( )
+end test
+
+test "waiting that cannot help is not done"
+    StartServer( )
+    discard Connect( )
+    discard slOpen( "a.db3", "C" )
+    discard slExe( "create table T( n ); insert into T values(1); begin" )
+    testing.ExpectEq( slSelStr( "select n from T" ), "1" )
+    dim as any ptr th = threadcreate( @WriteWhenFree, nullptr, 1000000 )
+    threadwait( th )
+    testing.ExpectEq( otherResult, 0 )
+    '' What this transaction has read is no longer so: no waiting makes it able to write.
+    dim as float64 t = timer
+    testing.ExpectEq( slExe( "insert into T values(9)" ), 5 )
+    testing.Expect( cbool( timer - t < 1 ) )
+    testing.ExpectEq( slExe( "rollback" ), 0 )
+    StopServer( )
+end test
+
+'' -------------------------------------------------------------- rows
+
+sub LockAfterReading( byval unused as any ptr )
+    discard Connect( )
+    discard slOpen( "a.db3", "T3000" )
+    otherResult = slExe( "pragma journal_mode=delete; begin exclusive; delete from T; commit" )
+end sub
+
+test "large sets: every row arrives, and the database is free before they are read"
+    settings.ReadAheadMB = 1                '' most of it goes to a file
+    StartServer( )
+    discard Connect( )
+    discard slOpen( "a.db3", "C" )
+    testing.ExpectEq( slExe( "pragma journal_mode=delete; create table T( n integer primary key, s )" ), 0 )
+    testing.ExpectEq( slExe( "with recursive c(x) as (select 1 union all select x+1 from c where x<100000) insert into T select x, 'row number ' || x from c" ), 0 )
+    testing.ExpectEq( slGetChangeCount( ), 100000 )
+    testing.ExpectEq( slGetInsertID( ), 100000ll )
+    testing.ExpectEq( slSel( "select * from T order by n" ), 0 )
+    testing.ExpectEq( slGetRow( ), -1 )
+    '' In this journal mode a reader keeps everybody else from writing.
+    dim as any ptr th = threadcreate( @LockAfterReading, nullptr, 1000000 )
+    threadwait( th )
+    testing.ExpectEq( otherResult, 0 )
+    dim as int32 rows = 0
+    dim as boolean right_ = true
+    do
+        rows += 1
+        if slF( 1 ) <> str( rows ) orelse slFN( "s" ) <> "row number " & rows then right_ = false
+    loop while slGetRow( )
+    testing.Expect( right_ )
+    testing.ExpectEq( rows, 100000 )
+    testing.ExpectEq( slGetErrorNumber( ), 0 )
+    testing.ExpectEq( slSelStr( "select count(*) from T" ), "0" )
+    StopServer( )
+end test
+
+test "a failure in the middle of a set comes after the rows before it"
+    StartServer( )
+    discard Connect( )
+    discard slOpen( ":memory:" )
+    discard slExe( "create table T( n ); insert into T values(1),(2),(-9223372036854775808)" )
+    testing.ExpectEq( slSel( "select abs( n ) from T" ), 0 )
+    testing.ExpectEq( slGetRow( ), -1 )
+    testing.ExpectEq( slGetRow( ), -1 )
+    testing.ExpectEq( slF( 1 ), "2" )
+    testing.ExpectEq( slGetRow( ), 0 )
+    testing.ExpectEq( slGetError( ), "1 = integer overflow" )
+    StopServer( )
+end test
+
+test "a set keeps its rows while the table changes, and several sets are open at once"
+    StartServer( )
+    discard Connect( )
+    discard slOpen( ":memory:" )
+    discard slExe( "create table T( n ); with recursive c(x) as (select 1 union all select x+1 from c where x<50000) insert into T select x from c" )
+    testing.ExpectEq( slSel( "select n from T", 1 ), 0 )
+    testing.ExpectEq( slSel( "select -n from T", 2 ), 0 )
+    testing.ExpectEq( slExe( "delete from T" ), 0 )
+    dim as int64 total = 0
+    do while slGetRow( 1 )
+        total += vallng( slF( 1, 1 ) )
+        if slGetRow( 2 ) then total += vallng( slF( 1, 2 ) )
+        total += 1
+    loop
+    testing.ExpectEq( total, 50000ll )
+    StopServer( )
+end test
+
+'' -------------------------------------------------------------- named locks
+
+dim shared as string orderText
+
+sub LockAndTell( byval p as any ptr )
+    discard Connect( )
+    dim as int32 rc = slSetRelNamedLocks( "+A" & slVT & "+B", "T3000" )
+    mutexlock( logMutex )
+    orderText &= cast( integer, p ) & ":" & rc & " "
+    mutexunlock( logMutex )
+    sleep 50, 1
+end sub
+
+test "named locks: all or none, in the order they were asked for"
+    StartServer( )
+    discard Connect( )
+    testing.ExpectEq( slSetRelNamedLocks( "+A" ), 0 )
+    testing.ExpectEq( slSetRelNamedLocks( "+A" & slVT & "+C" ), 0 )
+    testing.ExpectEq( slSetRelNamedLocks( "A" ), -19 )
+    orderText = ""
+    dim as any ptr t( 1 to 3 )
+    for i as integer = 1 to 3
+        t( i ) = threadcreate( @LockAndTell, cast( any ptr, i ), 1000000 )
+        sleep 60, 1
+    next
+    dim as string list = slGetStatus( 1 )
+    '' A and C are set; each of the three waits for A, and the first has B.
+    dim as int32 entries = 1
+    for i as integer = 0 to len( list ) - 1
+        if list[ i ] = 11 then entries += 1
+    next
+    testing.ExpectEq( entries, 8 )
+    testing.ExpectEq( orderText, "" )
+    testing.ExpectEq( slSetRelNamedLocks( "-A" ), 0 )
+    for i as integer = 1 to 3
+        threadwait( t( i ) )
+    next
+    testing.ExpectEq( orderText, "1:0 2:0 3:0 " )
+    '' Their connections have ended, so their locks are gone. C is still this one's.
+    sleep 50, 1
+    list = slGetStatus( 1 )
+    testing.Expect( cbool( instr( list, slBS & "C" & slBS & "0" & slBS ) > 0 ) )
+    testing.ExpectEq( instr( list, slVT ), 0 )
+    testing.ExpectEq( slOpen( ":memory:" ), 0 )
+    testing.ExpectEq( slExe( "select 1", "R" ), 0 )
+    testing.ExpectEq( slGetStatus( 1 ), "" )
+    StopServer( )
+end test
+
+sub HoldB( byval unused as any ptr )
+    discard Connect( )
+    discard slSetRelNamedLocks( "+B" )
+    sleep 700, 1
+end sub
+
+test "a lock request that fails leaves nothing behind"
+    StartServer( )
+    discard Connect( )
+    dim as any ptr th = threadcreate( @HoldB, nullptr, 1000000 )
+    sleep 150, 1
+    testing.ExpectEq( slSetRelNamedLocks( "+A" & slVT & "+B" ), -11 )
+    dim as float64 t = timer
+    testing.ExpectEq( slSetRelNamedLocks( "+A" & slVT & "+B", "T200" ), -11 )
+    testing.Expect( cbool( timer - t > 0.15 andalso timer - t < 0.4 ) )
+    testing.ExpectEq( instr( slGetStatus( 1 ), slVT ), 0 )          '' only the other's B
+    testing.ExpectEq( slSetRelNamedLocks( "+A" & slVT & "+B" & slVT & "+B", "T3000" ), 0 )
+    threadwait( th )
+    StopServer( )
+end test
+
+'' -------------------------------------------------------------- files
+
+test "file rules"
+    redim settings.Files( 0 to 3 )
+    settings.Files( 0 ).Name = "secret.db3" : settings.Files( 0 ).Passwords = "pw, see%"
+    settings.Files( 1 ).Name = "never.txt" : settings.Files( 1 ).Passwords = "!"
+    settings.Files( 2 ).Name = "sub\free.txt" : settings.Files( 2 ).Passwords = "*"
+    settings.Files( 3 ).Name = "blank.txt" : settings.Files( 3 ).Passwords = ""
+    StartServer( )
+    discard Connect( )
+    dim as string d, b = slBS
+    testing.ExpectEq( slOpen( "secret.db3", "C" ), -8 )
+    testing.ExpectEq( slOpen( "secret.db3" & b & "no", "C" ), -8 )
+    testing.ExpectEq( slOpen( "secret.db3" & b & "pw", "C" ), 0 )
+    testing.ExpectEq( slExe( "create table S( n )" ), 0 )
+    testing.ExpectEq( slOpen( "secret.db3" & b & "see%" ), -8 )
+    testing.ExpectEq( slOpen( "SECRET.db3", "R" ), -8 )
+    testing.ExpectEq( slOpen( "secret.db3" & b & "see%", "R" ), 0 )
+    testing.ExpectEq( slExe( "insert into S values(1)" ), 8 )
+    testing.ExpectEq( slOpen( ":memory:" ), 0 )
+    testing.ExpectEq( slAttach( "secret.db3", "s" ), -8 )
+    testing.ExpectEq( slAttach( "secret.db3" & b & "see%", "s" ), -8 )
+    testing.ExpectEq( slAttach( "secret.db3" & b & "pw", "s" ), 0 )
+    testing.ExpectEq( slGetFile( "secret.db3-wal", d ), -8 )
+    testing.ExpectEq( slGetFile( "secret.db3-shm" & b & "pw", d ), -8 )
+    testing.ExpectEq( slPutFile( "never.txt", "x", "C" ), -8 )
+    testing.ExpectEq( slPutFile( "other.txt", "x", "C" ), -8 )
+    testing.Expect( fs.CreateDirAll( folder & "/data/sub" ).IsOk( ) )
+    testing.ExpectEq( slPutFile( "sub/free.txt", "hello", "C" ), 0 )
+    testing.ExpectEq( slGetFile( "sub\free.txt", d ), 0 )
+    testing.ExpectEq( d, "hello" )
+    testing.ExpectEq( slPutFile( "blank.txt", "x", "C" ), 0 )
+    testing.ExpectEq( slPutFile( "blank.txt" & b & "x", "x", "C" ), -8 )
+    slClose( )
+    StopServer( )
+end test
+
+test "nothing outside the data folder"
+    StartServer( )
+    discard Connect( )
+    dim as string d
+    testing.Expect( fs.WriteAllText( folder & "/outside.txt", "secret" ).IsOk( ) )
+    testing.Expect( fs.WriteAllText( folder & "/data/inside.txt", "ok" ).IsOk( ) )
+    testing.ExpectEq( slGetFile( "inside.txt", d ), 0 )
+    dim as string bad( 0 to 13 ) = { "../outside.txt", "..\outside.txt", "x/../../outside.txt", "/outside.txt", "\outside.txt", "./inside.txt", _
+        "inside.txt.", "inside.txt ", "inside.txt::$DATA", "C:outside.txt", "x//inside.txt", "", ".", "..." }
+    for i as integer = 0 to 13
+        testing.ExpectEq( slGetFile( bad( i ), d ), -8 )
+        if len( bad( i ) ) > 0 then testing.ExpectEq( slOpen( bad( i ), "C" ), -8 )
+    next
+    testing.ExpectEq( slGetFile( folder & "/outside.txt", d ), -8 )
+    testing.Expect( fs.CreateDirAll( folder & "/else" ).IsOk( ) )
+    testing.Expect( fs.WriteAllText( folder & "/else/x.txt", "secret" ).IsOk( ) )
+    '' Links can only be made by some users on Windows.
+    if fs.CreateSymlink( folder & "/else", folder & "/data/link", true ).IsOk( ) then
+        testing.ExpectEq( slGetFile( "link/x.txt", d ), -8 )
+        testing.ExpectEq( slOpen( "link/new.db3", "C" ), -8 )
+    end if
+    '' Not by SQL either.
+    dim as string outside = folder & "/new.db3"
+    for i as integer = 1 to 2
+        testing.ExpectEq( slExe( "attach '" & outside & "' as o" ), iif( i = 1, -7, -15 ) )
+        testing.ExpectEq( slOpen( ":memory:" ), 0 )
+    next
+    testing.ExpectEq( slExe( "vacuum into '" & outside & "'" ), -15 )
+    testing.Expect( cbool( slExe( "select load_extension('x')" ) <> 0 ) )
+    '' A copy that stays open obeys the same rules.
+    testing.ExpectEq( slCopyDatabase( ":memory:", "A" ), 0 )
+    testing.ExpectEq( slExe( "attach '" & outside & "' as o" ), -15 )
+    testing.ExpectFalse( fs.Exists( outside ) )
+    StopServer( )
+end test
+
+test "new databases only when the server allows it"
+    StartServer( )
+    settings.CreateDatabases = false
+    StopServer( )
+    folder = fs.CanonicalPath( fs.CreateTempDir( "slserver" ).Value( ) ).Value( )
+    settings.DataFolder = folder
+    settings.Port = 0
+    serving = threadcreate( @RunIt, nullptr, 1000000 )
+    testing.Require( server.WaitUntilReady( ) )
+    port = server.Port( )
+    slSetProcessMods( "E0" )
+    discard Connect( )
+    testing.ExpectEq( slOpen( "new.db3", "C" ), -8 )
+    testing.ExpectEq( slOpen( ":memory:" ), 0 )
+    testing.ExpectEq( slCopyDatabase( "copy.db3" ), -8 )
+    StopServer( )
+end test
+
+'' -------------------------------------------------------------- connections
+
+dim shared as string handleText
+
+sub UseHandle( byval unused as any ptr )
+    discard Connect( )
+    otherResult = slOpen( handleText )
+    otherResult += slExe( "insert into T values(2)" )
+end sub
+
+test "one database in two connections by its handle"
+    StartServer( )
+    discard Connect( )
+    discard slOpen( ":memory:" )
+    discard slExe( "create table T( n )" )
+    handleText = str( slGetHandle( ) )
+    testing.ExpectEq( slGetHandle( "S" ), 0ull )
+    dim as any ptr th = threadcreate( @UseHandle, nullptr, 1000000 )
+    threadwait( th )
+    testing.ExpectEq( otherResult, 0 )
+    testing.ExpectEq( slSelStr( "select n from T" ), "2" )
+    testing.ExpectEq( slOpen( "12345" ), -21 )
+    StopServer( )
+end test
+
+test "local and remote databases side by side"
+    StartServer( )
+    testing.ExpectEq( slOpen( ":memory:" ), 0 )
+    testing.ExpectEq( slExe( "create table Here( n )" ), 0 )
+    slPushDatabase( )
+    testing.ExpectEq( Connect( ), 0 )
+    testing.ExpectEq( slOpen( ":memory:" ), 0 )
+    testing.ExpectEq( slGetTableNames( ), "" )
+    testing.ExpectEq( slExe( "create table There( n )" ), 0 )
+    dim as string there, here
+    slPushDatabase( there )
+    slPopDatabase( )
+    testing.ExpectEq( slGetTableNames( ), "Here" )
+    slPushDatabase( here )
+    slPopDatabase( there )
+    testing.ExpectEq( slGetTableNames( ), "There" )
+    slDisconnect( )
+    testing.ExpectEq( slIsOpen( ), 0 )
+    slPopDatabase( here )
+    testing.ExpectEq( slGetTableNames( ), "Here" )
+    slClose( )
+    StopServer( )
+end test
+
+test "too many connections, a wrong port, and one that is ended by another"
+    settings.MaxConnections = 1
+    StartServer( )
+    dim as string number
+    testing.ExpectEq( slConnect( "", port, "", number ), 0 )
+    testing.Expect( cbool( valint( number ) > 0 ) )
+    testing.ExpectEq( slConnect( "", port, "", number ), 0 )            '' already connected
+    testing.ExpectEq( slGetStatus( 3 ), "1,1,1,0,0,0,1" )
+    testing.ExpectEq( slKill( 9999 ), -17 )
+    dim as any ptr th = threadcreate( @UseHandle, nullptr, 1000000 )
+    threadwait( th )
+    testing.Expect( cbool( instr( slGetStatus( 2 ), slVT ) = 0 ) )
+    testing.ExpectEq( slOpen( ":memory:" ), 0 )
+    discard slKill( valint( number ) )              '' itself: the answer may or may not still arrive
+    sleep 50, 1
+    testing.ExpectEq( slExe( "select 1" ), -18 )
+    testing.ExpectEq( slExe( "select 1" ), -18 )
+    testing.ExpectEq( slGetStatus( 4 ), "No" )
+    testing.ExpectEq( slGetStatus( 3 ), "0,0,1,0,0,0,1" )
+    testing.ExpectEq( Connect( ), 0 )
+    testing.ExpectEq( slOpen( ":memory:" ), 0 )
+    slDisconnect( )
+    testing.ExpectEq( slConnect( "127.0.0.1", 1, "T2000" ), -16 )
+    StopServer( )
+end test
+
+'' -------------------------------------------------------------- what is not a client
+
+function RawConnect( byref s as net.TcpStream ) as boolean
+    if s.ConnectHost( "127.0.0.1", port, 2000 ).IsOk( ) = false then return false
+    discard s.SetReadTimeout( 2000 )
+    return true
+end function
+
+function RawSend( byref s as net.TcpStream, byref m as const string ) as boolean
+    return s.Write( strptr( m ), len( m ) ).IsOk( )
+end function
+
+function Hello( ) as string
+    dim as wire.Packer p
+    p.Text( wire.MAGIC ) : p.Number( 1 ) : p.Number( 1 ) : p.Text( "u" ) : p.Text( "c" ) : p.Number( 0 )
+    return wire.Frame( wire.MSG_HELLO, 1, p.Bytes( ) )
+end function
+
+'' True when the server ended the connection.
+function IsEnded( byref s as net.TcpStream ) as boolean
+    dim as ubyte b( 0 to 4095 )
+    do
+        dim as fs.FsResultI64 r = s.Read( @b( 0 ), 4096 )
+        if r.IsOk( ) = false then return cbool( r.Failure( ).Code( ) <> fs.FS_TIMED_OUT )
+        if r.Value( ) = 0 then return true
+    loop
+end function
+
+test "junk ends its own connection and nothing else"
+    StartServer( )
+    discard Connect( )
+    discard slOpen( ":memory:" )
+    dim as string junk( 0 to 4 )
+    junk( 0 ) = "GET / HTTP/1.1" & chr( 13, 10, 13, 10 )
+    junk( 1 ) = wire.Frame( wire.MSG_EXEC, 1, "x" )                     '' before saying hello
+    junk( 2 ) = left( wire.Frame( wire.MSG_HELLO, 1, string( 100000, "x" ) ), 5000 )
+    junk( 3 ) = Hello( ) & string( 40, 255 )
+    junk( 4 ) = wire.Frame( wire.MSG_HELLO, 1, "" )
+    for i as integer = 0 to 4
+        dim as net.TcpStream s
+        testing.Require( RawConnect( s ) )
+        testing.Expect( RawSend( s, junk( i ) ) )
+        testing.Expect( IsEnded( s ) )
+    next
+    '' Every kind of message with random contents. Each must be answered with a failure, or not at all.
+    randomize 7
+    for round as integer = 1 to 40
+        dim as net.TcpStream s
+        testing.Require( RawConnect( s ) )
+        dim as string m = Hello( )
+        for kind as integer = 2 to 24
+            dim as string body
+            for k as integer = 1 to int( rnd * 40 )
+                body &= chr( iif( rnd < 0.6, int( rnd * 12 ), int( rnd * 256 ) ) )
+            next
+            if kind <> wire.MSG_KILL then m &= wire.Frame( cast( wire.MessageKind, kind ), kind, body )
+        next
+        discard RawSend( s, m )
+        if round mod 2 = 0 then
+            discard s.Shutdown( net.SHUTDOWN_WRITE )
+            testing.Expect( IsEnded( s ) )
+        end if
+    next
+    testing.ExpectEq( slSelStr( "select 42" ), "42" )
+    StopServer( )
+end test
+
+test "a client that goes away stops its query, and one that does not read does not hold up stopping"
+    StartServer( )
+    dim as wire.Packer o
+    o.Text( ":memory:" ) : o.Text( "" ) : o.Number( 0 ) : o.Number( 1000 )
+    dim as net.TcpStream s
+    testing.Require( RawConnect( s ) )
+    testing.Expect( RawSend( s, Hello( ) & wire.Frame( wire.MSG_OPEN, 2, o.Bytes( ) ) ) )
+    '' The number of the database is random: read it from the answers.
+    dim as wire.Splitter sp
+    dim as wire.Header h
+    dim as string body
+    dim as ubyte b( 0 to 4095 )
+    do until h.Id = 2
+        dim as int64 n = s.Read( @b( 0 ), 4096 ).ValueOr( 0 )
+        testing.Require( cbool( n > 0 ) )
+        sp.Add( @b( 0 ), n )
+        do while sp.TakeMessage( h, body ) : loop
+    loop
+    dim as wire.Unpacker u
+    u.Load( body )
+    dim as wire.Packer q
+    q.Number( u.Number( ) )
+    q.Text( "with recursive c(x) as (select 1 union all select x+1 from c) select count(*) from c" )
+    q.Number( 0 )
+    testing.Expect( RawSend( s, wire.Frame( wire.MSG_EXEC, 3, q.Bytes( ) ) ) )
+    sleep 100, 1
+    discard Connect( )
+    testing.Expect( cbool( instr( slGetStatus( 2 ), slVT ) > 0 ) )
+    discard s.Close( )
+    sleep 200, 1
+    testing.ExpectEq( instr( slGetStatus( 2 ), slVT ), 0 )
+
+    dim as net.TcpStream lazy
+    testing.Require( RawConnect( lazy ) )
+    dim as string m = Hello( )
+    dim as wire.Packer w
+    w.Number( 6 )
+    for i as integer = 1 to 200000
+        m &= wire.Frame( wire.MSG_STATUS, i, w.Bytes( ) )
+    next
+    discard lazy.SetWriteTimeout( 500 )
+    discard RawSend( lazy, m )
+    StopServer( )
+end test
+
+test "a network address needs 'insecure'"
+    dim as server.Settings s
+    s.Address = "0.0.0.0"
+    dim as server.BoolResult r = server.Run( s )
+    testing.ExpectFalse( r.IsOk( ) )
+    if r.IsOk( ) = false then testing.ExpectEq( r.Failure( ).Number( ), -8 )
+end test

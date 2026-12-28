@@ -11,6 +11,7 @@ public const OPEN_CREATE = 2                '' make the file when it is not ther
 public const OPEN_NO_FOREIGN_KEYS = 4
 public const OPEN_NO_ATTACH = 8             '' ATTACH and VACUUM INTO in SQL give SL_ATTACH_IS_INVALID: for the server
 public const OPEN_LOAD_EXTENSION = 16       '' allow load_extension() in SQL
+public const OPEN_NEVER_WAIT = 32           '' a locked database fails at once; WaitHelps( ) says whether to try again
 
 public const DEFAULT_BUSY_MS = 10000        '' as in 1.70
 
@@ -26,7 +27,8 @@ public type Database nomove
     declare const function IsOpen( ) as boolean
 
     '' Runs every statement in the SQL, in order, and stops at the first that fails. Rows are ignored.
-    declare function Exec( byref sql as const string ) as BoolResult
+    '' *at is then the byte position of that statement, from which a second call can go on.
+    declare function Exec( byref sql as const string, byval at as integer ptr = nullptr ) as BoolResult
     '' Runs one statement with BindDats. With perRow = 0 they are all for one run; otherwise the
     '' statement runs once for every perRow of them. Stops at the first run that fails: *at is then
     '' the byte position of that run's first BindDat, from which a second call can go on.
@@ -43,7 +45,7 @@ public type Database nomove
         byval sleepMs as int32 = 25 ) as BoolResult
     '' The same into 'dst', which is left open.
     declare function CopyInto( byref dst as Database, byref path as const string, byref dbName as const string = "main", _
-        byval pages as int32 = 100, byval sleepMs as int32 = 25 ) as BoolResult
+        byval pages as int32 = 100, byval sleepMs as int32 = 25, byval flags as int32 = OPEN_CREATE ) as BoolResult
 
     declare function Changes( ) as int64               '' rows changed by the last statement
     declare function TotalChanges( ) as int64
@@ -56,6 +58,9 @@ public type Database nomove
 
     '' Stops the statement that is running. Safe from any thread while the database is open.
     declare sub Interrupt( )
+    '' After SQLITE_BUSY with OPEN_NEVER_WAIT: false when SQLite says that waiting cannot help, as
+    '' when two transactions wait for each other. Asking clears it.
+    declare function WaitHelps( ) as boolean
     '' SQLite's extended code of the last failure, e.g. SQLITE_BUSY_SNAPSHOT.
     declare function ExtendedCode( ) as int32
 
@@ -76,7 +81,14 @@ type Guard
     as boolean noAttach                 '' refuse it
     as boolean schemaChanged            '' names and columns may differ: forget the cached statements
     as boolean refusedAttach            '' the statement just compiled tried to attach
+    as boolean wouldWait                '' SQLite asked whether to wait for a lock
 end type
+
+'' SQLite calls this only when waiting could help.
+function AskBusy cdecl ( byval user as any ptr, byval tries as int32 ) as int32
+    cast( Guard ptr, user )->wouldWait = true
+    return 0
+end function
 
 '' SQLite asks this while it compiles a statement. Judging the compiled statement, not the text,
 '' leaves no way round it with comments or odd spacing. VACUUM attaches a temporary database
@@ -155,7 +167,13 @@ function Database.Open( byref path as const string, byval flags as int32, byval 
     this.m_conn->users = 1
     this.m_conn->cache.size = this.m_cacheSize
     dim as int32 rc = sqlite3_open_v2( strptr( p ), @this.m_conn->db, mode, nullptr )
-    if rc = SQLITE_OK then rc = sqlite3_busy_timeout( this.m_conn->db, busyMs )
+    if rc = SQLITE_OK then
+        if ( flags and OPEN_NEVER_WAIT ) <> 0 then
+            rc = sqlite3_busy_handler( this.m_conn->db, @AskBusy, @this.m_conn->guard )
+        else
+            rc = sqlite3_busy_timeout( this.m_conn->db, busyMs )
+        end if
+    end if
     if rc = SQLITE_OK then rc = sqlite3_db_config( this.m_conn->db, SQLITE_DBCONFIG_ENABLE_FKEY, iif( ( flags and OPEN_NO_FOREIGN_KEYS ) <> 0, 0, 1 ), nullptr )
     if rc = SQLITE_OK then rc = sqlite3_set_authorizer( this.m_conn->db, @AskGuard, @this.m_conn->guard )
     if rc = SQLITE_OK andalso ( flags and OPEN_LOAD_EXTENSION ) <> 0 then rc = sqlite3_enable_load_extension( this.m_conn->db, 1 )
@@ -193,12 +211,14 @@ const function Database.IsOpen( ) as boolean
     return cbool( this.m_conn <> nullptr )
 end function
 
-function Database.Exec( byref sql as const string ) as BoolResult
+function Database.Exec( byref sql as const string, byval at as integer ptr ) as BoolResult
     if this.m_conn = nullptr then return Refuse( SL_NO_OPEN_DATABASE )
     dim as const zstring ptr p = strptr( sql )
-    dim as const zstring ptr finish = p + len( sql )
+    dim as const zstring ptr start = p, finish = p + len( sql )
+    if at <> nullptr then p += *at
     dim as boolean ran = false
     do while p < finish
+        if at <> nullptr then *at = p - start
         dim as sqlite3_stmt ptr h = nullptr
         dim as const zstring ptr tail = nullptr
         dim as int32 rc = ConnCompile( *this.m_conn, p, finish - p + 1, h, tail )       '' with the NUL, SQLite need not copy the rest
@@ -269,10 +289,10 @@ function Database.CopyTo( byref path as const string, byref dbName as const stri
 end function
 
 function Database.CopyInto( byref dst as Database, byref path as const string, byref dbName as const string, byval pages as int32, _
-                            byval sleepMs as int32 ) as BoolResult
+                            byval sleepMs as int32, byval flags as int32 ) as BoolResult
     if this.m_conn = nullptr then return Refuse( SL_NO_OPEN_DATABASE )
     if pages = 0 then return Refuse( SL_INVALID_STRING_OR_REQUEST )
-    dim as BoolResult r = dst.Open( path, OPEN_CREATE )
+    dim as BoolResult r = dst.Open( path, flags )
     if r.IsOk( ) = false then return r
     dim as string nm = dbName & chr( 0 )
     dim as sqlite3_backup ptr b = sqlite3_backup_init( dst.m_conn->db, "main", this.m_conn->db, strptr( nm ) )
@@ -343,6 +363,14 @@ end function
 sub Database.Interrupt( )
     if this.m_conn <> nullptr then sqlite3_interrupt( this.m_conn->db )
 end sub
+
+function Database.WaitHelps( ) as boolean
+    if this.m_conn = nullptr then return false
+    if this.m_conn->borrowed then return true           '' the other Connection knows
+    dim as boolean r = this.m_conn->guard.wouldWait
+    this.m_conn->guard.wouldWait = false
+    return r
+end function
 
 function Database.ExtendedCode( ) as int32
     if this.m_conn = nullptr then return 0

@@ -89,6 +89,7 @@ public type Statement nomove
     declare const function IsOpen( ) as boolean
     declare const function IsEmpty( ) as boolean                        '' the SQL held no statement
     declare const function Handle( ) as any ptr                         '' SQLite's own
+    declare const function IsReadOnly( ) as boolean                     '' it changes no data
 
     '' True when there is a row to read, false after the last one.
     declare function NextRow( ) as BoolResult
@@ -191,6 +192,11 @@ end function
 const function Statement.Handle( ) as any ptr
     if this.m_p = nullptr then return nullptr
     return this.m_p->h
+end function
+
+const function Statement.IsReadOnly( ) as boolean
+    if this.IsEmpty( ) then return true
+    return cbool( sqlite3_stmt_readonly( this.m_p->h ) <> 0 )
 end function
 
 function Statement.NextRow( ) as BoolResult

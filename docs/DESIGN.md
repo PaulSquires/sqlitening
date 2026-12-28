@@ -1,6 +1,7 @@
 # SQLitening for tiko: design and implementation plan
 
-Status: **phases 0, 1 and 2 done, 2026-12-28: the `sl*` calls work in local mode. No server yet.**
+Status: **phases 0 to 3 done, 2026-12-28: the `sl*` calls work in local mode and through the new server.
+The server has no encryption and no accounts until phase 4, so use it on one machine only.**
 
 Section 2 records those decisions. The rest of the document follows them.
 
@@ -359,7 +360,7 @@ sqlitening/
   connection has one job at a time, so its database handle is never used by two threads at once.
 - A hop to the pool and back takes about **9.5 µs**. A cached single-row lookup takes about 0.15 µs
   [ran]. So the server never hops per row: one job fills a whole chunk.
-- The pool is limited to 256 threads [read]. The server sets its own lower limit on running jobs.
+- The pool is limited to 256 threads [read]. The server does not set a lower limit of its own yet.
 - When a client disconnects or a time limit passes, `sqlite3_interrupt` stops the running query.
 
 ### 5.2 Waiting for a locked database
@@ -398,22 +399,22 @@ The new server keeps that benefit and removes the cost:
 
 The original measured on this machine, against the new targets:
 
-| Measure, server and client on one machine | Original [ran] | Target |
-| --- | --- | --- |
-| Single-row `slSel` and `slGetRow`, remote | 18 ms | under 0.25 ms |
-| The same in local mode | 0.09 ms | no slower |
-| 100,000 rows of 5 columns, remote | 0.36 s | under 0.15 s |
-| The same in local mode | 0.038 s | no slower |
-| Requests per second, 1 connection, without the client's delays | 63 | 4,000 |
-| Requests per second, 20 connections, without the client's delays | 259 | 20,000 |
-| 1,000 idle connections | not measured | under 100 MB |
+| Measure, server and client on one machine | Original [ran] | Target | Windows [ran] | Linux [ran] |
+| --- | --- | --- | --- | --- |
+| Single-row `slSel` and `slGetRow`, remote | 18 ms | under 0.25 ms | 0.076 ms | 0.14 ms |
+| The same in local mode | 0.09 ms | no slower | not measured again | |
+| 100,000 rows of 5 columns, remote | 0.36 s | under 0.15 s | 0.06 to 0.07 s | 0.05 s |
+| The same in local mode, 3 columns | 0.038 s | no slower | 0.021 s | |
+| Requests per second, 1 connection, without the client's delays | 63 | 4,000 | 13,000 | 6,800 |
+| Requests per second, 20 connections, without the client's delays | 259 | 20,000 | 24,000 | 39,000 |
+| 1,000 idle connections | not measured | under 100 MB | 88 MB | not measured |
 
 The delay is waiting, not work. The client sleeps 15 ms before it collects a reply, and the server
 sleeps between checks for the next request. The server alone takes 15.7 ms per request, so unmodified
 programs on the new server lose the server's share but keep the client's. They will gain little on
 single requests. Ported programs gain the full amount.
 
-These are targets, not results. Each connection also caches prepared statements (64 by default).
+The Linux figures are from WSL on the same machine. Each connection also caches prepared statements (64 by default).
 
 ### 5.5 Database settings
 
@@ -426,6 +427,7 @@ These are targets, not results. Each connection also caches prepared statements 
 
 ### 5.6 Files and permissions
 
+- Files ending in `-wal`, `-shm` and `-journal` are refused: they hold a database's data, but no rule names them.
 - All paths stay below one data folder. The original rejects `:`, `..` and a leading `\`. The new
   check resolves the full path first, so links and Linux paths are covered too.
 - The per-file password table (FACT) keeps its rules: `*`, `!`, blank, `%` for read-only and `>` for
@@ -511,16 +513,18 @@ The new protocol shares nothing with the original's.
   request number (uint32), reserved (uint32).
 - **Hello**: both sides send the protocol versions they support and pick the highest in common. The
   original demands the same version on both sides, so every upgrade must happen at once.
-- **Login** follows, and nothing else is accepted before it, including admin requests.
-- **Rows** are sent in SQLite's own types, not all as text. NULL is distinct from empty.
-- **Database handles never go over the network.** Messages use small numbers that belong to the
-  connection. The original sends raw memory addresses [ran]. In remote mode `slGetHandle` returns such a
-  number, which `slOpen` accepts from another thread of the same program, as before.
+- **Login** follows, and nothing else is accepted before it, including admin requests. (Phase 4. Until
+  then listing and ending connections works only from the server's own machine.)
+- **Rows** are sent as each value's length and its bytes as text, because the `sl*` calls give text. NULL
+  is distinct from empty. The typed API of phase 7 will need a second row format.
+- **Memory addresses never go over the network**, as they do in the original [ran]. Messages name a
+  database by a random 63-bit number. In remote mode `slGetHandle` returns it, and `slOpen` accepts it
+  from another connection, as before: knowing the number is the right to use the database.
 - **Compression** is used only above a size limit, and only when it makes the message smaller.
 - **Writes** repeat until everything is sent. On Windows, one TLS write sends at most 16,384 bytes and
   reports how many [ran].
 - **Limits** on message size are checked before memory is reserved.
-- `slOpen`'s work, a `Begin` and a first select can share one round trip.
+- A `Begin` and a first select share one round trip. `slOpen` has its own.
 - If a connection drops, the call returns -18. It does not reconnect silently, because the open
   transaction and the locks are gone.
 
@@ -661,11 +665,12 @@ except for the differences in section 3.5. **This is the first usable release.**
   most are newer SQLite wording or the real error in place of -14. Texts after a success are not compared.
 - The script runs on a thread and its folder is then deleted, which on Windows also shows that a thread's
   databases are closed when it ends.
-- The examples are console programs in `examples`. Example A makes its own table and does the local part only.
+- The examples are console programs in `examples`. Example A makes its own table, and reads it through a
+  server when given one's address.
 - Measured on Windows: 100,000 rows read through `slSel` and `slGetRow` in 21 ms; 300,000 inserts into three
   files in 0.84 s with three threads and 1.5 s with none.
 - Not tested: the message and retry boxes of programs with a window, answering the `E2` question, macOS.
-- `slRunProc` gives -19 until phase 6; connecting to any server gives -16 until phase 3.
+- `slRunProc` gives -19 until phase 6; phase 3 added remote mode.
 
 ### Phase 3: server and network client
 
@@ -673,6 +678,24 @@ Protocol, event loops, worker pool, lock waiting, row streaming, named locks, fi
 
 *Done when:* the phase 2 script passes unchanged in remote mode, and the targets in section 5.4 are
 met or revised with measurements.
+
+**Done.** `tiko test` passes 68 tests on Windows (debug and release) and on Linux x86-64 [ran].
+
+- The 439 calls run again through a server. 425 give the local result. The other 14 are listed with
+  reasons in `tests/golden/remote.diff`: `ATTACH` in SQL is refused, `slGetStatus` has something to tell,
+  and `pragma busy_timeout` is 0 because the server waits instead of SQLite.
+- All targets of section 5.4 are met. A Windows client also ran against a Linux server.
+- Tested: waiting for locks and giving up, rows kept in the temporary file, a database released before its
+  rows are read, named locks in order, file rules, path escapes, junk before and after the hello, a client
+  that leaves during a query, one that never reads, connections ended by others.
+- Under load, 20 clients writing, reading, locking and reconnecting for 15 s, twice: every row and count was
+  right, nothing failed, and the server's memory did not grow.
+- `sqlitening serve` runs the server in a console. Its settings are options on the command line for now.
+- `session.tiko` in the `sqlitening` module is the one place that knows whether a database is here or at a
+  server.
+- On Windows a connection with a time limit takes about 8 ms longer [ran], so there is no limit for the same
+  machine. Connections over a network have that delay.
+- Not tested: two physical machines, more than 50 busy clients, a run of hours, Ctrl+C on Windows, macOS.
 
 ### Phase 4: security and operation
 

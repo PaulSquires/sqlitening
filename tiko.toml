@@ -9,3 +9,13 @@ tiko = "0.2.4"
 
 [lang]
 strict = true
+
+[target.sqlitening-server]
+main = "main/main.tiko"
+
+# The server and the threads of the tests need tiko's threaded runtime.
+[profile.debug]
+options = ["-mt"]
+
+[profile.release]
+options = ["-mt"]

@@ -1,0 +1,313 @@
+#module "sqlitening"
+#import "std/outcome"
+#import "sqlitening/engine"
+#import "sqlitening/client"
+#import "sqlitening/wire"
+#import "sqlitening/slerror"
+using outcome
+using slerror
+'' Session and Rows: an open database and the rows of a select, here or at a server. The files
+'' that have the sl* calls use only these, and do not know which it is.
+''
+'' A remote one belongs to the thread that made it, as its connection does.
+
+public type BoolResult as Result( of boolean, SlFailure )
+
+function Done( byval v as boolean = true ) as BoolResult
+    return Ok( of boolean, SlFailure )( v )
+end function
+
+function Refuse( byval f as SlFailure ) as BoolResult
+    return Fail( of boolean, SlFailure )( f )
+end function
+
+const COPY_EXTRA_MS = 86400000                  '' a copy may take long: a day
+
+type Rows nomove
+    declare constructor( )
+    declare destructor( )
+    declare sub Close( )
+    declare const function IsEmpty( ) as boolean            '' the SQL held no statement
+    declare const function IsLocal( ) as boolean
+    declare function NextRow( ) as BoolResult
+    declare const function ColumnCount( ) as int32
+    declare const function ColumnName( byval column as int32 ) as string
+    declare const function IsNull( byval column as int32 ) as boolean
+    declare const function Text( byval column as int32 ) as string
+    declare const function Handle( ) as any ptr             '' SQLite's own; nullptr when remote
+    as engine.Statement st
+    as client.Link ptr link
+    as int64 setId
+    as boolean hasSet
+    as int32 columns
+    as string names                             '' each packed as its length and the text
+    as engine.ChunkReader reader
+    as boolean more                             '' the server has more
+private:
+    declare constructor( byref other as const Rows )
+    declare operator let( byref other as const Rows )
+end type
+
+type Session nomove
+    declare constructor( )
+    declare destructor( )
+    declare const function IsLocal( ) as boolean
+    declare function Handle( ) as uinteger                  '' SQLite's own, or the server's number for it
+    declare function Exec( byref sql as const string, byval flags as int32 ) as BoolResult
+    '' 'at' is where to go on after a busy database; the server keeps count itself.
+    declare function ExecBind( byref sql as const string, byref dats as const string, byval perRow as int32, byref at as integer, _
+        byval flags as int32 ) as BoolResult
+    '' begin: -1 none, or the kind; it becomes -1 once that is done, so that a retry does not do it again.
+    declare function SelectRows( byref r as Rows, byref sql as const string, byref dats as const string = "", byref begin as int32 = -1, _
+        byval firstSize as int64 = 0, byval flags as int32 = 0 ) as BoolResult
+    declare function Attach( byref path as const string, byref pw as const string, byref asName as const string ) as BoolResult
+    declare function CopyInto( byref dst as Session, byref path as const string, byref pw as const string, byref dbName as const string, _
+        byval pages as int32, byval sleepMs as int32, byval keep as boolean ) as BoolResult
+    declare function Types( byref sql as const string, byref list as string ) as BoolResult
+    declare function SetBusyMs( byval ms as int32 ) as BoolResult
+    '' which: 0 changes, 1 total changes, 2 last insert id
+    declare function Count( byval which as int32, byref n as int64 ) as BoolResult
+    as engine.Database db
+    as client.Link ptr link
+    as int64 remoteId
+    as int32 busyMs
+private:
+    declare constructor( byref other as const Session )
+    declare operator let( byref other as const Session )
+end type
+
+'' -------------------------------------------------------------- Rows
+
+constructor Rows( )
+end constructor
+
+destructor Rows( )
+    this.Close( )
+end destructor
+
+sub Rows.Close( )
+    if this.link <> nullptr andalso this.more then
+        dim as wire.Packer p
+        p.Number( this.setId )
+        this.link->Tell( wire.MSG_CLOSE_SET, p )
+    end if
+    this.more = false
+    this.st.Close( )
+end sub
+
+const function Rows.IsLocal( ) as boolean
+    return cbool( this.link = nullptr )
+end function
+
+const function Rows.IsEmpty( ) as boolean
+    if this.link <> nullptr then return cbool( this.hasSet = false )
+    return this.st.IsEmpty( )
+end function
+
+function Rows.NextRow( ) as BoolResult
+    if this.link = nullptr then return this.st.NextRow( )
+    do
+        dim as BoolResult r = this.reader.NextRow( )
+        if r.IsOk( ) = false orelse r.Value( ) orelse this.more = false then return r
+        dim as wire.Packer p
+        dim as wire.Unpacker a
+        p.Number( this.setId )
+        r = this.link->Request( wire.MSG_FETCH, p, a )
+        if r.IsOk( ) = false then
+            '' After "busy" the set is still there.
+            if r.Failure( ).Number( ) <> 5 then this.more = false
+            return r
+        end if
+        this.more = cbool( a.Number( ) = 1 )
+        this.reader.Load( a.Text( ), this.columns )
+        if a.IsWhole( ) = false then return Refuse( SlFailure( SL_SEND_OR_RECEIVE_ERROR ) )
+    loop
+end function
+
+const function Rows.ColumnCount( ) as int32
+    if this.link = nullptr then return this.st.ColumnCount( )
+    return this.columns
+end function
+
+const function Rows.ColumnName( byval column as int32 ) as string
+    if this.link = nullptr then return this.st.ColumnName( column )
+    dim as wire.Unpacker u
+    dim as string s = this.names
+    u.Load( s )
+    for i as int32 = 0 to column - 1
+        discard u.Text( )
+    next
+    return u.Text( )
+end function
+
+const function Rows.IsNull( byval column as int32 ) as boolean
+    if this.link = nullptr then return this.st.IsNull( column )
+    return this.reader.IsNull( column )
+end function
+
+const function Rows.Text( byval column as int32 ) as string
+    if this.link = nullptr then return this.st.Text( column )
+    return this.reader.Text( column )
+end function
+
+const function Rows.Handle( ) as any ptr
+    return this.st.Handle( )
+end function
+
+'' -------------------------------------------------------------- Session
+
+constructor Session( )
+end constructor
+
+destructor Session( )
+    if this.link = nullptr orelse this.remoteId = 0 then exit destructor
+    dim as wire.Packer p
+    p.Number( this.remoteId )
+    this.link->Tell( wire.MSG_CLOSE, p )
+end destructor
+
+const function Session.IsLocal( ) as boolean
+    return cbool( this.link = nullptr )
+end function
+
+function Session.Handle( ) as uinteger
+    if this.link = nullptr then return cast( uinteger, this.db.Handle( ) )
+    return this.remoteId
+end function
+
+function Session.Exec( byref sql as const string, byval flags as int32 ) as BoolResult
+    if this.link = nullptr then
+        dim as BoolResult r = this.db.Exec( sql )
+        if r.IsOk( ) = false then return r
+        if ( flags and wire.EXEC_MUST_CHANGE ) <> 0 andalso this.db.Changes( ) = 0 then return Refuse( SlFailure( SL_NO_CHANGED_ROWS ) )
+        return Done( )
+    end if
+    dim as wire.Packer p
+    dim as wire.Unpacker a
+    p.Number( this.remoteId ) : p.Text( sql ) : p.Number( flags )
+    return this.link->Request( wire.MSG_EXEC, p, a, this.busyMs )
+end function
+
+function Session.ExecBind( byref sql as const string, byref dats as const string, byval perRow as int32, byref at as integer, _
+                           byval flags as int32 ) as BoolResult
+    if this.link = nullptr then return this.db.ExecBind( sql, dats, perRow, @at )
+    dim as wire.Packer p
+    dim as wire.Unpacker a
+    p.Number( this.remoteId ) : p.Text( sql ) : p.Text( dats ) : p.Number( perRow ) : p.Number( flags )
+    return this.link->Request( wire.MSG_EXEC_BIND, p, a, this.busyMs )
+end function
+
+function Session.SelectRows( byref r as Rows, byref sql as const string, byref dats as const string, byref begin as int32, _
+                             byval firstSize as int64, byval flags as int32 ) as BoolResult
+    if this.link = nullptr then
+        if begin >= 0 then
+            dim as BoolResult b = this.db.Exec( "Begin " & iif( begin = 2, "Exclusive", iif( begin = 1, "Immediate", "" ) ) )
+            if b.IsOk( ) = false then return b
+            begin = -1
+        end if
+        dim as BoolResult p = this.db.Prepare( r.st, sql )
+        if p.IsOk( ) andalso len( dats ) > 0 then
+            dim as integer at = 0
+            p = r.st.Bind( dats, at )
+        end if
+        return p
+    end if
+    static as int64 ids
+    dim as wire.Packer p
+    dim as wire.Unpacker a
+    r.link = this.link
+    '' Never used twice on one connection, which a thread's own count would need more care for.
+    r.setId = __tko_atomic_fetchadd( @ids, 1, 3 ) + 1
+    p.Number( this.remoteId ) : p.Number( r.setId ) : p.Text( sql ) : p.Text( dats )
+    p.Number( begin ) : p.Number( firstSize ) : p.Number( flags )
+    dim as BoolResult b = this.link->Request( wire.MSG_SELECT, p, a, this.busyMs )
+    if b.IsOk( ) = false then return b
+    begin = -1
+    r.hasSet = cbool( a.Number( ) = 1 )
+    r.columns = a.Number( )
+    if r.columns < 0 orelse r.columns > 32767 then return Refuse( SlFailure( SL_SEND_OR_RECEIVE_ERROR ) )
+    dim as wire.Packer names
+    for i as int32 = 1 to r.columns
+        names.Text( a.Text( ) )
+    next
+    r.names = names.Bytes( )
+    r.more = cbool( a.Number( ) = 1 )
+    r.reader.Load( a.Text( ), r.columns )
+    if a.IsWhole( ) = false then return Refuse( SlFailure( SL_SEND_OR_RECEIVE_ERROR ) )
+    return Done( )
+end function
+
+function Session.Attach( byref path as const string, byref pw as const string, byref asName as const string ) as BoolResult
+    if this.link = nullptr then return this.db.Attach( path, asName )
+    dim as wire.Packer p
+    dim as wire.Unpacker a
+    p.Number( this.remoteId ) : p.Text( path ) : p.Text( pw ) : p.Text( asName )
+    return this.link->Request( wire.MSG_ATTACH, p, a, this.busyMs )
+end function
+
+function Session.CopyInto( byref dst as Session, byref path as const string, byref pw as const string, byref dbName as const string, _
+                           byval pages as int32, byval sleepMs as int32, byval keep as boolean ) as BoolResult
+    if this.link = nullptr then
+        dim as BoolResult r = this.db.CopyInto( dst.db, path, dbName, pages, sleepMs )
+        '' 1.70: SQLite's number when the copy could not be opened, SQLitening's own when copying failed.
+        if r.IsOk( ) = false andalso dst.db.IsOpen( ) then return Refuse( SlFailure( SL_MISC_ERROR ) )
+        return r
+    end if
+    dim as wire.Packer p
+    dim as wire.Unpacker a
+    p.Number( this.remoteId ) : p.Text( path ) : p.Text( pw ) : p.Text( dbName )
+    p.Number( pages ) : p.Number( sleepMs ) : p.Number( iif( keep, 1, 0 ) )
+    dim as BoolResult r = this.link->Request( wire.MSG_COPY, p, a, COPY_EXTRA_MS )
+    if r.IsOk( ) = false then return r
+    dst.link = this.link
+    dst.remoteId = a.Number( )
+    dst.busyMs = engine.DEFAULT_BUSY_MS
+    return Done( )
+end function
+
+function Session.Types( byref sql as const string, byref list as string ) as BoolResult
+    list = ""
+    if this.link = nullptr then
+        dim as engine.Statement st
+        dim as BoolResult r = this.db.Prepare( st, sql )
+        do
+            if r.IsOk( ) then r = st.NextRow( )
+            if r.IsOk( ) = false orelse r.Value( ) = false then return r
+            if len( list ) > 0 then list &= ","
+            for c as int32 = 0 to st.ColumnCount( ) - 1
+                list &= str( cast( int32, st.Kind( c ) ) )
+            next
+        loop
+    end if
+    dim as wire.Packer p
+    dim as wire.Unpacker a
+    p.Number( this.remoteId ) : p.Text( sql )
+    dim as BoolResult r = this.link->Request( wire.MSG_TYPES, p, a, this.busyMs )
+    if r.IsOk( ) then list = a.Text( )
+    return r
+end function
+
+function Session.SetBusyMs( byval ms as int32 ) as BoolResult
+    this.busyMs = ms
+    if this.link = nullptr then return this.db.SetBusyMs( ms )
+    dim as wire.Packer p
+    dim as wire.Unpacker a
+    p.Number( this.remoteId ) : p.Number( ms )
+    return this.link->Request( wire.MSG_BUSY_MS, p, a )
+end function
+
+function Session.Count( byval which as int32, byref n as int64 ) as BoolResult
+    if this.link = nullptr then
+        n = iif( which = 0, this.db.Changes( ), iif( which = 1, this.db.TotalChanges( ), this.db.LastInsertId( ) ) )
+        return Done( )
+    end if
+    dim as wire.Packer p
+    dim as wire.Unpacker a
+    p.Number( this.remoteId )
+    dim as BoolResult r = this.link->Request( wire.MSG_CHANGES, p, a )
+    if r.IsOk( ) = false then return r
+    for i as int32 = 0 to which
+        n = a.Number( )
+    next
+    return r
+end function

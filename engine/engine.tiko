@@ -42,6 +42,16 @@ public function SqliteVersion( ) as string
     return *sqlite3_libversion( )
 end function
 
+'' From 1 up, and not to be guessed.
+public function RandomId( ) as int64
+    dim as int64 r
+    do
+        sqlite3_randomness( sizeof( r ), @r )
+        r and= &h7FFFFFFFFFFFFFFFll
+    loop while r = 0
+    return r
+end function
+
 '' A name for use in SQL: "my ""odd"" table".
 public function QuoteName( byref nm as const string ) as string
     dim as string r = """"

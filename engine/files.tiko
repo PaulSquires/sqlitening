@@ -75,3 +75,50 @@ public function PutFile( byref path as const string, byref s as const string, by
     if f.Close( ).IsOk( ) = false then return Refuse( SL_FILE_OPEN_GET_PUT_ERROR )
     return Done( )
 end function
+
+'' The file name of slGetFile and slPutFile goes on after the name: "name<BS>password<BS>position,length"
+'' is a part of the file, "name<BS>password<VT>section<BS>entry" an entry of an INI file. The two
+'' below take all of it, and the path to use, which the caller has checked.
+
+function Piece( byref s as const string, byref sep as const string, byval n as int32 ) as string
+    dim as integer at = 1
+    for i as int32 = 2 to n
+        at = instr( at, s, sep )
+        if at = 0 then return ""
+        at += 1
+    next
+    dim as integer e = instr( at, s, sep )
+    if e = 0 then return mid( s, at )
+    return mid( s, at, e - at )
+end function
+
+public function GetNamed( byref path as const string, byref asked as const string ) as StringResult
+    if instr( asked, chr( 11 ) ) > 0 then
+        dim as string ini = Piece( asked, chr( 11 ), 2 )
+        dim as StringResult r = GetFile( path )
+        if r.IsOk( ) then r = IniGet( r.Value( ), Piece( ini, chr( 8 ), 1 ), Piece( ini, chr( 8 ), 2 ) )
+        return r
+    end if
+    dim as string where = Piece( asked, chr( 8 ), 3 )
+    dim as int64 position = vallng( Piece( where, ",", 1 ) ), length = vallng( Piece( where, ",", 2 ) )
+    return GetFile( path, iif( position = 0, 1ll, position ), iif( length = 0, -1ll, length ) )
+end function
+
+public function PutNamed( byref path as const string, byref asked as const string, byref dat as const string, byval cutOff as boolean, _
+                          byval deleteEmpty as boolean ) as BoolResult
+    if instr( asked, chr( 11 ) ) > 0 then
+        dim as string ini = Piece( asked, chr( 11 ), 2 ), text
+        if len( Piece( ini, chr( 8 ), 1 ) ) = 0 then return Refuse( SL_INVALID_KEY_OR_NOT_FOUND )
+        if fs.Exists( path ) then
+            dim as StringResult g = GetFile( path )
+            if g.IsOk( ) = false then return Fail( of boolean, SlFailure )( g.Failure( ) )
+            text = g.Value( )
+        end if
+        return PutFile( path, IniPut( text, Piece( ini, chr( 8 ), 1 ), Piece( ini, chr( 8 ), 2 ), dat ) )
+    end if
+    dim as BoolResult r = PutFile( path, dat, vallng( Piece( asked, chr( 8 ), 3 ) ), cutOff )
+    if r.IsOk( ) andalso deleteEmpty andalso len( GetFile( path, 1, 1 ).ValueOr( "?" ) ) = 0 then
+        if fs.RemoveFile( path ).IsOk( ) = false then return Refuse( SL_FILE_OPEN_GET_PUT_ERROR )
+    end if
+    return r
+end function

@@ -26,6 +26,7 @@
 ''
 ''   state.tiko      what each thread has, and the databases that are open
 ''   errors.tiko     failures: keeping, showing, asking to retry
+''   session.tiko    a database and its rows, here or at a server
 ''   database.tiko   connecting, opening, copying, pushing
 ''   select.tiko     running SQL, sets and rows
 ''   convert.tiko    encryption, compression, BindDats, building SQL

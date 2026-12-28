@@ -3,6 +3,7 @@
 #import "sqlitening/engine"
 #import "sqlitening/codec"
 #import "sqlitening/slerror"
+#import "sqlitening/client"
 using outcome
 using slerror
 '' What each thread has, and the list of databases that are open.
@@ -11,7 +12,7 @@ using slerror
 
 '' One slOpen. Threads that open the same database by its handle keep the first one alive.
 type OpenDb
-    as engine.Database db
+    as Session db
     as int64 id                             '' never used again, so that an old one is known to be old
     as OpenDb ptr owner                     '' for one opened by handle: whose connection it is
     as int32 users
@@ -56,11 +57,13 @@ sub DbRelease( byval d as OpenDb ptr )
 end sub
 
 '' The open database with this id, or with this SQLite handle, with one more user; or nullptr.
-function DbFind( byval id as int64, byval sqlite as any ptr ) as OpenDb ptr
+'' A remote one is found only by the thread that has its connection.
+function DbFind( byval id as int64, byval sqlite as uinteger, byval link as client.Link ptr ) as OpenDb ptr
     mutexlock( dbLock )
     dim as OpenDb ptr d = firstDb
     do while d <> nullptr
-        if d->id = id orelse ( sqlite <> nullptr andalso d->owner = nullptr andalso d->db.Handle( ) = sqlite ) then
+        if ( d->id = id andalso ( d->db.IsLocal( ) orelse d->db.link = link ) ) _
+          orelse ( sqlite <> 0 andalso d->db.IsLocal( ) andalso d->owner = nullptr andalso d->db.Handle( ) = sqlite ) then
             d->users += 1
             exit do
         end if
@@ -75,7 +78,7 @@ end function
 const MAX_SET = 32767
 
 type RowSet
-    as engine.Statement st
+    as Rows st
     as string names                         '' separated by NUL, as SQLite gives them
     as string upper                         '' in capitals, with a NUL at each end too
     as int32 columns
@@ -99,7 +102,8 @@ type ThreadState
     as string stack                         '' what was pushed without a variable, one line each
     as int32 lastNumber
     as string lastText
-    as boolean remote                       '' slSetProcessMods "L1"
+    as boolean remote                       '' slOpen and the file calls go to the server
+    as client.Link ptr link                 '' the connection, or nullptr
     as codec.Cipher cipher
 end type
 
@@ -132,7 +136,39 @@ sub CloseAllSets( byref s as ThreadState )
     next
 end sub
 
+'' Ends the connection, and what was open through it.
+sub DropLink( byref s as ThreadState )
+    s.remote = false
+    if s.link = nullptr then exit sub
+    for i as int32 = 0 to s.setSlots - 1
+        if s.sets[ i ] <> nullptr andalso s.sets[ i ]->st.IsLocal( ) = false then
+            delete s.sets[ i ]
+            s.sets[ i ] = nullptr
+        end if
+    next
+    dim as RowSet ptr ptr p = @s.saved
+    do while *p <> nullptr
+        dim as RowSet ptr r = *p
+        if r->st.IsLocal( ) then
+            p = @r->nextSaved
+        else
+            *p = r->nextSaved
+            delete r
+        end if
+    loop
+    if s.cur <> nullptr andalso s.cur->db.IsLocal( ) = false then s.cur = nullptr
+    dim as HeldDb ptr h = s.held
+    do while h <> nullptr
+        dim as HeldDb ptr following = h->nextHeld
+        if h->d->db.IsLocal( ) = false then LetGo( s, h->d )
+        h = following
+    loop
+    delete s.link
+    s.link = nullptr
+end sub
+
 sub StateFree( byval s as ThreadState ptr )
+    DropLink( *s )
     CloseAllSets( *s )
     deallocate( s->sets )
     do while s->saved <> nullptr

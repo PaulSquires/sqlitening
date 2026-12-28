@@ -3,19 +3,37 @@
 #import "std/fs"
 #import "sqlitening/engine"
 #import "sqlitening/slerror"
+#import "sqlitening/client"
+#import "sqlitening/wire"
 using outcome
 using slerror
 '' Connecting, opening, attaching, copying, pushing.
 
-'' A server name of slNUL means local mode, as does never calling slConnect. This version has no
-'' remote mode yet: any other name gives SQLitening_CanNotConnect.
+'' Connects this thread to a server; slOpen and the file calls then go there. "" is this computer,
+'' port 0 the default one. A server name of slNUL means local mode, as does never calling slConnect.
+'' ModChars: Tn milliseconds to wait for the server, u and c do not send the user's and the
+'' computer's name, E and e as everywhere. outData gets the number of the connection.
 public function slConnect overload ( byref server as const string, byval port as int32, byref mods as const string, byref outData as string ) as int32
     dim byref as ThreadState s = Mine( )
     ClearError( s )
     s.cur = nullptr
     if server = slNUL then return 0
-    return Handle( s, SlFailure( SL_CAN_NOT_CONNECT, "Can not connect -- this version has no remote mode yet" ), _
-        "Connect -- Server=" & iif( len( server ) > 0, server, "LocalHost" ) & " Port=" & port, mods )
+    if s.link <> nullptr andalso IsAlive( s ) then
+        s.remote = true
+        return 0
+    end if
+    DropLink( s )
+    dim as client.Link ptr c = new client.Link
+    dim as BoolResult r = c->Connect( server, port, ModNumber( mods, "T", client.DEFAULT_WAIT_MS ), cbool( Has( mods, "u" ) = false ), _
+        cbool( Has( mods, "c" ) = false ) )
+    if r.IsOk( ) = false then
+        delete c
+        return Handle( s, r.Failure( ), "Connect -- Server=" & iif( len( server ) > 0, server, "LocalHost" ) & " Port=" & port, mods )
+    end if
+    s.link = c
+    s.remote = true
+    outData = str( c->Number( ) )
+    return 0
 end function
 
 public function slConnect overload ( byref server as const string = "", byval port as int32 = 0, byref mods as const string = "" ) as int32
@@ -23,8 +41,18 @@ public function slConnect overload ( byref server as const string = "", byval po
     return slConnect( server, port, mods, unused )
 end function
 
+'' Asks the server, so it takes a round trip.
+function IsAlive( byref s as ThreadState ) as boolean
+    if s.link = nullptr then return false
+    dim as wire.Packer p
+    dim as wire.Unpacker a
+    return s.link->Request( wire.MSG_PING, p, a ).IsOk( )
+end function
+
 public sub slDisconnect( )
-    ClearError( Mine( ) )
+    dim byref as ThreadState s = Mine( )
+    DropLink( s )
+    ClearError( s )
 end sub
 
 public function slIsOpen( ) as int32
@@ -32,7 +60,7 @@ public function slIsOpen( ) as int32
 end function
 
 '' The database, or nullptr with the last error set to SQLitening_NoOpenDatabase.
-function Current( byref s as ThreadState ) as engine.Database ptr
+function Current( byref s as ThreadState ) as Session ptr
     ClearError( s )
     if s.cur <> nullptr then return @s.cur->db
     KeepError( s, SlFailure( SL_NO_OPEN_DATABASE ) )
@@ -43,12 +71,45 @@ function IsMemory( byref nm as const string ) as boolean
     return cbool( len( nm ) = 0 orelse ucase( nm ) = ":MEMORY:" )
 end function
 
+function OpenRemote( byref s as ThreadState, byref fileName as const string, byref mods as const string ) as int32
+    dim as string nm = BareName( fileName )
+    dim as string what = "Open """ & nm & """"
+    if s.link = nullptr then return HandleNumber( s, SL_CAN_NOT_CONNECT, what, mods )
+    dim as int32 busyMs = ModNumber( mods, "T", engine.DEFAULT_BUSY_MS )
+    dim as wire.Packer p
+    dim as wire.Unpacker a
+    dim as wire.MessageKind kind = wire.MSG_OPEN
+    if len( nm ) > 0 andalso OnlyOf( nm, "0123456789" ) then
+        if Has( mods, "CR" ) orelse fileName <> nm then return HandleNumber( s, SL_MISC_ERROR, what, mods )
+        kind = wire.MSG_OPEN_HANDLE
+        p.Number( vallng( nm ) )
+        p.Number( iif( Has( mods, "T" ), busyMs, -1 ) )
+    else
+        dim as int32 flags = 0
+        if Has( mods, "C" ) then flags or= engine.OPEN_CREATE
+        if Has( mods, "R" ) then flags or= engine.OPEN_READ_ONLY
+        if Has( mods, "f" ) then flags or= engine.OPEN_NO_FOREIGN_KEYS
+        p.Text( nm ) : p.Text( Part( fileName, slBS, 2 ) )
+        p.Number( flags ) : p.Number( busyMs )
+    end if
+    dim as BoolResult r = s.link->Request( kind, p, a )
+    if r.IsOk( ) = false then return Handle( s, r.Failure( ), what, mods )
+    dim as OpenDb ptr d = DbNew( )
+    d->db.link = s.link
+    d->db.remoteId = a.Number( )
+    d->db.busyMs = busyMs
+    Hold( s, d )
+    s.cur = d
+    return 0
+end function
+
 '' ModChars: C create, R read only, Tn busy timeout, f foreign keys off, E and e as everywhere.
 '' A name of digits only is a handle from slGetHandle, usually of another thread.
 public function slOpen( byref fileName as const string = "", byref mods as const string = "" ) as int32
     dim byref as ThreadState s = Mine( )
     ClearError( s )
     s.noRetry = false
+    if s.remote then return OpenRemote( s, fileName, mods )
     dim as string nm = BareName( fileName )
     dim as string what = "Open """ & nm & """"
     dim as int32 busyMs = ModNumber( mods, "T", engine.DEFAULT_BUSY_MS )
@@ -60,14 +121,14 @@ public function slOpen( byref fileName as const string = "", byref mods as const
         s.stackSeen = true
     end if
     dim as OpenDb ptr d
-    dim as engine.BoolResult r
+    dim as BoolResult r
     if len( nm ) > 0 andalso OnlyOf( nm, "0123456789" ) then
         if Has( mods, "CR" ) orelse fileName <> nm then return HandleNumber( s, SL_MISC_ERROR, what, mods )
-        dim as OpenDb ptr owner = DbFind( -1, cast( any ptr, valulng( nm ) ) )
+        dim as OpenDb ptr owner = DbFind( -1, valulng( nm ), nullptr )
         if owner = nullptr then return Handle( s, SlFailure( SL_MISC_ERROR, "Miscellaneous error. There is no open database with this handle." ), what, mods )
         d = DbNew( )
         d->owner = owner
-        r = d->db.Adopt( owner->db.Handle( ) )
+        r = d->db.db.Adopt( owner->db.db.Handle( ) )
         if r.IsOk( ) andalso Has( mods, "T" ) then discard d->db.SetBusyMs( busyMs )
     else
         if IsMemory( nm ) = false andalso Has( mods, "C" ) = false andalso fs.Exists( nm ) = false then
@@ -78,7 +139,7 @@ public function slOpen( byref fileName as const string = "", byref mods as const
         if Has( mods, "R" ) then flags or= engine.OPEN_READ_ONLY
         if Has( mods, "f" ) then flags or= engine.OPEN_NO_FOREIGN_KEYS
         d = DbNew( )
-        r = d->db.Open( iif( IsMemory( nm ), lcase( nm ), nm ), flags, busyMs )
+        r = d->db.db.Open( iif( IsMemory( nm ), lcase( nm ), nm ), flags, busyMs )
     end if
     if r.IsOk( ) = false then
         DbRelease( d )
@@ -122,10 +183,10 @@ public function slAttach( byref fileName as const string, byref asName as const 
     dim byref as ThreadState s = Mine( )
     dim as string nm = BareName( fileName )
     dim as string what = "Attach """ & nm & """"
-    if IsMemory( nm ) = false andalso fs.Exists( nm ) = false then return HandleNumber( s, SL_FILE_DOES_NOT_EXIST, what, mods )
-    dim as engine.Database ptr db = Current( s )
+    if s.remote = false andalso IsMemory( nm ) = false andalso fs.Exists( nm ) = false then return HandleNumber( s, SL_FILE_DOES_NOT_EXIST, what, mods )
+    dim as Session ptr db = Current( s )
     if db = nullptr then return HandleNumber( s, SL_NO_OPEN_DATABASE, what, mods )
-    dim as engine.BoolResult r = db->Attach( iif( IsMemory( nm ), lcase( nm ), nm ), PlainName( asName ) )
+    dim as BoolResult r = db->Attach( iif( IsMemory( nm ), lcase( nm ), nm ), Part( fileName, slBS, 2 ), PlainName( asName ) )
     if r.IsOk( ) then return 0
     return Handle( s, r.Failure( ), what, mods )
 end function
@@ -135,20 +196,16 @@ end function
 public function slCopyDatabase( byref destination as const string, byref mods as const string = "", byref dbName as const string = "" ) as int32
     dim byref as ThreadState s = Mine( )
     dim as string what = "CopyDatabase """ & destination & """" & iif( len( dbName ) > 0, "  """ & dbName & """", "" )
-    dim as engine.Database ptr db = Current( s )
+    dim as Session ptr db = Current( s )
     if db = nullptr then return HandleNumber( s, SL_NO_OPEN_DATABASE, what, mods )
     dim as string nm = BareName( destination )
     dim as OpenDb ptr d = DbNew( )
     dim as int32 pages = ModNumber( mods, "P", 100 )
-    dim as engine.BoolResult r = db->CopyInto( d->db, iif( IsMemory( nm ), lcase( nm ), nm ), iif( len( dbName ) > 0, dbName, "main" ), _
-        iif( pages = 0, 100, pages ), ModNumber( mods, "S", 25 ) )
+    dim as BoolResult r = db->CopyInto( d->db, iif( IsMemory( nm ), lcase( nm ), nm ), Part( destination, slBS, 2 ), _
+        iif( len( dbName ) > 0, dbName, "main" ), iif( pages = 0, 100, pages ), ModNumber( mods, "S", 25 ), Has( mods, "aA" ) )
     if r.IsOk( ) = false then
-        '' 1.70: SQLite's number when the copy could not be opened, its own when copying failed.
-        dim as int32 number = iif( d->db.IsOpen( ), SL_MISC_ERROR, r.Failure( ).Number( ) )
-        dim as SlFailure f = SlFailure( number, r.Failure( ).Text( ) )
-        if number = SL_MISC_ERROR then f = SlFailure( number )
         DbRelease( d )
-        return Handle( s, f, what, mods )
+        return Handle( s, r.Failure( ), what, mods )
     end if
     if Has( mods, "aA" ) = false then
         DbRelease( d )
@@ -161,16 +218,17 @@ public function slCopyDatabase( byref destination as const string, byref mods as
 end function
 
 '' ModChars: D the database (default), S a set. For calling SQLite itself; a database's handle
-'' can also be given to slOpen in another thread.
+'' can also be given to slOpen in another thread. In remote mode the server's number for the
+'' database, for slOpen only; a set has none there.
 public function slGetHandle( byref mods as const string = "", byval setNumber as int32 = 0 ) as uinteger
     dim byref as ThreadState s = Mine( )
     if Has( mods, "S" ) then
         dim as RowSet ptr r = FindSet( s, setNumber )
-        if r <> nullptr then return cast( uinteger, r->st.Handle( ) )
-        discard HandleNumber( s, SL_INVALID_SET_NUMBER, "GetHandle" )
+        if r <> nullptr andalso r->st.IsLocal( ) then return cast( uinteger, r->st.Handle( ) )
+        discard HandleNumber( s, iif( r = nullptr, SL_INVALID_SET_NUMBER, SL_INVALID_STRING_OR_REQUEST ), "GetHandle" )
         return 0
     end if
-    if s.cur <> nullptr then return cast( uinteger, s.cur->db.Handle( ) )
+    if s.cur <> nullptr then return s.cur->db.Handle( )
     discard HandleNumber( s, SL_NO_OPEN_DATABASE, "GetHandle" )
     return 0
 end function
@@ -210,7 +268,7 @@ public sub slPopDatabase overload ( byref save as const string )
     s.cur = nullptr
     s.noRetry = cbool( Part( save, ",", 2 ) = "1" )
     if left( save, 1 ) <> "D" orelse vallng( mid( save, 2 ) ) = 0 then exit sub
-    dim as OpenDb ptr d = DbFind( vallng( mid( save, 2 ) ), nullptr )
+    dim as OpenDb ptr d = DbFind( vallng( mid( save, 2 ) ), 0, s.link )
     if d = nullptr then exit sub                                '' closed since
     dim as HeldDb ptr h = s.held
     do while h <> nullptr andalso h->d <> d
@@ -227,7 +285,7 @@ end sub
 '' -------------------------------------------------------------- slSetProcessMods
 
 '' ModChars: Kx encryption key (alone), R and r retry when busy or not, Em and e return errors or
-'' not, Tn busy timeout, L0 local mode.
+'' not, Tn busy timeout, L0 local mode although connected, L1 back to the server.
 public sub slSetProcessMods( byref mods as const string )
     dim byref as ThreadState s = Mine( )
     ClearError( s )
@@ -246,9 +304,13 @@ public sub slSetProcessMods( byref mods as const string )
     end if
     if Has( mods, "e" ) then returnErrors = false
     if Has( mods, "T" ) then
-        dim as engine.Database ptr db = Current( s )
+        dim as Session ptr db = Current( s )
         if db = nullptr then exit sub
-        discard db->SetBusyMs( ModNumber( mods, "T", 0 ) )
+        dim as BoolResult r = db->SetBusyMs( ModNumber( mods, "T", 0 ) )
+        if r.IsOk( ) = false then KeepError( s, r.Failure( ) )
     end if
-    if Has( mods, "L" ) andalso ModNumber( mods, "L", 0 ) <> 0 then KeepError( s, SlFailure( SL_CAN_NOT_CONNECT ) )
+    if Has( mods, "L" ) then
+        s.remote = cbool( ModNumber( mods, "L", 0 ) <> 0 andalso s.link <> nullptr )
+        if s.remote = false andalso ModNumber( mods, "L", 0 ) <> 0 then KeepError( s, SlFailure( SL_CAN_NOT_CONNECT ) )
+    end if
 end sub

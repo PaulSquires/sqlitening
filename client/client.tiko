@@ -1,0 +1,185 @@
+#module "client"
+#import "std/outcome"
+#import "std/net"
+#import "std/fs"
+#import "std/os"
+#import "sqlitening/wire"
+#import "sqlitening/slerror"
+using outcome
+using slerror
+'' client -- one connection to a server: requests and their answers
+''
+''     dim as client.Link c
+''     c.Connect( "dbserver", 0 )?
+''     dim as wire.Packer p
+''     dim as wire.Unpacker answer
+''     p.Number( db ) : p.Text( "delete from T" ) : p.Number( 0 )
+''     c.Request( wire.MSG_EXEC, p, answer )?
+''
+'' A Link belongs to one thread. When sending or receiving fails it closes and gives
+'' SL_SEND_OR_RECEIVE_ERROR; it never connects again by itself, because the transaction and the
+'' locks of the lost connection are gone.
+
+public type BoolResult as Result( of boolean, SlFailure )
+
+public const DEFAULT_WAIT_MS = 30000            '' as in 1.70
+
+public type Link nomove
+    '' port 0 is the default one. waitMs: how long to wait for an answer.
+    declare function Connect( byref server as const string, byval port as int32 = 0, byval waitMs as int32 = DEFAULT_WAIT_MS, _
+        byval sendUser as boolean = true, byval sendComputer as boolean = true ) as BoolResult
+    declare sub Close( )
+    declare const function IsOpen( ) as boolean
+    declare const function Number( ) as int64               '' the server's number for this connection
+    declare const function SecondsSinceSend( ) as float64
+
+    '' extraMs: how much longer than usual the server may take, as when it waits for a lock.
+    declare function Request( byval kind as wire.MessageKind, byref p as const wire.Packer, byref answer as wire.Unpacker, _
+        byval extraMs as int64 = 0 ) as BoolResult
+    '' For the messages that are not answered. A failure shows in the next request.
+    declare sub Tell( byval kind as wire.MessageKind, byref p as const wire.Packer )
+private:
+    declare function Send( byref message as const string ) as boolean
+    declare function Lost( ) as BoolResult
+    as net.TcpStream m_tcp
+    as boolean m_open, m_compress
+    as wire.Splitter m_in
+    as uint32 m_id
+    as int64 m_number
+    as int32 m_waitMs, m_readMs
+    as float64 m_sent
+end type
+
+function Done( ) as BoolResult
+    return Ok( of boolean, SlFailure )( true )
+end function
+
+function Refuse( byval f as SlFailure ) as BoolResult
+    return Fail( of boolean, SlFailure )( f )
+end function
+
+function Link.Connect( byref server as const string, byval port as int32, byval waitMs as int32, byval sendUser as boolean, _
+                       byval sendComputer as boolean ) as BoolResult
+    this.Close( )
+    if port = 0 then port = wire.DEFAULT_PORT
+    '' "localhost" is also ::1, where the server does not listen, and Windows takes two seconds to say so.
+    dim as ustring host = trim( server )
+    if len( host ) = 0 orelse lcase( host ) = "localhost" then host = "127.0.0.1"
+    '' With a time limit, connecting takes 8 ms on Windows. On this computer it needs none: the
+    '' system itself says so when nobody listens.
+    dim as net.NetResultIp ip = net.ParseIp( host )
+    dim as net.NetResultBool r
+    if ip.IsOk( ) andalso ip.Value( ).IsLoopback( ) then
+        r = this.m_tcp.Connect( net.SocketAddress( ip.Value( ), port ) )
+    else
+        r = this.m_tcp.ConnectHost( host, port, waitMs )
+    end if
+    if r.IsOk( ) = false then
+        dim as string hint = iif( port = 51234, " Port 51234 is for SQLitening 1.70 programs; this one needs " & wire.DEFAULT_PORT & ".", "" )
+        return Refuse( SlFailure( SL_CAN_NOT_CONNECT, "Can not connect -- " & r.Failure( ).Message( ) & hint ) )
+    end if
+    this.m_open = true
+    this.m_waitMs = waitMs
+    this.m_readMs = waitMs
+    this.m_in = wire.Splitter( )
+    this.m_id = 0
+    discard this.m_tcp.SetNoDelay( true )
+    discard this.m_tcp.SetKeepAlive( true )
+    discard this.m_tcp.SetReadTimeout( waitMs )
+    discard this.m_tcp.SetWriteTimeout( waitMs )
+    dim as net.NetResultAddr peer = this.m_tcp.PeerAddress( )
+    this.m_compress = true
+    if peer.IsOk( ) then this.m_compress = cbool( peer.Value( ).Ip.IsLoopback( ) = false )
+    dim as wire.Packer p
+    dim as wire.Unpacker a
+    p.Text( wire.MAGIC )
+    p.Number( wire.PROTOCOL_VERSION ) : p.Number( wire.PROTOCOL_VERSION )
+    dim as string user, computer
+    if sendUser then user = os.UserName( ).ValueOr( "" )
+    if sendComputer then computer = os.Hostname( ).ValueOr( "" )
+    p.Text( user ) : p.Text( computer )
+    p.Number( iif( this.m_compress, 1, 0 ) )
+    dim as BoolResult hello = this.Request( wire.MSG_HELLO, p, a )
+    if hello.IsOk( ) = false then
+        this.Close( )
+        if hello.Failure( ).Number( ) = SL_SEND_OR_RECEIVE_ERROR then
+            return Refuse( SlFailure( SL_CAN_NOT_CONNECT, "Can not connect -- the server did not answer as SQLitening does." ) )
+        end if
+        return hello
+    end if
+    discard a.Number( )                                     '' the version: there is only one so far
+    this.m_number = a.Number( )
+    if a.IsWhole( ) = false then return this.Lost( )
+    return Done( )
+end function
+
+sub Link.Close( )
+    if this.m_open = false then exit sub
+    this.m_open = false
+    discard this.m_tcp.Close( )
+end sub
+
+const function Link.IsOpen( ) as boolean
+    return this.m_open
+end function
+
+const function Link.Number( ) as int64
+    return this.m_number
+end function
+
+const function Link.SecondsSinceSend( ) as float64
+    return timer - this.m_sent
+end function
+
+function Link.Lost( ) as BoolResult
+    this.Close( )
+    return Refuse( SlFailure( SL_SEND_OR_RECEIVE_ERROR ) )
+end function
+
+function Link.Send( byref message as const string ) as boolean
+    dim as integer at = 0
+    do while at < len( message )
+        dim as fs.FsResultI64 w = this.m_tcp.Write( cast( const ubyte ptr, strptr( message ) ) + at, len( message ) - at )
+        if w.IsOk( ) = false orelse w.Value( ) <= 0 then return false
+        at += w.Value( )
+    loop
+    this.m_sent = timer
+    return true
+end function
+
+sub Link.Tell( byval kind as wire.MessageKind, byref p as const wire.Packer )
+    if this.m_open = false then exit sub
+    this.m_id += 1
+    if this.Send( wire.Frame( kind, this.m_id, p.Bytes( ), this.m_compress ) ) = false then this.Close( )
+end sub
+
+function Link.Request( byval kind as wire.MessageKind, byref p as const wire.Packer, byref answer as wire.Unpacker, byval extraMs as int64 ) as BoolResult
+    if this.m_open = false then return Refuse( SlFailure( SL_SEND_OR_RECEIVE_ERROR ) )
+    this.m_id += 1
+    if this.m_waitMs > 0 then
+        dim as int64 ms = this.m_waitMs + extraMs
+        if ms > 2147483647 then ms = 2147483647
+        if ms <> this.m_readMs then
+            this.m_readMs = ms
+            discard this.m_tcp.SetReadTimeout( ms )
+        end if
+    end if
+    if this.Send( wire.Frame( kind, this.m_id, p.Bytes( ), this.m_compress ) ) = false then return this.Lost( )
+    dim as wire.Header h
+    dim as string body
+    dim as ubyte buf( 0 to 65535 )
+    do until this.m_in.TakeMessage( h, body )
+        if this.m_in.IsBad( ) then return this.Lost( )
+        dim as fs.FsResultI64 r = this.m_tcp.Read( @buf( 0 ), 65536 )
+        if r.IsOk( ) = false orelse r.Value( ) <= 0 then return this.Lost( )
+        this.m_in.Add( @buf( 0 ), r.Value( ) )
+    loop
+    if h.Id <> this.m_id then return this.Lost( )
+    answer.Load( body )
+    if h.Kind = wire.MSG_DONE then return Done( )
+    if h.Kind <> wire.MSG_FAILED then return this.Lost( )
+    dim as int32 code = answer.Number( )
+    dim as string why = answer.Text( )
+    if answer.IsWhole( ) = false orelse code = 0 then return this.Lost( )
+    return Refuse( SlFailure( code, why ) )
+end function

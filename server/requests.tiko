@@ -1,0 +1,411 @@
+#module "server"
+#import "std/fs"
+#import "std/outcome"
+#import "sqlitening/engine"
+#import "sqlitening/slerror"
+#import "sqlitening/wire"
+using outcome
+using slerror
+'' What each message does. These run on the thread pool, one at a time for each connection.
+
+const SQLITE_BUSY_CODE = 5
+const SQLITE_READ_ONLY_CODE = 8
+
+'' -------------------------------------------------------------- open databases
+
+'' A database that is open for one connection. Another may use it by its id, and then keeps it alive.
+type ServerDb
+    as engine.Database db
+    as int64 id                         '' from RandomId: knowing it is the right to use it
+    as ServerDb ptr owner
+    as int32 users                      '' the connection, its sets, and those that use it by its id
+    as int32 busyMs
+    as boolean readOnly
+    as ServerDb ptr nextDb              '' in the common list
+    as ServerDb ptr nextOfConn
+end type
+
+dim shared as any ptr dbMutex
+dim shared as ServerDb ptr firstDb
+dbMutex = mutexcreate( )
+
+sub DbList( byval d as ServerDb ptr )
+    mutexlock( dbMutex )
+    d->nextDb = firstDb
+    firstDb = d
+    mutexunlock( dbMutex )
+end sub
+
+sub DbRelease( byval d as ServerDb ptr )
+    do while d <> nullptr
+        mutexlock( dbMutex )
+        d->users -= 1
+        dim as boolean last = cbool( d->users = 0 )
+        if last then
+            dim as ServerDb ptr ptr p = @firstDb
+            do while *p <> nullptr andalso *p <> d
+                p = @( *p )->nextDb
+            loop
+            if *p = d then *p = d->nextDb
+        end if
+        mutexunlock( dbMutex )
+        if last = false then exit sub
+        dim as ServerDb ptr owner = d->owner
+        delete d
+        d = owner
+    loop
+end sub
+
+function DbOf( byval c as Conn ptr, byval id as int64 ) as ServerDb ptr
+    dim as ServerDb ptr d = c->dbs
+    do while d <> nullptr andalso d->id <> id
+        d = d->nextOfConn
+    loop
+    SetRunning( c, d )
+    return d
+end function
+
+sub DbClose( byval c as Conn ptr, byval id as int64 )
+    dim as ServerDb ptr ptr p = @c->dbs
+    do while *p <> nullptr
+        if ( *p )->id = id then
+            dim as ServerDb ptr d = *p
+            *p = d->nextOfConn
+            DbRelease( d )
+            exit sub
+        end if
+        p = @( *p )->nextOfConn
+    loop
+end sub
+
+sub DbAdd( byval c as Conn ptr, byval d as ServerDb ptr )
+    d->id = engine.RandomId( )
+    d->users = 1
+    DbList( d )
+    d->nextOfConn = c->dbs
+    c->dbs = d
+end sub
+
+function IsMemory( byref nm as const string ) as boolean
+    return cbool( len( nm ) = 0 orelse lcase( nm ) = ":memory:" )
+end function
+
+'' Opens a file for a client. created: it was not there before.
+function OpenFile( byref dst as engine.Database, byref full as const string, byval flags as int32, byval created as boolean ) as BoolResult
+    dim as engine.BoolResult r = dst.Open( full, flags or engine.OPEN_NO_ATTACH or engine.OPEN_NEVER_WAIT )
+    if r.IsOk( ) = false then return Refuse( r.Failure( ) )
+    '' Readers and a writer do not block each other in this mode. The file remembers it.
+    if created then discard dst.Exec( "pragma journal_mode=wal" )
+    return Done( )
+end function
+
+function DoOpen( byval c as Conn ptr, byref q as wire.Unpacker, byref a as wire.Packer ) as BoolResult
+    dim as string nm = q.Text( ), pw = q.Text( )
+    dim as int32 flags = q.Number( )
+    dim as int32 busyMs = q.Number( )
+    if q.IsWhole( ) = false then return Refuse( SlFailure( SL_INVALID_STRING_OR_REQUEST ) )
+    flags and= engine.OPEN_READ_ONLY or engine.OPEN_CREATE or engine.OPEN_NO_FOREIGN_KEYS
+    dim as boolean readOnly = cbool( ( flags and engine.OPEN_READ_ONLY ) <> 0 ), isNew = false
+    dim as string full = lcase( nm )
+    if IsMemory( nm ) = false then
+        dim as boolean mayMake = cbool( readOnly = false andalso ( flags and engine.OPEN_CREATE ) <> 0 )
+        dim as PathResult p = ResolvePath( nm, pw, iif( readOnly, ACCESS_OPEN_READ_ONLY, ACCESS_OPEN ), cbool( mayMake = false ) )
+        if p.IsOk( ) = false then return Refuse( p.Failure( ) )
+        full = p.Value( )
+        isNew = cbool( fs.Exists( full ) = false )
+        if isNew andalso config.CreateDatabases = false then return Refuse( SlFailure( SL_ACCESS_DENIED ) )
+    end if
+    dim as ServerDb ptr d = new ServerDb
+    dim as BoolResult r = OpenFile( d->db, full, flags, isNew )
+    if r.IsOk( ) = false then
+        delete d
+        return r
+    end if
+    d->busyMs = busyMs
+    d->readOnly = readOnly
+    DbAdd( c, d )
+    a.Number( d->id )
+    return Done( )
+end function
+
+function DoOpenHandle( byval c as Conn ptr, byref q as wire.Unpacker, byref a as wire.Packer ) as BoolResult
+    dim as int64 id = q.Number( )
+    dim as int32 busyMs = q.Number( )
+    if q.IsWhole( ) = false then return Refuse( SlFailure( SL_INVALID_STRING_OR_REQUEST ) )
+    mutexlock( dbMutex )
+    dim as ServerDb ptr owner = firstDb
+    do while owner <> nullptr andalso ( owner->id <> id orelse owner->owner <> nullptr )
+        owner = owner->nextDb
+    loop
+    if owner <> nullptr then owner->users += 1
+    mutexunlock( dbMutex )
+    if owner = nullptr then return Refuse( SlFailure( SL_MISC_ERROR, "Miscellaneous error. There is no open database with this handle." ) )
+    dim as ServerDb ptr d = new ServerDb
+    d->owner = owner
+    d->busyMs = iif( busyMs < 0, owner->busyMs, busyMs )
+    d->readOnly = owner->readOnly
+    dim as engine.BoolResult r = d->db.Adopt( owner->db.Handle( ) )
+    DbAdd( c, d )
+    a.Number( d->id )
+    return iif( r.IsOk( ), Done( ), Refuse( SlFailure( SL_MISC_ERROR ) ) )
+end function
+
+function DoSelect( byval c as Conn ptr, byref q as wire.Unpacker, byref a as wire.Packer ) as BoolResult
+    dim as ServerDb ptr d = DbOf( c, q.Number( ) )
+    dim as int64 id = q.Number( )
+    dim as string sql = q.Text( ), dats = q.Text( )
+    dim as int32 begin = q.Number( )
+    dim as int64 firstSize = q.Number( )
+    discard q.Number( )
+    if q.IsWhole( ) = false orelse FindSet( c, id ) <> nullptr then return Refuse( SlFailure( SL_INVALID_STRING_OR_REQUEST ) )
+    if d = nullptr then return Refuse( SlFailure( SL_NO_OPEN_DATABASE ) )
+    if firstSize <= 0 then firstSize = FIRST_CHUNK
+    if firstSize > 200000000 then firstSize = 200000000
+    if begin >= 0 then
+        ReadAllSets( c )
+        dim as engine.BoolResult b = d->db.Exec( "Begin " & iif( begin = 2, "Exclusive", iif( begin = 1, "Immediate", "" ) ) )
+        if b.IsOk( ) = false then return Refuse( b.Failure( ) )
+    end if
+    dim as RowSet ptr s = new RowSet
+    s->id = id
+    s->d = d
+    mutexlock( dbMutex )
+    d->users += 1
+    mutexunlock( dbMutex )
+    s->failure = SlFailure( 0 )
+    dim as engine.BoolResult r = d->db.Prepare( s->st, sql )
+    dim as integer at = 0
+    if r.IsOk( ) andalso len( dats ) > 0 then r = s->st.Bind( dats, at )
+    dim as boolean isEmpty = s->st.IsEmpty( )
+    '' One that changes data waits until the other sets have their rows, like any other change.
+    if r.IsOk( ) andalso isEmpty = false andalso s->st.IsReadOnly( ) = false then ReadAllSets( c )
+    dim as BoolResult rows
+    if r.IsOk( ) = false then
+        rows = Refuse( r.Failure( ) )
+    else
+        rows = ReadFirst( s, firstSize, a, isEmpty )
+    end if
+    if rows.IsOk( ) = false then
+        RowSetFree( c, s )
+        '' 1.70 starts again from the Begin when the select is busy.
+        if begin >= 0 andalso rows.Failure( ).Number( ) = SQLITE_BUSY_CODE then
+            dim as boolean helps = d->db.WaitHelps( )
+            discard d->db.Exec( "Rollback" )
+            if helps = false then return Refuse( SlFailure( SQLITE_BUSY_CODE, rows.Failure( ).Text( ) ) )
+            c->waitHelps = true
+        end if
+        return rows
+    end if
+    dim as boolean more = cbool( s->finished = false orelse s->failure.Number( ) <> 0 )
+    a.Number( iif( more, 1, 0 ) )
+    a.Text( s->writer.Bytes( ) )
+    if more then
+        s->nextSet = c->sets
+        c->sets = s
+    else
+        RowSetFree( c, s )
+    end if
+    return Done( )
+end function
+
+'' The first chunk, with the start of the answer: is there a set, and its names. The names are
+'' certain only once a row has been read, and are gone when the statement is closed.
+function ReadFirst( byval s as RowSet ptr, byval size as integer, byref a as wire.Packer, byval isEmpty as boolean ) as BoolResult
+    dim as engine.BoolResult r = s->writer.Fill( s->st, size )
+    if r.IsOk( ) = false andalso s->writer.RowCount( ) = 0 then return Refuse( r.Failure( ) )
+    a.Number( iif( isEmpty, 0, 1 ) )
+    a.Number( s->st.ColumnCount( ) )
+    for i as int32 = 0 to s->st.ColumnCount( ) - 1
+        a.Text( s->st.ColumnName( i ) )
+    next
+    if r.IsOk( ) = false then s->failure = r.Failure( )
+    s->finished = cbool( r.IsOk( ) = false orelse r.Value( ) = false )
+    if s->finished then s->st.Close( )
+    return Done( )
+end function
+
+function DoFetch( byval c as Conn ptr, byref q as wire.Unpacker, byref a as wire.Packer ) as BoolResult
+    dim as int64 id = q.Number( )
+    dim as RowSet ptr s = FindSet( c, id )
+    if q.IsWhole( ) = false orelse s = nullptr then return Refuse( SlFailure( SL_INVALID_SET_NUMBER ) )
+    SetRunning( c, s->d )
+    dim as string bytes
+    dim as boolean more
+    dim as BoolResult r = TakeChunk( c, s, bytes, more )
+    if r.IsOk( ) then
+        a.Number( iif( more, 1, 0 ) )
+        a.Text( bytes )
+    end if
+    if r.IsOk( ) = false andalso r.Failure( ).Number( ) = SQLITE_BUSY_CODE andalso s->finished = false then return r
+    if r.IsOk( ) = false orelse more = false then
+        SetRunning( c, nullptr )
+        DropSet( c, id )
+    end if
+    return r
+end function
+
+function DoExec( byval c as Conn ptr, byval bind as boolean, byref q as wire.Unpacker ) as BoolResult
+    dim as ServerDb ptr d = DbOf( c, q.Number( ) )
+    dim as string sql = q.Text( ), dats
+    dim as int32 perRow
+    if bind then
+        dats = q.Text( )
+        perRow = q.Number( )
+    end if
+    dim as int32 flags = q.Number( )
+    if q.IsWhole( ) = false then return Refuse( SlFailure( SL_INVALID_STRING_OR_REQUEST ) )
+    if d = nullptr then return Refuse( SlFailure( SL_NO_OPEN_DATABASE ) )
+    ReadAllSets( c )
+    '' c->at is where a run that was busy goes on, so that nothing is done twice.
+    dim as engine.BoolResult r
+    if bind then r = d->db.ExecBind( sql, dats, perRow, @c->at ) else r = d->db.Exec( sql, @c->at )
+    if r.IsOk( ) = false then return Refuse( r.Failure( ) )
+    if ( flags and wire.EXEC_MUST_CHANGE ) <> 0 andalso d->db.Changes( ) = 0 then return Refuse( SlFailure( SL_NO_CHANGED_ROWS ) )
+    return Done( )
+end function
+
+function DoTypes( byval d as ServerDb ptr, byref sql as const string, byref a as wire.Packer ) as BoolResult
+    dim as engine.Statement st
+    dim as engine.BoolResult r = d->db.Prepare( st, sql )
+    dim as string list
+    do
+        if r.IsOk( ) then r = st.NextRow( )
+        if r.IsOk( ) = false then return Refuse( r.Failure( ) )
+        if r.Value( ) = false then exit do
+        if len( list ) > 0 then list &= ","
+        for i as int32 = 0 to st.ColumnCount( ) - 1
+            list &= str( cast( int32, st.Kind( i ) ) )
+        next
+    loop
+    a.Text( list )
+    return Done( )
+end function
+
+function DoAttach( byval c as Conn ptr, byref q as wire.Unpacker ) as BoolResult
+    dim as ServerDb ptr d = DbOf( c, q.Number( ) )
+    dim as string nm = q.Text( ), pw = q.Text( ), asName = q.Text( )
+    if q.IsWhole( ) = false then return Refuse( SlFailure( SL_INVALID_STRING_OR_REQUEST ) )
+    if d = nullptr then return Refuse( SlFailure( SL_NO_OPEN_DATABASE ) )
+    ReadAllSets( c )
+    dim as string full = lcase( nm )
+    if IsMemory( nm ) = false then
+        dim as PathResult p = ResolvePath( nm, pw, iif( d->readOnly, ACCESS_ATTACH_READ_ONLY, ACCESS_ATTACH ), true )
+        if p.IsOk( ) = false then return Refuse( p.Failure( ) )
+        full = p.Value( )
+    end if
+    dim as engine.BoolResult r = d->db.Attach( full, asName )
+    if r.IsOk( ) = false then return Refuse( r.Failure( ) )
+    return Done( )
+end function
+
+function DoCopy( byval c as Conn ptr, byref q as wire.Unpacker, byref a as wire.Packer ) as BoolResult
+    dim as ServerDb ptr d = DbOf( c, q.Number( ) )
+    dim as string nm = q.Text( ), pw = q.Text( ), dbName = q.Text( )
+    dim as int32 pages = q.Number( )
+    dim as int32 sleepMs = q.Number( )
+    dim as boolean keep = cbool( q.Number( ) <> 0 )
+    if q.IsWhole( ) = false then return Refuse( SlFailure( SL_INVALID_STRING_OR_REQUEST ) )
+    if d = nullptr then return Refuse( SlFailure( SL_NO_OPEN_DATABASE ) )
+    ReadAllSets( c )
+    if sleepMs > 1000 then sleepMs = 1000           '' it holds a thread of the pool
+    dim as string full = lcase( nm )
+    if IsMemory( nm ) = false then
+        dim as PathResult p = ResolvePath( nm, pw, ACCESS_OPEN, false )
+        if p.IsOk( ) = false then return Refuse( p.Failure( ) )
+        full = p.Value( )
+        if config.CreateDatabases = false andalso fs.Exists( full ) = false then return Refuse( SlFailure( SL_ACCESS_DENIED ) )
+    end if
+    dim as ServerDb ptr n = new ServerDb
+    dim as engine.BoolResult r = d->db.CopyInto( n->db, full, dbName, pages, sleepMs, engine.OPEN_CREATE or engine.OPEN_NO_ATTACH or engine.OPEN_NEVER_WAIT )
+    if r.IsOk( ) = false then
+        c->waitHelps = n->db.WaitHelps( )
+        '' 1.70: SQLite's number when the copy could not be opened, SQLitening's own when copying failed.
+        dim as boolean opened = cbool( n->db.IsOpen( ) andalso r.Failure( ).Number( ) <> SQLITE_BUSY_CODE )
+        delete n
+        return Refuse( iif( opened, SlFailure( SL_MISC_ERROR ), r.Failure( ) ) )
+    end if
+    if keep then
+        n->busyMs = engine.DEFAULT_BUSY_MS
+        DbAdd( c, n )
+        a.Number( n->id )
+    else
+        delete n
+        a.Number( 0 )
+    end if
+    return Done( )
+end function
+
+function DoGetFile( byref q as wire.Unpacker, byref a as wire.Packer ) as BoolResult
+    dim as string asked = q.Text( )
+    if q.IsWhole( ) = false then return Refuse( SlFailure( SL_INVALID_STRING_OR_REQUEST ) )
+    dim as string whole = Part( asked, chr( 11 ), 1 )
+    dim as PathResult p = ResolvePath( Part( whole, chr( 8 ), 1 ), Part( whole, chr( 8 ), 2 ), ACCESS_GET, true )
+    if p.IsOk( ) = false then return Refuse( p.Failure( ) )
+    dim as engine.StringResult r = engine.GetNamed( p.Value( ), asked )
+    if r.IsOk( ) = false then return Refuse( r.Failure( ) )
+    a.Text( r.Value( ) )
+    return Done( )
+end function
+
+function DoPutFile( byval c as Conn ptr, byref q as wire.Unpacker ) as BoolResult
+    dim as string asked = q.Text( ), dat = q.Text( )
+    dim as int32 flags = q.Number( )
+    if q.IsWhole( ) = false then return Refuse( SlFailure( SL_INVALID_STRING_OR_REQUEST ) )
+    if ucase( asked ) = ":LOGNOTE:" then
+        LogLine( "Note from connection " & c->number & ": " & dat )
+        return Done( )
+    end if
+    dim as string whole = Part( asked, chr( 11 ), 1 )
+    dim as PathResult p = ResolvePath( Part( whole, chr( 8 ), 1 ), Part( whole, chr( 8 ), 2 ), ACCESS_PUT, cbool( ( flags and wire.PUT_CREATE ) = 0 ) )
+    if p.IsOk( ) = false then return Refuse( p.Failure( ) )
+    '' One at a time, as 1.70 does: changing an INI file is reading it and writing it again.
+    mutexlock( fileMutex )
+    dim as engine.BoolResult r = engine.PutNamed( p.Value( ), asked, dat, cbool( ( flags and wire.PUT_CUT_OFF ) <> 0 ), _
+        cbool( ( flags and wire.PUT_DELETE_EMPTY ) <> 0 ) )
+    mutexunlock( fileMutex )
+    if r.IsOk( ) = false then return Refuse( r.Failure( ) )
+    return Done( )
+end function
+
+dim shared as any ptr fileMutex
+fileMutex = mutexcreate( )
+
+'' Carries out c->request, and puts the body of the answer in c->answer. For the thread pool.
+function DoRequest( byval c as Conn ptr ) as BoolResult
+    dim as wire.Unpacker q
+    dim as wire.Packer a
+    dim as string body = c->request.body                    '' a copy: a busy request runs again
+    q.Load( body )
+    dim as BoolResult r = Done( )
+    select case c->request.kind
+    case wire.MSG_OPEN        : r = DoOpen( c, q, a )
+    case wire.MSG_OPEN_HANDLE : r = DoOpenHandle( c, q, a )
+    case wire.MSG_CLOSE       : DbClose( c, q.Number( ) )
+    case wire.MSG_EXEC        : r = DoExec( c, false, q )
+    case wire.MSG_EXEC_BIND   : r = DoExec( c, true, q )
+    case wire.MSG_SELECT      : r = DoSelect( c, q, a )
+    case wire.MSG_FETCH       : r = DoFetch( c, q, a )
+    case wire.MSG_CLOSE_SET   : DropSet( c, q.Number( ) )
+    case wire.MSG_ATTACH      : r = DoAttach( c, q )
+    case wire.MSG_COPY        : r = DoCopy( c, q, a )
+    case wire.MSG_GET_FILE    : r = DoGetFile( q, a )
+    case wire.MSG_PUT_FILE    : r = DoPutFile( c, q )
+    case wire.MSG_CHANGES, wire.MSG_BUSY_MS, wire.MSG_TYPES
+        dim as ServerDb ptr d = DbOf( c, q.Number( ) )
+        if d = nullptr then return Refuse( SlFailure( SL_NO_OPEN_DATABASE ) )
+        select case c->request.kind
+        case wire.MSG_CHANGES
+            a.Number( d->db.Changes( ) )
+            a.Number( d->db.TotalChanges( ) )
+            a.Number( d->db.LastInsertId( ) )
+        case wire.MSG_BUSY_MS
+            d->busyMs = q.Number( )
+        case else
+            r = DoTypes( d, q.Text( ), a )
+        end select
+    case else
+        r = Refuse( SlFailure( SL_INVALID_STRING_OR_REQUEST ) )
+    end select
+    c->answer = a.Bytes( )
+    return r
+end function

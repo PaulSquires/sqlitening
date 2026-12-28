@@ -1,0 +1,105 @@
+#module "server"
+#import "std/fs"
+#import "std/outcome"
+#import "sqlitening/slerror"
+using outcome
+using slerror
+'' Which files a client may use: only those below the data folder, and by the rules of
+'' Settings.Files.
+
+#ifdef TIKO_OS_WINDOWS
+const SEPARATOR = "\"
+#else
+const SEPARATOR = "/"
+#endif
+
+enum AccessKind
+    ACCESS_GET
+    ACCESS_PUT
+    ACCESS_OPEN
+    ACCESS_OPEN_READ_ONLY
+    ACCESS_ATTACH                       '' to a database that can be written
+    ACCESS_ATTACH_READ_ONLY
+end enum
+
+type PathResult as Result( of string, SlFailure )
+
+function NoPath( byval number as int32 ) as PathResult
+    return Fail( of string, SlFailure )( SlFailure( number ) )
+end function
+
+function Part( byref s as const string, byref sep as const string, byval n as int32 ) as string
+    dim as integer at = 1
+    for i as int32 = 2 to n
+        at = instr( at, s, sep )
+        if at = 0 then return ""
+        at += 1
+    next
+    dim as integer e = instr( at, s, sep )
+    if e = 0 then return mid( s, at )
+    return mid( s, at, e - at )
+end function
+
+function SameName( byref a as const string, byref b as const string ) as boolean
+    return cbool( lcase( a ) = lcase( b ) )
+end function
+
+'' May this password do this with the file? name is relative to the data folder, with links and
+'' short names resolved, so that a file has only one name here.
+function PasswordAllows( byref nm as const string, byref given as const string, byval kind as AccessKind ) as boolean
+    for i as integer = lbound( config.Files ) to ubound( config.Files )
+        dim as string ruled = config.Files( i ).Name
+        for k as integer = 0 to len( ruled ) - 1
+            if chr( ruled[ k ] ) = "\" orelse chr( ruled[ k ] ) = "/" then ruled[ k ] = asc( SEPARATOR )
+        next
+        if SameName( ruled, nm ) = false then continue for
+        dim as string list = config.Files( i ).Passwords, pw = trim( given )
+        dim as int32 count = 1
+        for k as integer = 0 to len( list ) - 1
+            if chr( list[ k ] ) = "," then count += 1
+        next
+        dim as boolean found = false
+        for n as int32 = 1 to count
+            dim as string one = trim( Part( list, ",", n ) )
+            if one = "!" then return false
+            if one = "*" orelse one = pw then found = true
+        next
+        if found = false then return false
+        '' The password that was given decides, as in 1.70.
+        if instr( pw, "%" ) > 0 then return cbool( kind = ACCESS_GET orelse kind = ACCESS_OPEN_READ_ONLY orelse kind = ACCESS_ATTACH_READ_ONLY )
+        return true
+    next
+    return cbool( kind <> ACCESS_PUT )              '' without a rule all but slPutFile
+end function
+
+'' The full path of the file a client means, or the failure to give it. mustExist: a missing file
+'' is SL_FILE_DOES_NOT_EXIST.
+function ResolvePath( byref asked as const string, byref pw as const string, byval kind as AccessKind, byval mustExist as boolean ) as PathResult
+    dim as string nm = asked
+    for i as integer = 0 to len( nm ) - 1
+        if nm[ i ] < 32 then return NoPath( SL_ACCESS_DENIED )
+        if chr( nm[ i ] ) = "\" orelse chr( nm[ i ] ) = "/" then nm[ i ] = asc( SEPARATOR )
+    next
+    if len( nm ) = 0 orelse left( nm, 1 ) = SEPARATOR orelse instr( nm, ":" ) > 0 then return NoPath( SL_ACCESS_DENIED )
+    '' Windows drops dots and spaces at the end of a name, so "a.db3." would escape the rule for a.db3.
+    dim as string rest = nm & SEPARATOR
+    do while len( rest ) > 0
+        dim as string piece = Part( rest, SEPARATOR, 1 )
+        if len( piece ) = 0 orelse instr( ". ", right( piece, 1 ) ) > 0 then return NoPath( SL_ACCESS_DENIED )
+        rest = mid( rest, len( piece ) + 2 )
+    loop
+    '' SQLite's own files beside a database hold its data, but no rule names them.
+    if right( lcase( nm ), 4 ) = "-wal" orelse right( lcase( nm ), 4 ) = "-shm" orelse right( lcase( nm ), 8 ) = "-journal" then return NoPath( SL_ACCESS_DENIED )
+    dim as fs.FsResultUStr r = fs.CanonicalPath( dataRoot & nm, true )
+    if r.IsOk( ) = false then return NoPath( SL_ACCESS_DENIED )
+    dim as string full = r.Value( )
+#ifdef TIKO_OS_WINDOWS
+    if SameName( left( full, len( dataRoot ) ), dataRoot ) = false then return NoPath( SL_ACCESS_DENIED )
+#else
+    if left( full, len( dataRoot ) ) <> dataRoot then return NoPath( SL_ACCESS_DENIED )
+#endif
+    if PasswordAllows( mid( full, len( dataRoot ) + 1 ), pw, kind ) = false then return NoPath( SL_ACCESS_DENIED )
+    if fs.IsDir( full ) then return NoPath( SL_ACCESS_DENIED )
+    if mustExist andalso fs.Exists( full ) = false then return NoPath( SL_FILE_DOES_NOT_EXIST )
+    return Ok( of string, SlFailure )( full )
+end function

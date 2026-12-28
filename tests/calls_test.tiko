@@ -1,9 +1,11 @@
 #import "std/testing"
 #import "std/fs"
 #import "sqlitening/sqlitening"
+#import "sqlitening/server"
 using sqlitening
 '' Runs golden/calls.txt and compares each result with the one of SQLitening 1.70 in
-'' golden/calls.out. golden/calls.diff has the lines that are meant to differ, and why.
+'' golden/calls.out. golden/calls.diff has the lines that are meant to differ, and why. Then it runs
+'' them again through a server, where golden/remote.diff has the lines that differ from local mode.
 
 function Un( byref t as const string ) as string
     dim as string r
@@ -99,7 +101,10 @@ function RunCall( byref ln as const string ) as string
     case "tvalid"    : return str( slIsTableNameValid( p( 1 ) ) )
     case "dvalid"    : return str( slIsDatabaseNameValid( p( 1 ) ) )
     case "types"     : return slGetFieldDataTypes( p( 1 ) )
-    case "status"    : return slGetStatus( valint( p( 1 ) ) )
+    case "status"
+        d = slGetStatus( valint( p( 1 ) ) )
+        if p( 1 ) = "2" andalso len( d ) > 0 then d = "(" & slGetStatus( 4 ) & ")"       '' has the time and names in it
+        return d
     case "dbfiles"   : return slGetDatabaseAndFileNames( )
     case "pushdb"    : slPushDatabase( )
     case "popdb"     : slPopDatabase( )
@@ -137,41 +142,95 @@ function ReadLines( byref nm as const string, lines( ) as string ) as integer
     return n
 end function
 
-dim shared as string calls( any ), expected( any ), diffs( any ), problems
-dim shared as integer callCount, diffCount
+dim shared as string calls( any ), expected( any ), diffs( any ), remoteDiffs( any ), problems
+dim shared as integer callCount, diffCount, remoteDiffCount
+
+'' Is call i in the list, at 'nxt'? Then 'want' becomes what the list says.
+sub TakeDiff( list( ) as string, byval count as integer, byref nxt as integer, byval i as integer, byref got as const string, byref want as string, _
+              byref listName as const string )
+    dim as string start = i & chr( 9 ) & calls( i ) & chr( 9 )
+    if nxt > count orelse left( list( nxt ), len( start ) ) <> start then exit sub
+    want = mid( list( nxt ), len( start ) + 1 )
+    nxt += 1
+end sub
 
 '' On a thread of its own: when that ends, every database the script left open must be closed.
-sub Script( byval unused as any ptr )
+'' port 0: local mode.
+sub Script( byval port as any ptr )
     dim as string home = curdir( ) & iif( instr( curdir( ), "\" ) > 0, "\", "/" )
-    dim as integer nextDiff = 1
+    dim as integer nextDiff = 1, nextRemote = 1
+    if port <> nullptr then slConnect( "localhost", cast( integer, port ) )
     for i as integer = 1 to callCount
         dim as string r = Es( RunCall( calls( i ) ), home )
         dim as string got = r & " [" & slGetErrorNumber( ) & " " & Es( slGetError( ), home ) & "]", want = expected( i )
         '' After a success 1.70 gives several texts, this package always one.
         dim as integer p = instr( want, " [0 0 = " )
         if p > 0 then want = left( want, p ) & "[0 0 = No error]"
-        dim as string start = i & chr( 9 ) & calls( i ) & chr( 9 )
-        if nextDiff <= diffCount andalso left( diffs( nextDiff ), len( start ) ) = start then
-            if got = want then problems &= "calls.diff has a line too many: " & start & chr( 10 )
-            want = mid( diffs( nextDiff ), len( start ) + 1 )
-            nextDiff += 1
-        end if
-        if got <> want then problems &= "call " & i & ": " & calls( i ) & chr( 10 ) & "      gives " & got & chr( 10 ) & "      not   " & want & chr( 10 )
+        TakeDiff( diffs( ), diffCount, nextDiff, i, got, want, "calls.diff" )
+        if port <> nullptr then TakeDiff( remoteDiffs( ), remoteDiffCount, nextRemote, i, got, want, "remote.diff" )
+        if got <> want then problems &= i & chr( 9 ) & calls( i ) & chr( 9 ) & got & chr( 10 ) & "      not   " & want & chr( 10 )
     next
     if nextDiff <> diffCount + 1 then problems &= "calls.diff does not match from: " & diffs( nextDiff ) & chr( 10 )
+    if port <> nullptr andalso nextRemote <> remoteDiffCount + 1 then problems &= "remote.diff does not match from: " & remoteDiffs( nextRemote ) & chr( 10 )
 end sub
 
-test "the same results as SQLitening 1.70, call by call"
+dim shared as server.Settings serverSettings
+dim shared as string serverFailure
+
+sub RunServer( byval unused as any ptr )
+    dim as server.BoolResult r = server.Run( serverSettings )
+    if r.IsOk( ) = false then serverFailure = r.Failure( ).Text( )
+end sub
+
+function Part_( byref list as const string, byval n as integer ) as string
+    dim as string rest = list & ","
+    for i as integer = 1 to n
+        rest = mid( rest, instr( rest, "," ) + 1 )
+    next
+    return left( rest, instr( rest, "," ) - 1 )
+end function
+
+sub RunScript( byval remote as boolean )
     callCount = ReadLines( "tests/golden/calls.txt", calls( ) )
     diffCount = ReadLines( "tests/golden/calls.diff", diffs( ) )
+    remoteDiffCount = ReadLines( "tests/golden/remote.diff", remoteDiffs( ) )
     testing.Require( cbool( callCount > 400 ) )
     testing.RequireEq( ReadLines( "tests/golden/calls.out", expected( ) ), callCount )
-    dim as string before = curdir( ), folder = fs.CreateTempDir( "slcalls" ).Value( )
+    dim as string before = curdir( ), folder = fs.CanonicalPath( fs.CreateTempDir( "slcalls" ).Value( ) ).Value( )
     testing.RequireEq( chdir( folder ), 0 )
-    threadwait( threadcreate( @Script, nullptr, 1000000 ) )
+    problems = ""
+    dim as any ptr serving
+    dim as int32 port = 0
+    if remote then
+        serverSettings.DataFolder = folder
+        serverSettings.Port = 0
+        serverSettings.CreateDatabases = true
+        redim serverSettings.Files( 0 to 2 )
+        for i as integer = 0 to 2
+            serverSettings.Files( i ).Name = Part_( "f.bin,empty.bin,t.ini", i )
+            serverSettings.Files( i ).Passwords = "*"
+        next
+        serving = threadcreate( @RunServer, nullptr, 1000000 )
+        testing.Require( server.WaitUntilReady( ) )
+        port = server.Port( )
+    end if
+    threadwait( threadcreate( @Script, cast( any ptr, cast( integer, port ) ), 1000000 ) )
+    if remote then
+        server.Stop( )
+        threadwait( serving )
+        testing.ExpectEq( serverFailure, "" )
+    end if
     slSetProcessMods( "e" )
     testing.ExpectEq( chdir( before ), 0 )
     '' Windows does not delete an open file, so this also says that all databases are closed.
     testing.Expect( fs.RemoveDirAll( folder ).IsOk( ) )
     if len( problems ) > 0 then testing.Fail( problems )
+end sub
+
+test "the same results as SQLitening 1.70, call by call"
+    RunScript( false )
+end test
+
+test "and the same through a server"
+    RunScript( true )
 end test

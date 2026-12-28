@@ -3,21 +3,26 @@
 #import "sqlitening/engine"
 #import "sqlitening/codec"
 #import "sqlitening/slerror"
+#import "sqlitening/wire"
 using outcome
 using slerror
 '' Running SQL, sets and rows.
 
+'' ModChar R is for named locks, and does nothing in local mode.
+function FlagsOf( byref mods as const string ) as int32
+    return iif( Has( mods, "R" ), wire.EXEC_RELEASE_LOCKS, 0 )
+end function
+
 '' ModChars: C fail with SQLitening_NochangedRows when no row changed, R release named locks.
 public function slExe( byref statement as const string, byref mods as const string = "" ) as int32
     dim byref as ThreadState s = Mine( )
-    dim as engine.Database ptr db = Current( s )
+    dim as Session ptr db = Current( s )
     if db = nullptr then return HandleNumber( s, SL_NO_OPEN_DATABASE, "Exe " & statement, mods )
     do
-        dim as engine.BoolResult r = db->Exec( statement )
+        dim as BoolResult r = db->Exec( statement, FlagsOf( mods ) or iif( Has( mods, "C" ), wire.EXEC_MUST_CHANGE, 0 ) )
         if r.IsOk( ) then exit do
         if Retry( s, r.Failure( ), "Exe " & statement ) = false then return Handle( s, r.Failure( ), "Exe " & statement, mods )
     loop
-    if Has( mods, "C" ) andalso db->Changes( ) = 0 then return HandleNumber( s, SL_NO_CHANGED_ROWS, "Exe " & statement, mods )
     return 0
 end function
 
@@ -25,12 +30,12 @@ end function
 public function slExeBind( byref statement as const string, byref bindDats as const string, byref mods as const string = "" ) as int32
     dim byref as ThreadState s = Mine( )
     dim as string what = "ExeBind " & statement
-    dim as engine.Database ptr db = Current( s )
+    dim as Session ptr db = Current( s )
     if db = nullptr then return HandleNumber( s, SL_NO_OPEN_DATABASE, what, mods )
     if len( bindDats ) = 0 then return HandleNumber( s, SL_INVALID_STRING_OR_REQUEST, what, mods )
     dim as integer at = 0
     do
-        dim as engine.BoolResult r = db->ExecBind( statement, bindDats, ModNumber( mods, "V", 0 ), @at )
+        dim as BoolResult r = db->ExecBind( statement, bindDats, ModNumber( mods, "V", 0 ), at, FlagsOf( mods ) )
         if r.IsOk( ) then exit do
         '' Going on from 'at' does not repeat the rows that are in.
         if Retry( s, r.Failure( ), what ) = false then return Handle( s, r.Failure( ), what, mods )
@@ -76,26 +81,15 @@ end function
 function SelectInto( byref s as ThreadState, byref statement as const string, byref bindDats as const string, byval setNumber as int32, _
                      byref mods as const string, byref what as const string ) as int32
     if setNumber = 0 orelse Has( mods, "C" ) then slCloseSet( setNumber )
-    dim as engine.Database ptr db = Current( s )
+    dim as Session ptr db = Current( s )
     if db = nullptr then return HandleNumber( s, SL_NO_OPEN_DATABASE, what, mods )
     if setNumber < 0 orelse setNumber > MAX_SET orelse FindSet( s, setNumber ) <> nullptr then
         return HandleNumber( s, SL_INVALID_SET_NUMBER, what, mods )
     end if
-    if Has( mods, "B" ) then
-        dim as int32 kind = ModNumber( mods, "B", 0 )
-        do
-            dim as engine.BoolResult b = db->Exec( "Begin " & iif( kind = 2, "Exclusive", iif( kind = 1, "Immediate", "" ) ) )
-            if b.IsOk( ) then exit do
-            if Retry( s, b.Failure( ), what ) = false then return Handle( s, b.Failure( ), what, mods )
-        loop
-    end if
+    dim as int32 begin = iif( Has( mods, "B" ), ModNumber( mods, "B", 0 ), -1 )
     dim as RowSet ptr r = new RowSet
     do
-        dim as engine.BoolResult p = db->Prepare( r->st, statement )
-        if p.IsOk( ) andalso len( bindDats ) > 0 then
-            dim as integer at = 0
-            p = r->st.Bind( bindDats, at )
-        end if
+        dim as BoolResult p = db->SelectRows( r->st, statement, bindDats, begin, cast( int64, ModNumber( mods, "F", 0 ) ) * 1000, FlagsOf( mods ) )
         if p.IsOk( ) then exit do
         if Retry( s, p.Failure( ), what ) = false then
             dim as SlFailure f = p.Failure( )
@@ -116,7 +110,8 @@ function SelectInto( byref s as ThreadState, byref statement as const string, by
 end function
 
 '' ModChars: C close the set first (always for set 0), D allow two columns with one name, Bn
-'' begin a transaction first (1 immediate, 2 exclusive), Fn and R are for remote mode.
+'' begin a transaction first (1 immediate, 2 exclusive). In remote mode: Fn thousands of bytes to
+'' send at once at first, R release this connection's named locks.
 public function slSel( byref statement as const string, byval setNumber as int32 = 0, byref mods as const string = "" ) as int32
     return SelectInto( Mine( ), statement, "", setNumber, mods, "Sel " & statement )
 end function
@@ -137,7 +132,7 @@ public function slGetRow( byval setNumber as int32 = 0, byref mods as const stri
     end if
     dim as boolean more
     do
-        dim as engine.BoolResult g = r->st.NextRow( )
+        dim as BoolResult g = r->st.NextRow( )
         if g.IsOk( ) then
             more = g.Value( )
             exit do
@@ -437,6 +432,7 @@ function ReadTable( byref t as Table, byref statement as const string, byref mod
     dim as int32 number = slGetUnusedSetNumber( )
     dim as string selMods = "E"
     if Has( mods, "B" ) then selMods &= "B" & ModNumber( mods, "B", 0 )
+    if Has( mods, "R" ) then selMods &= "R"
     if slSel( statement, number, selMods ) <> 0 then return Handle( s, SlFailure( s.lastNumber, s.lastText ), what, mods )
     dim as RowSet ptr r = FindSet( s, number )
     if r = nullptr then return 0                            '' there was no SQL
@@ -449,7 +445,7 @@ function ReadTable( byref t as Table, byref statement as const string, byref mod
         if withNames then t.Add( Part( r->names, slNUL, c ) )
     next
     do
-        dim as engine.BoolResult g = r->st.NextRow( )
+        dim as BoolResult g = r->st.NextRow( )
         if g.IsOk( ) = false then
             if Retry( s, g.Failure( ), what ) then continue do
             return Handle( s, g.Failure( ), what, mods )
@@ -549,18 +545,27 @@ end function
 '' Rows changed by the last insert, update or delete. ModChars: T by all since the database was opened.
 public function slGetChangeCount( byref mods as const string = "" ) as int32
     dim byref as ThreadState s = Mine( )
-    dim as engine.Database ptr db = Current( s )
+    dim as Session ptr db = Current( s )
     if db = nullptr then
         discard HandleNumber( s, SL_NO_OPEN_DATABASE, "GetChangeCount", mods )
         return -1
     end if
-    return iif( Has( mods, "T" ), db->TotalChanges( ), db->Changes( ) )
+    dim as int64 n
+    dim as BoolResult r = db->Count( iif( Has( mods, "T" ), 1, 0 ), n )
+    if r.IsOk( ) then return n
+    discard Handle( s, r.Failure( ), "GetChangeCount", mods )
+    return -1
 end function
 
 public function slGetInsertID( ) as int64
     dim byref as ThreadState s = Mine( )
-    dim as engine.Database ptr db = Current( s )
-    if db <> nullptr then return db->LastInsertId( )
-    discard HandleNumber( s, SL_NO_OPEN_DATABASE, "GetInsertID" )
-    return 0
+    dim as Session ptr db = Current( s )
+    if db = nullptr then
+        discard HandleNumber( s, SL_NO_OPEN_DATABASE, "GetInsertID" )
+        return 0
+    end if
+    dim as int64 n
+    dim as BoolResult r = db->Count( 2, n )
+    if r.IsOk( ) = false then discard Handle( s, r.Failure( ), "GetInsertID", "" )
+    return n
 end function

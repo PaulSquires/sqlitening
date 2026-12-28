@@ -4,8 +4,9 @@ SQLitening gives a program one small set of `sl*` calls that work the same on a 
 database and on a server shared by many users. This is a new implementation, written in
 [tiko](https://tiko-lang.net), of the original SQLitening for PowerBASIC by Fred Meier.
 
-**Status: in development.** The `sl*` calls work in local mode, on Windows and on Linux x86-64. The
-server does not exist yet. The design and the plan are in [docs/DESIGN.md](docs/DESIGN.md).
+**Status: in development.** The `sl*` calls work on local databases and through the new server, on
+Windows and on Linux x86-64. The server has **no encryption and no accounts yet**, so use it on one
+machine only. The design and the plan are in [docs/DESIGN.md](docs/DESIGN.md).
 
 ```
 #import "sqlitening/sqlitening"
@@ -22,6 +23,19 @@ loop
 slClose( )
 ```
 
+To use a server, start one, and connect before `slOpen`. The rest of the program stays the same.
+
+```
+tiko -O2 main/main.tiko -x sqlitening.exe
+sqlitening serve --data C:\Data --create
+```
+
+```
+slConnect( "localhost" )
+slOpen( "orders.db3", "C" )
+```
+
+- `sqlitening serve --help` lists its options. `slPutFile` needs a rule: `--file notes.txt=*`.
 - [examples](examples) has the original's four examples. From this folder: `tiko examples/ExampleC.tiko`
 - [Section 3.5](docs/DESIGN.md#35-behaviour-that-changes) lists what differs from SQLitening 1.70.
 - `tiko test` runs the tests.

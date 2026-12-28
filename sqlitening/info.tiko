@@ -2,6 +2,7 @@
 #import "std/outcome"
 #import "sqlitening/engine"
 #import "sqlitening/slerror"
+#import "sqlitening/wire"
 using outcome
 using slerror
 '' What is in the database.
@@ -29,10 +30,10 @@ end function
 '' Runs a statement and gives the fields of each row separated by 'between', the rows by slNUL.
 '' A failure is only kept, never shown.
 function RowsOf( byref s as ThreadState, byref sql as const string, byval firstColumn as int32, byval lastColumn as int32 ) as string
-    dim as engine.Database ptr db = Current( s )
+    dim as Session ptr db = Current( s )
     if db = nullptr then return ""
-    dim as engine.Statement st
-    dim as engine.BoolResult r = db->Prepare( st, sql )
+    dim as Rows st
+    dim as BoolResult r = db->SelectRows( st, sql )
     dim as string list
     dim as boolean some = false
     do
@@ -65,10 +66,10 @@ end function
 
 public function slGetTableColumnNames( byref tableName as const string ) as string
     dim byref as ThreadState s = Mine( )
-    dim as engine.Database ptr db = Current( s )
+    dim as Session ptr db = Current( s )
     if db = nullptr then return ""
     dim as RowSet r
-    dim as engine.BoolResult p = db->Prepare( r.st, "Select * from " & QuotedTable( tableName ) & " Where 1=0" )
+    dim as BoolResult p = db->SelectRows( r.st, "Select * from " & QuotedTable( tableName ) & " Where 1=0" )
     if p.IsOk( ) = false then
         KeepError( s, p.Failure( ) )
         return ""
@@ -99,35 +100,48 @@ end function
 '' 3 text, 4 blob, 5 null.
 public function slGetFieldDataTypes( byref statement as const string ) as string
     dim byref as ThreadState s = Mine( )
-    dim as engine.Database ptr db = Current( s )
+    dim as Session ptr db = Current( s )
     if db = nullptr then return ""
-    dim as engine.Statement st
-    dim as engine.BoolResult r = db->Prepare( st, statement )
     dim as string list
-    do
-        if r.IsOk( ) then r = st.NextRow( )
-        if r.IsOk( ) = false then
-            KeepError( s, r.Failure( ) )
-            return ""
-        end if
-        if r.Value( ) = false then return list
-        if len( list ) > 0 then list &= ","
-        for c as int32 = 0 to st.ColumnCount( ) - 1
-            list &= str( cast( int32, st.Kind( c ) ) )
-        next
-    loop
+    dim as BoolResult r = db->Types( statement, list )
+    if r.IsOk( ) then return list
+    KeepError( s, r.Failure( ) )
+    return ""
 end function
 
+'' 1: named locks, separated by slVT, and for each separated by slBS: its connection, its name, 0
+'' or when it is waited for another number, time (milliseconds after midnight), user, computer, IP
+'' address, connected since. 2: connections, the same without the parts about the lock.
 '' 3: flags: remote, connected, returning errors, showing them, asking, not retrying, ready.
-'' 6: version of these calls, slVT, version of SQLite. The others are for a server; "" locally.
+'' 4: "Yes" while the server answers, else "No". 5: seconds since the last message to it.
+'' 6: version of these calls, slVT, version of SQLite. In local mode 1, 2, 4 and 5 give "".
 public function slGetStatus( byval request as int32 ) as string
     dim byref as ThreadState s = Mine( )
     select case request
     case 3
-        return "0,0," & iif( returnErrors, "1", "0" ) & "," & iif( showErrors, "1", "0" ) & "," & iif( askErrors, "1", "0" ) & "," _
-            & iif( s.noRetry, "1", "0" ) & ",1"
-    case 6
-        return "1.70" & slVT & engine.SqliteVersion( )              '' the calls are those of 1.70
+        return iif( s.remote, "1", "0" ) & "," & iif( s.link <> nullptr, "1", "0" ) & "," & iif( returnErrors, "1", "0" ) & "," _
+            & iif( showErrors, "1", "0" ) & "," & iif( askErrors, "1", "0" ) & "," & iif( s.noRetry, "1", "0" ) & ",1"
+    case 4
+        if s.remote = false then return ""
+        if IsAlive( s ) then return "Yes"
+        DropLink( s )
+        return "No"
+    case 5
+        if s.remote then return str( cast( int64, int( s.link->SecondsSinceSend( ) ) ) )
+    case 1, 2, 6
+        if s.remote then
+            dim as wire.Packer p
+            dim as wire.Unpacker a
+            p.Number( request )
+            dim as BoolResult r = s.link->Request( wire.MSG_STATUS, p, a )
+            if r.IsOk( ) then
+                ClearError( s )
+                return a.Text( )
+            end if
+            KeepError( s, r.Failure( ) )
+        elseif request = 6 then
+            return "1.70" & slVT & engine.SqliteVersion( )              '' the calls are those of 1.70
+        end if
     end select
     return ""
 end function

@@ -1,0 +1,88 @@
+#cmdline "-mt"
+#import "std/cli"
+#import "std/containers"
+#import "sqlitening/server"
+using containers
+'' sqlitening -- the server program
+''
+''     sqlitening serve --data C:\Data --create
+''
+'' Ctrl+C ends it, and so does a request to end from the system.
+
+sub ShowLine( byref text as const string )
+    print date( ) & " " & time( ) & "  " & text
+end sub
+
+'' All that server.Stop does is change a number, so any thread and a signal handler may call it.
+#ifdef TIKO_OS_WINDOWS
+extern "Windows"
+    declare function OsOnCtrl alias "SetConsoleCtrlHandler" ( byval p as any ptr, byval add as int32 ) as int32
+end extern
+
+function CtrlPressed stdcall ( byval kind as uint32 ) as int32
+    server.Stop( )
+    '' When the window is closed the program ends as soon as this returns.
+    if kind >= 2 then sleep 5000, 1
+    return 1
+end function
+
+sub WatchForEnd( )
+    discard OsOnCtrl( @CtrlPressed, 1 )
+end sub
+#else
+extern "c"
+    declare function OsSignal alias "signal" ( byval number as int32, byval p as any ptr ) as any ptr
+end extern
+
+sub SignalCame cdecl ( byval number as int32 )
+    server.Stop( )
+end sub
+
+sub WatchForEnd( )
+    discard OsSignal( 2, @SignalCame )          '' SIGINT
+    discard OsSignal( 15, @SignalCame )         '' SIGTERM
+end sub
+#endif
+
+dim p as cli.Parser = cli.Parser( "sqlitening", "The SQLitening server." )
+p.SetVersion( "0.1.0" )
+dim byref as cli.Parser c = p.AddCommand( "serve", "Run the server in this console" )
+c.AddOption( "address", "a", "IP", "Address to listen on" ).Default( "127.0.0.1" )
+c.AddOption( "port", "p", "N", "Port" ).AsInt( 51235 ).Range( 0, 65535 )
+c.AddOption( "data", "d", "FOLDER", "Folder with the databases; clients see nothing else" ).Default( "data" )
+c.AddFlag( "create", "c", "Clients may make new databases" )
+c.AddOption( "file", "f", "NAME=PASSWORDS", "Rule for a file, as in SQLitening 1.70: passwords separated by commas, * for any, ! for nobody" ).Many( )
+c.AddFlag( "insecure", "", "Allow a network address, although this version has no encryption and no accounts yet" )
+dim a as cli.Args = p.ParseOrExit( )
+if a.CommandName( ) <> "serve" then
+    print p.Help( )
+    end 2
+end if
+
+dim byref as cli.Args o = a.SubArgs( )
+dim as server.Settings s
+s.Address = o.GetString( "address" )
+s.Port = o.GetInt( "port" )
+s.DataFolder = o.GetString( "data" )
+s.CreateDatabases = o.GetBool( "create" )
+s.Insecure = o.GetBool( "insecure" )
+s.Log = @ShowLine
+dim rules as Array( of ustring ) = o.GetList( "file" )
+if rules.Count( ) > 0 then redim s.Files( 0 to rules.Count( ) - 1 )
+for i as int32 = 0 to rules.Count( ) - 1
+    dim as string one = rules[ i ]
+    dim as integer e = instr( one, "=" )
+    if e < 2 then
+        print "A rule for a file is written as NAME=PASSWORDS: " & one
+        end 2
+    end if
+    s.Files( i ).Name = left( one, e - 1 )
+    s.Files( i ).Passwords = mid( one, e + 1 )
+next
+
+WatchForEnd( )
+dim as server.BoolResult r = server.Run( s )
+if r.IsOk( ) = false then
+    print "The server did not start: " & r.Failure( ).Text( )
+    end 1
+end if

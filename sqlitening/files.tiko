@@ -3,8 +3,12 @@
 #import "std/fs"
 #import "sqlitening/engine"
 #import "sqlitening/slerror"
+#import "sqlitening/wire"
 using outcome
 using slerror
+
+type StringResult as Result( of string, SlFailure )
+
 '' slGetFile, slPutFile, and the calls that need a server.
 ''
 '' FILE NAMES may go on after the name. "name<BS>password<BS>position,length" is a part of the
@@ -17,17 +21,17 @@ public function slGetFile( byref fileName as const string, byref fileData as str
     dim byref as ThreadState s = Mine( )
     ClearError( s )
     dim as string what = "GetFile """ & fileName & """"
-    dim as string whole = Part( fileName, slVT, 1 ), nm = BareName( whole )
-    if fs.Exists( nm ) = false then return HandleNumber( s, SL_FILE_DOES_NOT_EXIST, what, mods )
-    dim as engine.StringResult r
-    if instr( fileName, slVT ) > 0 then
-        dim as string ini = Part( fileName, slVT, 2 )
-        r = engine.GetFile( nm )
-        if r.IsOk( ) then r = engine.IniGet( r.Value( ), Part( ini, slBS, 1 ), Part( ini, slBS, 2 ) )
+    dim as StringResult r
+    if s.remote then
+        dim as wire.Packer p
+        dim as wire.Unpacker a
+        p.Text( fileName )
+        dim as BoolResult b = s.link->Request( wire.MSG_GET_FILE, p, a )
+        if b.IsOk( ) then r = Ok( of string, SlFailure )( a.Text( ) ) else r = Fail( of string, SlFailure )( b.Failure( ) )
     else
-        dim as string where = Part( whole, slBS, 3 )
-        dim as int64 position = vallng( Part( where, ",", 1 ) ), length = vallng( Part( where, ",", 2 ) )
-        r = engine.GetFile( nm, iif( position = 0, 1ll, position ), iif( length = 0, -1ll, length ) )
+        dim as string nm = BareName( Part( fileName, slVT, 1 ) )
+        if fs.Exists( nm ) = false then return HandleNumber( s, SL_FILE_DOES_NOT_EXIST, what, mods )
+        r = engine.GetNamed( nm, fileName )
     end if
     if r.IsOk( ) then
         fileData = r.Value( )
@@ -45,32 +49,38 @@ public function slPutFile( byref fileName as const string, byref fileData as con
     dim byref as ThreadState s = Mine( )
     ClearError( s )
     dim as string what = "PutFile """ & fileName & """"
-    dim as string whole = Part( fileName, slVT, 1 ), nm = BareName( whole )
-    if instr( lcase( nm ), ":lognote:" ) > 0 then return 0          '' for the server's log
-    if Has( mods, "C" ) = false andalso fs.Exists( nm ) = false then return HandleNumber( s, SL_FILE_DOES_NOT_EXIST, what, mods )
-    dim as engine.BoolResult r
-    if instr( fileName, slVT ) > 0 then
-        dim as string ini = Part( fileName, slVT, 2 ), text
-        if len( Part( ini, slBS, 1 ) ) = 0 then return HandleNumber( s, SL_INVALID_KEY_OR_NOT_FOUND, what, mods )
-        if fs.Exists( nm ) then
-            dim as engine.StringResult g = engine.GetFile( nm )
-            if g.IsOk( ) = false then return Handle( s, g.Failure( ), what, mods )
-            text = g.Value( )
-        end if
-        r = engine.PutFile( nm, engine.IniPut( text, Part( ini, slBS, 1 ), Part( ini, slBS, 2 ), fileData ) )
+    dim as BoolResult r
+    if s.remote then
+        dim as wire.Packer p
+        dim as wire.Unpacker a
+        p.Text( fileName ) : p.Text( fileData )
+        p.Number( iif( Has( mods, "C" ), wire.PUT_CREATE, 0 ) or iif( Has( mods, "T" ), wire.PUT_CUT_OFF, 0 ) or iif( Has( mods, "D" ), wire.PUT_DELETE_EMPTY, 0 ) )
+        r = s.link->Request( wire.MSG_PUT_FILE, p, a )
     else
-        r = engine.PutFile( nm, fileData, vallng( Part( whole, slBS, 3 ) ), Has( mods, "T" ) )
-        if r.IsOk( ) andalso Has( mods, "D" ) andalso len( engine.GetFile( nm, 1, 1 ).ValueOr( "?" ) ) = 0 then
-            if fs.RemoveFile( nm ).IsOk( ) = false then return HandleNumber( s, SL_FILE_OPEN_GET_PUT_ERROR, what, mods )
-        end if
+        dim as string nm = BareName( Part( fileName, slVT, 1 ) )
+        if instr( lcase( nm ), ":lognote:" ) > 0 then return 0          '' for the server's log
+        if Has( mods, "C" ) = false andalso fs.Exists( nm ) = false then return HandleNumber( s, SL_FILE_DOES_NOT_EXIST, what, mods )
+        r = engine.PutNamed( nm, fileName, fileData, Has( mods, "T" ), Has( mods, "D" ) )
     end if
     if r.IsOk( ) then return 0
     return Handle( s, r.Failure( ), what, mods )
 end function
 
-'' Named locks are the server's: in local mode this only does the select, if there is one.
+'' Sets and releases named locks at the server, all or none: "+Stock<VT>-Orders". ModChars: Tn
+'' milliseconds to wait for a lock that another connection has, R release all this connection
+'' has first. Then does the select, if there is one. In local mode it does only that.
 public function slSetRelNamedLocks( byref lockNames as const string, byref mods as const string = "", byref statement as const string = "", _
                                     byval setNumber as int32 = 0, byref selMods as const string = "" ) as int32
+    dim byref as ThreadState s = Mine( )
+    ClearError( s )
+    if s.remote then
+        dim as wire.Packer p
+        dim as wire.Unpacker a
+        dim as int32 waitMs = ModNumber( mods, "T", 0 )
+        p.Text( lockNames ) : p.Number( iif( Has( mods, "R" ), 1, 0 ) ) : p.Number( waitMs )
+        dim as BoolResult r = s.link->Request( wire.MSG_LOCKS, p, a, waitMs )
+        if r.IsOk( ) = false then return Handle( s, r.Failure( ), "SetRelNamedLocks " & lockNames, mods )
+    end if
     if len( statement ) > 0 then return slSel( statement, setNumber, selMods )
     return 0
 end function
@@ -81,8 +91,18 @@ public function slRunProc( byref procName as const string, byref parm1 as int32,
     return HandleNumber( Mine( ), SL_INVALID_STRING_OR_REQUEST, "RunProc " & procName, mods )
 end function
 
-'' Ends another connection to the server: always SQLitening_CanNotConnect in local mode.
+'' Ends another connection to the server. In local mode always SQLitening_CanNotConnect.
 public function slKill( byval connectionNumber as int32 ) as int32
-    KeepError( Mine( ), SlFailure( SL_CAN_NOT_CONNECT ) )
-    return SL_CAN_NOT_CONNECT
+    dim byref as ThreadState s = Mine( )
+    ClearError( s )
+    if s.remote = false then
+        KeepError( s, SlFailure( SL_CAN_NOT_CONNECT ) )
+        return SL_CAN_NOT_CONNECT
+    end if
+    dim as wire.Packer p
+    dim as wire.Unpacker a
+    p.Number( connectionNumber )
+    dim as BoolResult r = s.link->Request( wire.MSG_KILL, p, a )
+    if r.IsOk( ) = false then KeepError( s, r.Failure( ) )
+    return s.lastNumber
 end function

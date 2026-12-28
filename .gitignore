@@ -14,3 +14,4 @@ out/
 
 # Internal planning notes, never published
 REFACTOR_PLAN*.md
+/data/

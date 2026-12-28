@@ -1,0 +1,151 @@
+#module "server"
+#import "std/tasks"
+#import "sqlitening/slerror"
+using slerror
+'' Named locks, for all databases and connections of the server.
+''
+'' The list holds the locks that are set and the requests that wait, oldest first. A name belongs
+'' to the first of its entries that is not waiting; when that goes, the next one gets it.
+
+type LockWait                           '' one request with locks to wait for
+    as int32 missing
+    as tasks.Channel( of int32 ) got    '' gets a value when nothing is missing any more
+end type
+
+type LockEntry
+    as string nm
+    as Conn ptr owner
+    as LockWait ptr waiter              '' nullptr once it is set
+    as int64 request                    '' which request asked for it
+    as int32 setAt                      '' milliseconds after midnight
+    as LockEntry ptr nextEntry
+end type
+
+dim shared as any ptr lockMutex
+dim shared as LockEntry ptr firstLock
+dim shared as int64 lockRequests
+lockMutex = mutexcreate( )
+
+'' With lockMutex held, as all below.
+function LockHolder( byref nm as const string ) as LockEntry ptr
+    dim as LockEntry ptr e = firstLock
+    do while e <> nullptr
+        if e->waiter = nullptr andalso e->nm = nm then return e
+        e = e->nextEntry
+    loop
+    return nullptr
+end function
+
+'' Has this connection the lock, or asked for it in this very request?
+function LocksHas( byval c as Conn ptr, byref nm as const string ) as boolean
+    dim as LockEntry ptr e = firstLock
+    do while e <> nullptr
+        if e->owner = c andalso e->nm = nm then return true
+        e = e->nextEntry
+    loop
+    return false
+end function
+
+'' Gives names that have become free to whoever waited longest.
+sub LocksGrant( )
+    dim as LockEntry ptr e = firstLock
+    do while e <> nullptr
+        if e->waiter <> nullptr andalso LockHolder( e->nm ) = nullptr then
+            dim as LockWait ptr w = e->waiter
+            e->waiter = nullptr
+            w->missing -= 1
+            if w->missing = 0 then discard w->got.TrySend( 1 )
+        end if
+        e = e->nextEntry
+    loop
+end sub
+
+'' Removes a connection's entries: with this name, or of this request, or with neither all.
+sub LocksRemove( byval owner as Conn ptr, byref nm as const string = "", byval request as int64 = 0 )
+    dim as LockEntry ptr ptr p = @firstLock
+    dim as boolean some = false
+    do while *p <> nullptr
+        dim as LockEntry ptr e = *p
+        if e->owner = owner andalso ( len( nm ) = 0 orelse e->nm = nm ) andalso ( request = 0 orelse e->request = request ) then
+            *p = e->nextEntry
+            delete e
+            some = true
+        else
+            p = @e->nextEntry
+        end if
+    loop
+    if some then LocksGrant( )
+end sub
+
+sub LocksReleaseAll( byval c as Conn ptr )
+    if c->hasLocks = false then exit sub
+    mutexlock( lockMutex )
+    LocksRemove( c )
+    mutexunlock( lockMutex )
+    c->hasLocks = false
+end sub
+
+'' names: "+a<VT>-b". True with 'w' when some have to be waited for: then LocksEnd must follow.
+'' 'number' gets SL_INVALID_STRING_OR_REQUEST when a name has neither + nor -.
+function LocksBegin( byval c as Conn ptr, byref names as const string, byval releaseFirst as boolean, byval w as LockWait ptr, _
+                     byref request as int64, byref number as int32 ) as boolean
+    number = 0
+    if releaseFirst then LocksReleaseAll( c )
+    mutexlock( lockMutex )
+    lockRequests += 1
+    request = lockRequests
+    dim as LockEntry ptr ptr last = @firstLock
+    do while *last <> nullptr
+        last = @( *last )->nextEntry
+    loop
+    dim as string rest = names & chr( 11 ), clock = time( )
+    do while len( rest ) > 0 andalso number = 0
+        dim as string one = trim( Part( rest, chr( 11 ), 1 ) )
+        rest = mid( rest, instr( rest, chr( 11 ) ) + 1 )
+        if left( one, 1 ) = "+" then
+            if LocksHas( c, mid( one, 2 ) ) then continue do
+            dim as LockEntry ptr holder = LockHolder( mid( one, 2 ) )
+            dim as LockEntry ptr e = new LockEntry
+            e->nm = mid( one, 2 )
+            e->owner = c
+            e->request = request
+            e->setAt = ( valint( mid( clock, 1, 2 ) ) * 3600 + valint( mid( clock, 4, 2 ) ) * 60 + valint( mid( clock, 7, 2 ) ) ) * 1000
+            if holder <> nullptr then
+                e->waiter = w
+                w->missing += 1
+            end if
+            *last = e
+            last = @e->nextEntry
+            c->hasLocks = true
+        elseif len( one ) > 0 andalso left( one, 1 ) <> "-" then
+            number = SL_INVALID_STRING_OR_REQUEST
+        end if
+    loop
+    if number <> 0 then LocksRemove( c, "", request )
+    dim as boolean waiting = cbool( number = 0 andalso w->missing > 0 )
+    mutexunlock( lockMutex )
+    if number = 0 andalso waiting = false then LocksDrop( c, names )
+    return waiting
+end function
+
+'' The names with a -, released only once those with a + are set.
+sub LocksDrop( byval c as Conn ptr, byref names as const string )
+    dim as string rest = names & chr( 11 )
+    mutexlock( lockMutex )
+    do while len( rest ) > 0
+        dim as string one = trim( Part( rest, chr( 11 ), 1 ) )
+        rest = mid( rest, instr( rest, chr( 11 ) ) + 1 )
+        if len( one ) > 1 andalso left( one, 1 ) = "-" then LocksRemove( c, mid( one, 2 ) )
+    loop
+    mutexunlock( lockMutex )
+end sub
+
+'' After the wait. True when every lock is set; otherwise those of this request are gone.
+function LocksEnd( byval c as Conn ptr, byref names as const string, byval w as LockWait ptr, byval request as int64 ) as boolean
+    mutexlock( lockMutex )
+    dim as boolean allSet = cbool( w->missing = 0 )
+    if allSet = false then LocksRemove( c, "", request )
+    mutexunlock( lockMutex )
+    if allSet then LocksDrop( c, names )
+    return allSet
+end function

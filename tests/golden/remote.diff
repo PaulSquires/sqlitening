@@ -1,0 +1,19 @@
+# Calls whose result in remote mode differs from local mode on purpose. As in calls.diff.
+# A server does not let SQL attach files: slAttach checks the rules for them.
+124	sel|attach 'missing2.db3' as q	-15 [-15 -15 = Can not use SQL Attach]
+125	row	0 [-14 -14 = Invalid set number]
+# The server has something to tell, and telling it is a success.
+273	status|3	1,1,1,0,0,0,1 [1 1 = near "selec": syntax error]
+274	status|1	 [0 0 = No error]
+275	status|2	(Yes) [0 0 = No error]
+276	status|4	Yes [0 0 = No error]
+277	status|5	0 [0 0 = No error]
+278	status|7	 [0 0 = No error]
+# As above: no attaching in SQL.
+310	exe|attach 'a.db3' as zz	-15 [-15 -15 = Can not use SQL Attach]
+311	str|select count(*) from zz.D	 [1 1 = no such table: zz.D]
+312	exe|detach zz	1 [1 1 = no such database: zz]
+# SQLite never waits at the server: the server does.
+362	str|pragma busy_timeout	0 [0 0 = No error]
+428	status|3	1,1,1,0,0,1,1 [0 0 = No error]
+431	str|pragma busy_timeout	0 [0 0 = No error]

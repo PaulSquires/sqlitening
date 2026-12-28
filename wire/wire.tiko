@@ -1,0 +1,239 @@
+#module "wire"
+#import "sqlitening/codec"
+'' wire -- the messages between client and server (docs/DESIGN.md, section 6)
+''
+''     dim as wire.Packer p
+''     p.Number( dbId ) : p.Text( sql )
+''     send( wire.Frame( wire.MSG_EXEC, requestId, p.Bytes( ) ) )
+''
+'' A message is a header of 16 bytes and a body: length of the body (uint32), kind (uint16),
+'' flags (uint16), request number (uint32), zero (uint32), all lowest byte first. The answer to a
+'' request has its number, and is MSG_DONE or MSG_FAILED. Nothing is trusted: a body is read with
+'' an Unpacker, which cannot go past its end.
+
+public const PROTOCOL_VERSION = 1
+public const DEFAULT_PORT = 51235
+public const HEADER_SIZE = 16
+public const MAGIC = "SQLitening"
+
+public const FLAG_COMPRESSED = 1                '' the body is as codec.Compress makes it
+
+public enum MessageKind
+    MSG_NONE = 0
+    '' Text magic, number lowest version, number highest version, text user, text computer, number
+    '' 1 if compression is wanted -> number version, number connection
+    MSG_HELLO = 1
+    MSG_PING                                    '' -> nothing
+    MSG_OPEN                                    '' text file name and password, number OPEN_* flags, number busy ms -> number database
+    MSG_OPEN_HANDLE                             '' number database of any connection, number busy ms or -1 -> number database
+    MSG_CLOSE                                   '' number database; not answered
+    MSG_EXEC                                    '' number database, text SQL, number EXEC_* flags -> nothing
+    MSG_EXEC_BIND                               '' number database, text SQL, text BindDats, number per row, number flags -> nothing
+    '' Number database, number set (the client's choice, new each time), text SQL, text BindDats,
+    '' number begin (-1 none, 0 deferred, 1 immediate, 2 exclusive), number first chunk's bytes or 0, number flags
+    '' -> number 1 if the SQL held a statement, number columns, each name, number 1 if more follows, text chunk
+    MSG_SELECT
+    MSG_FETCH                                   '' number set -> number 1 if more follows, text chunk
+    MSG_CLOSE_SET                               '' number set; not answered
+    MSG_CHANGES                                 '' number database -> number changes, number total changes, number last insert id
+    MSG_BUSY_MS                                 '' number database, number ms -> nothing
+    MSG_TYPES                                   '' number database, text SQL -> text
+    MSG_ATTACH                                  '' number database, text file name and password, text name -> nothing
+    '' Number database, text destination and password, text database name, number pages, number
+    '' sleep ms, number 1 to leave the copy open -> number database, or 0
+    MSG_COPY
+    MSG_GET_FILE                                '' text as slGetFile's file name -> text
+    MSG_PUT_FILE                                '' text as slPutFile's file name, text data, number PUT_* flags -> nothing
+    MSG_LOCKS                                   '' text names as in slSetRelNamedLocks, number 1 to release all first, number wait ms -> nothing
+    MSG_STATUS                                  '' number as in slGetStatus -> text
+    MSG_KILL                                    '' number connection -> nothing
+
+    MSG_DONE = 100
+    MSG_FAILED                                  '' number error, text error
+end enum
+
+public const EXEC_MUST_CHANGE = 1               '' no changed row is SL_NO_CHANGED_ROWS
+public const EXEC_RELEASE_LOCKS = 2             '' release named locks afterwards, also when it failed
+
+public const PUT_CREATE = 1
+public const PUT_CUT_OFF = 2
+public const PUT_DELETE_EMPTY = 4
+
+public type Header
+    as uint32 Size                              '' of the body
+    as uint16 Kind
+    as uint16 Flags
+    as uint32 Id
+    as uint32 Zero
+end type
+
+public type Packer
+    declare sub Number( byval v as int64 )
+    declare sub Text( byref v as const string )
+    declare const function Bytes( ) byref as const string
+private:
+    as string m_buf
+end type
+
+sub Packer.Number( byval v as int64 )
+    '' Zigzag, seven bits a byte: most numbers here are small.
+    dim as uint64 u = ( cast( uint64, v ) shl 1 ) xor cast( uint64, v shr 63 )
+    dim as string s
+    do while u > 127
+        s &= chr( ( u and 127 ) or 128 )
+        u shr= 7
+    loop
+    this.m_buf &= s & chr( u )
+end sub
+
+sub Packer.Text( byref v as const string )
+    this.Number( len( v ) )
+    this.m_buf &= v
+end sub
+
+const function Packer.Bytes( ) byref as const string
+    return this.m_buf
+end function
+
+public type Unpacker
+    declare sub Load( byref body as string )            '' takes the bytes: body is empty afterwards
+    declare function Number( ) as int64
+    declare function Text( ) as string
+    '' True when all that was read was there, and nothing is left.
+    declare const function IsWhole( ) as boolean
+private:
+    as string m_body
+    as integer m_at
+    as boolean m_bad
+end type
+
+sub Unpacker.Load( byref body as string )
+    this.m_body = ""
+    swap this.m_body, body
+    this.m_at = 0
+    this.m_bad = false
+end sub
+
+function Unpacker.Number( ) as int64
+    dim as uint64 u = 0
+    dim as int32 shift = 0
+    dim as ubyte b
+    do
+        if this.m_bad orelse this.m_at >= len( this.m_body ) orelse shift > 63 then
+            this.m_bad = true
+            return 0
+        end if
+        b = this.m_body[ this.m_at ]
+        this.m_at += 1
+        u or= culngint( b and 127 ) shl shift
+        shift += 7
+    loop while b > 127
+    dim as int64 half = cast( int64, u shr 1 )
+    return iif( ( u and 1 ) = 1, not half, half )
+end function
+
+function Unpacker.Text( ) as string
+    dim as int64 n = this.Number( )
+    if this.m_bad orelse n < 0 orelse n > len( this.m_body ) - this.m_at then
+        this.m_bad = true
+        return ""
+    end if
+    dim as string r = mid( this.m_body, this.m_at + 1, n )
+    this.m_at += n
+    return r
+end function
+
+const function Unpacker.IsWhole( ) as boolean
+    return cbool( this.m_bad = false andalso this.m_at = len( this.m_body ) )
+end function
+
+const LEAST_TO_COMPRESS = 1024
+
+'' A whole message. Compressed when that is wanted and makes it smaller.
+public function Frame( byval kind as MessageKind, byval id as uint32, byref body as const string, byval mayCompress as boolean = false ) as string
+    dim as Header h
+    h.Kind = kind
+    h.Id = id
+    dim as string small
+    if mayCompress andalso len( body ) >= LEAST_TO_COMPRESS then
+        dim as codec.StringResult c = codec.Compress( body )
+        if c.IsOk( ) then small = c.Value( )
+        if len( small ) >= len( body ) then small = ""
+    end if
+    if len( small ) > 0 then h.Flags = FLAG_COMPRESSED
+    dim as integer n = iif( len( small ) > 0, len( small ), len( body ) )
+    h.Size = n
+    dim as string m = space( HEADER_SIZE + n )
+    fb_memcopy( m[ 0 ], h, HEADER_SIZE )
+    if len( small ) > 0 then
+        fb_memcopy( m[ HEADER_SIZE ], small[ 0 ], n )
+    elseif n > 0 then
+        fb_memcopy( m[ HEADER_SIZE ], body[ 0 ], n )
+    end if
+    return m
+end function
+
+'' Takes messages out of a stream of bytes that arrives in pieces of any size.
+public type Splitter
+    declare sub Add( byval p as const ubyte ptr, byval n as integer )
+    '' True when a whole message was there. False when more bytes are needed, or IsBad( ).
+    declare function TakeMessage( byref h as Header, byref body as string ) as boolean
+    declare const function IsBad( ) as boolean          '' too large, or not a message at all
+    as integer MaxSize = 268435456                      '' of a body, compressed or not
+private:
+    as string m_buf                                     '' larger than what is in it
+    as integer m_at, m_end                              '' the bytes not yet taken
+    as boolean m_bad
+end type
+
+sub Splitter.Add( byval p as const ubyte ptr, byval n as integer )
+    if n <= 0 then exit sub
+    if this.m_at = this.m_end then this.m_at = 0 : this.m_end = 0
+    if this.m_end + n > len( this.m_buf ) then
+        dim as integer have = this.m_end - this.m_at
+        dim as integer size = len( this.m_buf )
+        if have + n > size then size = iif( size * 2 > have + n, size * 2, have + n )
+        if size < 4096 then size = 4096
+        dim as string larger = space( size )
+        if have > 0 then fb_memcopy( larger[ 0 ], this.m_buf[ this.m_at ], have )
+        swap this.m_buf, larger
+        this.m_at = 0
+        this.m_end = have
+    end if
+    fb_memcopy( this.m_buf[ this.m_end ], *p, n )
+    this.m_end += n
+end sub
+
+function Splitter.TakeMessage( byref h as Header, byref body as string ) as boolean
+    if this.m_bad orelse this.m_end - this.m_at < HEADER_SIZE then return false
+    fb_memcopy( h, this.m_buf[ this.m_at ], HEADER_SIZE )
+    if h.Size > this.MaxSize orelse h.Zero <> 0 orelse h.Kind = 0 orelse h.Kind > MSG_FAILED orelse ( h.Flags and not FLAG_COMPRESSED ) <> 0 then
+        this.m_bad = true
+        return false
+    end if
+    if this.m_end - this.m_at - HEADER_SIZE < h.Size then return false
+    body = mid( this.m_buf, this.m_at + HEADER_SIZE + 1, h.Size )
+    this.m_at += HEADER_SIZE + h.Size
+    if len( this.m_buf ) > 1048576 andalso this.m_at = this.m_end then
+        this.m_buf = ""                                 '' one large message should not cost memory for ever
+        this.m_at = 0 : this.m_end = 0
+    end if
+    if ( h.Flags and FLAG_COMPRESSED ) <> 0 then
+        '' The first four bytes are the size it says it will have.
+        if len( body ) < 4 orelse codec.UnpackU32( body, 0 ) > this.MaxSize then
+            this.m_bad = true
+            return false
+        end if
+        dim as codec.StringResult c = codec.Uncompress( body )
+        if c.IsOk( ) = false then
+            this.m_bad = true
+            return false
+        end if
+        body = c.Value( )
+    end if
+    return true
+end function
+
+const function Splitter.IsBad( ) as boolean
+    return this.m_bad
+end function

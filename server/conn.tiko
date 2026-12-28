@@ -1,0 +1,484 @@
+#module "server"
+#import "std/async"
+#import "std/aio"
+#import "std/containers"
+#import "std/net"
+#import "std/tasks"
+#import "std/outcome"
+#import "sqlitening/engine"
+#import "sqlitening/slerror"
+#import "sqlitening/wire"
+using containers
+using outcome
+using slerror
+'' A connection's two tasks, and the list of connections.
+
+const HELLO_SECONDS = 10                '' to say hello after connecting
+const WRITE_SECONDS = 60                '' for one answer to go out
+const MOST_BEFORE_HELLO = 4096          '' bytes of a message
+
+type Request
+    as int32 kind
+    as uint32 id
+    as string body
+end type
+
+type Conn
+    as aio.TcpStream stream
+    as int64 number
+    as int32 loopIndex
+    as Conn ptr nextConn                '' on the same loop
+    as Conn ptr nextOfAll
+    as string address, user, computer, since
+    as boolean isLocal, greeted, mayCompress, refused
+    '' The two tasks
+    as wire.Splitter splitter
+    as tasks.Channel( of Request ) inbox
+    as async.Task reader
+    as async.Task( of boolean ) writer
+    as boolean isReading, isWriting
+    as boolean gone                     '' no more answers: the client has left, or must
+    as boolean dropped                  '' ConnDrop has been here
+    as float64 lastTime                 '' of the last message or answer
+    '' The request being carried out
+    as Request request
+    as string answer                    '' its body, or once framed the whole message
+    as boolean isFramed
+    as integer at                       '' where an SQL text or BindDats go on after a wait
+    as boolean waitHelps
+    as boolean isWorking
+    '' What the client has open
+    as ServerDb ptr dbs
+    as RowSet ptr sets
+    as int64 inMemory                   '' bytes of rows
+    as boolean hasLocks
+    '' For stopping a job
+    as any ptr runMutex
+    as engine.Database ptr running
+end type
+
+dim shared as any ptr connMutex
+dim shared as Conn ptr firstConn
+dim shared as int64 lastNumber
+dim shared as int32 openCount
+connMutex = mutexcreate( )
+
+function ConnCount( ) as int32
+    return __tko_atomic_load( @openCount, 2 )
+end function
+
+sub ConnRegister( byval c as Conn ptr )
+    mutexlock( connMutex )
+    lastNumber += 1
+    openCount += 1
+    c->number = lastNumber
+    c->refused = cbool( config.MaxConnections > 0 andalso openCount > config.MaxConnections )
+    c->nextOfAll = firstConn
+    firstConn = c
+    mutexunlock( connMutex )
+    c->since = date( ) & " " & time( )
+    c->lastTime = timer
+    c->runMutex = mutexcreate( )
+    c->inbox = tasks.Channel( of Request )( 4 )
+end sub
+
+sub ConnForget( byval c as Conn ptr )
+    dim as Conn ptr ptr p = @loops( c->loopIndex ).firstConn
+    do while *p <> nullptr andalso *p <> c
+        p = @( *p )->nextConn
+    loop
+    if *p = c then *p = c->nextConn
+    mutexlock( connMutex )
+    p = @firstConn
+    do while *p <> c
+        p = @( *p )->nextOfAll
+    loop
+    *p = c->nextOfAll
+    mutexunlock( connMutex )
+    mutexdestroy( c->runMutex )
+    delete c
+    __tko_atomic_fetchadd( @openCount, -1, 3 )
+end sub
+
+'' The database a job is working with, so that it can be interrupted when the client goes. One
+'' that belongs to another connection is left alone.
+sub SetRunning( byval c as Conn ptr, byval d as ServerDb ptr )
+    mutexlock( c->runMutex )
+    c->running = nullptr
+    if d <> nullptr andalso d->owner = nullptr then c->running = @d->db
+    mutexunlock( c->runMutex )
+end sub
+
+sub InterruptJob( byval c as Conn ptr )
+    mutexlock( c->runMutex )
+    if c->running <> nullptr then c->running->Interrupt( )
+    mutexunlock( c->runMutex )
+end sub
+
+sub CloseInbox( byval c as Conn ptr )
+    if c->inbox.IsClosed( ) = false then c->inbox.Close( )
+end sub
+
+'' On the connection's own loop: ends it. Its Serve task then cleans up.
+sub ConnDrop( byval c as Conn ptr )
+    if c->dropped then exit sub
+    c->dropped = true
+    c->gone = true
+    InterruptJob( c )
+    CloseInbox( c )
+    if c->isReading then c->reader.Cancel( )
+    if c->isWriting then c->writer.Cancel( )
+end sub
+
+sub Sweep( byval c as Conn ptr )
+    do while c <> nullptr
+        dim as float64 quiet = timer - c->lastTime
+        if c->gone then
+            InterruptJob( c )                   '' again: the first time may have been too early
+        elseif c->isWriting then
+            if quiet > WRITE_SECONDS then ConnDrop( c )
+        elseif c->greeted = false then
+            if quiet > HELLO_SECONDS then ConnDrop( c )
+        elseif c->isWorking = false andalso config.IdleMinutes >= 0 andalso quiet > config.IdleMinutes * 60.0 then
+            LogLine( "Connection " & c->number & " was idle for too long" )
+            ConnDrop( c )
+        end if
+        c = c->nextConn
+    loop
+end sub
+
+sub KillPosted( byval p as any ptr )
+    dim as int64 n = cast( int64, p )
+    dim as Conn ptr c
+    dim as async.EventLoop ptr lp = async.CurrentLoop( )
+    for i as int32 = 0 to loopCount - 1
+        if loops( i ).lp = lp then c = loops( i ).firstConn
+    next
+    do while c <> nullptr andalso c->number <> n
+        c = c->nextConn
+    loop
+    if c <> nullptr then ConnDrop( c )
+end sub
+
+function KillNumber( byval n as int64 ) as boolean
+    mutexlock( connMutex )
+    dim as Conn ptr c = firstConn
+    do while c <> nullptr andalso c->number <> n
+        c = c->nextOfAll
+    loop
+    dim as int32 index = iif( c = nullptr, -1, c->loopIndex )
+    mutexunlock( connMutex )
+    if index < 0 then return false
+    async.Post( loops( index ).lp, @KillPosted, cast( any ptr, n ) )
+    return true
+end function
+
+function ConnectionText( byval c as Conn ptr ) as string
+    dim as string b = chr( 8 )
+    return c->user & b & c->computer & b & c->address & b & c->since
+end function
+
+function StatusText( byval what as int64 ) as string
+    dim as string r, b = chr( 8 )
+    select case what
+    case 1
+        mutexlock( lockMutex )
+        dim as LockEntry ptr e = firstLock
+        do while e <> nullptr
+            r &= iif( len( r ) > 0, chr( 11 ), "" ) & e->owner->number & b & e->nm & b & iif( e->waiter = nullptr, 0ll, e->owner->number ) & b _
+                & e->setAt & b & ConnectionText( e->owner )
+            e = e->nextEntry
+        loop
+        mutexunlock( lockMutex )
+    case 2
+        mutexlock( connMutex )
+        dim as Conn ptr c = firstConn
+        do while c <> nullptr
+            r &= iif( len( r ) > 0, chr( 11 ), "" ) & c->number & b & ConnectionText( c )
+            c = c->nextOfAll
+        loop
+        mutexunlock( connMutex )
+    case 6
+        r = "1.70" & chr( 11 ) & engine.SqliteVersion( )
+    end select
+    return r
+end function
+
+'' -------------------------------------------------------------- reading
+
+'' Reads messages and passes them on. Its end closes the inbox, which ends Serve.
+async sub ReadAll( byval c as Conn ptr )
+    dim as Array( of ubyte ) b
+    b.Reserve( 65536 )
+    do
+        dim as aio.BufResult r = await c->stream.Read( move( b ) )
+        if r.IsOk( ) = false then exit do
+        b = r.Value( )
+        if b.Count( ) = 0 then exit do
+        c->lastTime = timer
+        c->splitter.Add( b.Data( ), b.Count( ) )
+        b.SetCount( 0 )
+        dim as wire.Header h
+        dim as string body
+        do while c->splitter.TakeMessage( h, body )
+            dim as Request q
+            q.kind = h.Kind
+            q.id = h.Id
+            swap q.body, body
+            dim as boolean sent = await c->inbox.SendAsync( move( q ) )
+            if sent = false then exit do, do
+        loop
+        if c->splitter.IsBad( ) then
+            LogLine( "Connection " & c->number & " from " & c->address & " sent something that is not a message" )
+            exit do
+        end if
+    loop
+    c->isReading = false
+    '' The client is gone: what it was doing has no use any more.
+    c->gone = true
+    InterruptJob( c )
+    CloseInbox( c )
+end sub
+
+'' -------------------------------------------------------------- carrying out
+
+'' On the thread pool.
+function RequestJob( byval c as Conn ptr ) as BoolResult
+    c->waitHelps = false
+    dim as BoolResult r = DoRequest( c )
+    SetRunning( c, nullptr )
+    if r.IsOk( ) then
+        '' Here and not on the loop, because compressing takes time.
+        c->answer = wire.Frame( wire.MSG_DONE, c->request.id, c->answer, c->mayCompress )
+        c->isFramed = true
+    elseif r.Failure( ).Number( ) = SQLITE_BUSY_CODE then
+        dim as ServerDb ptr d = c->dbs
+        do while d <> nullptr
+            if d->db.WaitHelps( ) then c->waitHelps = true
+            d = d->nextOfConn
+        loop
+    end if
+    return r
+end function
+
+function ReadAheadJob( byval c as Conn ptr ) as boolean
+    dim as RowSet ptr s = SetToRead( c )
+    if s = nullptr then return false
+    SetRunning( c, s->d )
+    ReadAhead( c, s )
+    SetRunning( c, nullptr )
+    return true
+end function
+
+function CleanUpJob( byval c as Conn ptr ) as boolean
+    do while c->sets <> nullptr
+        DropSet( c, c->sets->id )
+    loop
+    do while c->dbs <> nullptr
+        DbClose( c, c->dbs->id )
+    loop
+    return true
+end function
+
+'' How long the request may wait for a lock on its database.
+function PatienceOf( byval c as Conn ptr ) as int32
+    dim as wire.Unpacker q
+    dim as string body = c->request.body
+    q.Load( body )
+    dim as int64 id = q.Number( )
+    if c->request.kind = wire.MSG_FETCH then
+        dim as RowSet ptr s = FindSet( c, id )
+        if s <> nullptr then return s->d->busyMs
+    end if
+    dim as ServerDb ptr d = DbOf( c, id )
+    if d <> nullptr then return d->busyMs
+    return engine.DEFAULT_BUSY_MS
+end function
+
+async function WriteAll( byval c as Conn ptr, byval b as Array( of ubyte ) ) as boolean
+    dim as aio.BufResult r = await c->stream.WriteAll( move( b ) )
+    if r.IsOk( ) = false then c->gone = true
+    return r.IsOk( )
+end function
+
+async sub Send( byval c as Conn ptr, byval m as string )
+    if c->gone then return
+    dim as Array( of ubyte ) b
+    b.Reserve( len( m ) )
+    b.SetCount( len( m ) )
+    fb_memcopy( b[ 0 ], m[ 0 ], len( m ) )
+    '' A client that does not read holds this up for ever: a task of its own can be cancelled.
+    c->lastTime = timer
+    c->writer = async.Start( WriteAll( c, move( b ) ) )
+    c->isWriting = true
+    discard await async.Outcome( of boolean )( c->writer )
+    c->isWriting = false
+    c->lastTime = timer
+end sub
+
+function FailedMessage( byval c as Conn ptr, byval id as uint32, byval f as SlFailure ) as string
+    dim as wire.Packer a
+    a.Number( f.Number( ) )
+    a.Text( f.Text( ) )
+    return wire.Frame( wire.MSG_FAILED, id, a.Bytes( ), c->mayCompress )
+end function
+
+'' The first message. False: the connection ends.
+async function Greet( byval c as Conn ptr ) as boolean
+    dim as wire.Unpacker u
+    dim as wire.Packer a
+    u.Load( c->request.body )
+    dim as string magic = u.Text( )
+    dim as int64 low = u.Number( )
+    dim as int64 high = u.Number( )
+    c->user = u.Text( )
+    c->computer = u.Text( )
+    c->mayCompress = cbool( u.Number( ) = 1 )
+    if c->request.kind <> wire.MSG_HELLO orelse u.IsWhole( ) = false orelse magic <> wire.MAGIC then
+        LogLine( "Connection " & c->number & " from " & c->address & " did not say hello" )
+        return false
+    end if
+    dim as int32 number = 0
+    if low > wire.PROTOCOL_VERSION orelse high < wire.PROTOCOL_VERSION then number = SL_VERSION_CONFLICT
+    if c->refused then number = SL_MAX_CONNECTIONS
+    if number <> 0 then
+        await Send( c, FailedMessage( c, c->request.id, SlFailure( number ) ) )
+        return false
+    end if
+    a.Number( wire.PROTOCOL_VERSION )
+    a.Number( c->number )
+    c->greeted = true
+    c->splitter.MaxSize = 268435456
+    LogLine( "Connection " & c->number & " from " & c->address & ": " & c->user & " " & c->computer )
+    await Send( c, wire.Frame( wire.MSG_DONE, c->request.id, a.Bytes( ) ) )
+    return true
+end function
+
+async function DoLocks( byval c as Conn ptr ) as int32
+    dim as wire.Unpacker u
+    dim as string body = c->request.body
+    u.Load( body )
+    dim as string names = u.Text( )
+    dim as boolean releaseFirst = cbool( u.Number( ) = 1 )
+    dim as int64 waitMs = u.Number( )
+    if u.IsWhole( ) = false then return SL_INVALID_STRING_OR_REQUEST
+    dim as LockWait w
+    w.got = tasks.Channel( of int32 )( 1 )
+    dim as int64 request
+    dim as int32 number, one
+    if LocksBegin( c, names, releaseFirst, @w, request, number ) = false then return number
+    dim as float64 started = timer
+    do while waitMs > 0 andalso c->gone = false
+        '' In short stretches, to notice that the client is gone.
+        dim as int32 stretch = iif( waitMs > 250, 250, waitMs )
+        dim as boolean got = false
+        select channel
+        case receive one from w.got
+            got = true
+        case timeout stretch
+        end select
+        if got then exit do
+        waitMs -= stretch
+    loop
+    return iif( LocksEnd( c, names, @w, request ), 0, SL_LOCK_TIMEOUT )
+end function
+
+'' Carries out one request and answers it.
+async sub CarryOut( byval c as Conn ptr )
+    dim as int32 kind = c->request.kind
+    c->isFramed = false
+    c->at = 0
+    c->answer = ""
+    dim as BoolResult r = Done( )
+    dim as wire.Packer quick
+    select case kind
+    case wire.MSG_PING
+    case wire.MSG_LOCKS
+        dim as int32 number = await DoLocks( c )
+        if number <> 0 then r = Refuse( SlFailure( number ) )
+    case wire.MSG_STATUS, wire.MSG_KILL
+        dim as wire.Unpacker u
+        u.Load( c->request.body )
+        dim as int64 n = u.Number( )
+        if u.IsWhole( ) = false then
+            r = Refuse( SlFailure( SL_INVALID_STRING_OR_REQUEST ) )
+        elseif c->isLocal = false andalso ( kind = wire.MSG_KILL orelse n < 6 ) then
+            r = Refuse( SlFailure( SL_ACCESS_DENIED ) )         '' until there are accounts: only on this computer
+        elseif kind = wire.MSG_STATUS then
+            quick.Text( StatusText( n ) )
+            c->answer = quick.Bytes( )
+        elseif KillNumber( n ) = false then
+            r = Refuse( SlFailure( SL_INVALID_KEY_OR_NOT_FOUND ) )
+        end if
+    case else
+        dim as float64 started = timer
+        dim as int32 pause = 1, patience = -1
+        do
+            r = await async.Offload( of BoolResult, Conn ptr )( @RequestJob, c )
+            if r.IsOk( ) orelse r.Failure( ).Number( ) <> SQLITE_BUSY_CODE orelse c->waitHelps = false orelse c->gone then exit do
+            if patience < 0 then patience = PatienceOf( c )
+            if ( timer - started ) * 1000 >= patience then exit do
+            await async.Delay( pause )
+            pause = iif( pause < 25, pause * 2, 50 )
+        loop
+        if kind = wire.MSG_EXEC orelse kind = wire.MSG_EXEC_BIND orelse kind = wire.MSG_SELECT then
+            if c->hasLocks andalso WantsRelease( c->request.body ) then LocksReleaseAll( c )
+        end if
+    end select
+    if kind = wire.MSG_CLOSE orelse kind = wire.MSG_CLOSE_SET then return
+    dim as string m
+    if r.IsOk( ) = false then
+        m = FailedMessage( c, c->request.id, r.Failure( ) )
+    elseif c->isFramed then
+        swap m, c->answer
+    else
+        m = wire.Frame( wire.MSG_DONE, c->request.id, c->answer, c->mayCompress )
+    end if
+    await Send( c, move( m ) )
+end sub
+
+'' The flags are the last number of these messages.
+function WantsRelease( byref body as const string ) as boolean
+    return cbool( len( body ) > 0 andalso ( ( body[ len( body ) - 1 ] shr 1 ) and wire.EXEC_RELEASE_LOCKS ) <> 0 )
+end function
+
+'' One connection, from its first message to its last.
+async sub Serve( byval c as Conn ptr )
+    c->splitter.MaxSize = MOST_BEFORE_HELLO
+    if StateNow( ) = 3 then ConnDrop( c )
+    if c->gone = false then
+        c->isReading = true
+        c->reader = async.StartSub( ReadAll( c ) )
+    end if
+    do
+        if c->inbox.TryReceive( c->request ) = false then
+            if c->gone = false andalso SetToRead( c ) <> nullptr then
+                c->isWorking = true
+                discard await async.Offload( of boolean, Conn ptr )( @ReadAheadJob, c )
+                c->isWorking = false
+                continue do
+            end if
+            dim as boolean got = await c->inbox.ReceiveAsync( c->request )
+            if got = false then exit do
+        end if
+        c->isWorking = true
+        dim as boolean goOn = true
+        if c->gone then
+            goOn = false
+        elseif c->greeted then
+            await CarryOut( c )
+        else
+            goOn = await Greet( c )
+        end if
+        c->request.body = ""
+        c->isWorking = false
+        c->lastTime = timer
+        if goOn = false then exit do
+    loop
+    ConnDrop( c )
+    LocksReleaseAll( c )
+    if c->dbs <> nullptr orelse c->sets <> nullptr then discard await async.Offload( of boolean, Conn ptr )( @CleanUpJob, c )
+    if c->greeted then LogLine( "Connection " & c->number & " ended" )
+    c->stream.Close( )
+    ConnForget( c )
+end sub

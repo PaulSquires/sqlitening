@@ -1,0 +1,190 @@
+#module "server"
+#import "std/fs"
+#import "std/outcome"
+#import "sqlitening/engine"
+#import "sqlitening/slerror"
+using outcome
+using slerror
+'' The sets of a connection, and their rows read ahead of the client.
+''
+'' A set that is not read to its end keeps its database locked. So while a connection has nothing
+'' else to do its rows are read on, into memory up to Settings.ReadAheadMB and beyond that into a
+'' temporary file of its own. The client then takes them at its own speed.
+
+const FIRST_CHUNK = 32000               '' small, so that the first rows are there soon
+const MOST_IN_FILE = 4000000000ll       '' reading ahead stops here
+
+type Chunk
+    as string bytes                     '' or in the file:
+    as int64 at
+    as integer size
+    as Chunk ptr nextChunk
+end type
+
+type RowSet
+    as int64 id
+    as ServerDb ptr d
+    as engine.Statement st
+    as engine.ChunkWriter writer
+    as boolean finished                 '' all rows have been read, or reading failed
+    as SlFailure failure                '' its number is 0 when nothing went wrong
+    as Chunk ptr first, last
+    as int32 waiting                    '' chunks
+    as fs.File file
+    as ustring fileName                 '' "" when there is none
+    as int64 fileSize
+    as RowSet ptr nextSet
+end type
+
+sub RowSetFree( byval c as Conn ptr, byval s as RowSet ptr )
+    do while s->first <> nullptr
+        dim as Chunk ptr k = s->first
+        s->first = k->nextChunk
+        c->inMemory -= len( k->bytes )
+        delete k
+    loop
+    s->st.Close( )
+    if len( s->fileName ) > 0 then
+        discard s->file.Close( )
+        discard fs.RemoveFile( s->fileName )
+    end if
+    dim as ServerDb ptr d = s->d
+    delete s
+    DbRelease( d )
+end sub
+
+function FindSet( byval c as Conn ptr, byval id as int64 ) as RowSet ptr
+    dim as RowSet ptr s = c->sets
+    do while s <> nullptr andalso s->id <> id
+        s = s->nextSet
+    loop
+    return s
+end function
+
+sub DropSet( byval c as Conn ptr, byval id as int64 )
+    dim as RowSet ptr ptr p = @c->sets
+    do while *p <> nullptr
+        if ( *p )->id = id then
+            dim as RowSet ptr s = *p
+            *p = s->nextSet
+            RowSetFree( c, s )
+            exit sub
+        end if
+        p = @( *p )->nextSet
+    loop
+end sub
+
+'' Keeps what the writer has. False when it could be put nowhere.
+function Store( byval c as Conn ptr, byval s as RowSet ptr ) as boolean
+    dim as Chunk ptr k = new Chunk
+    dim as string b = s->writer.Bytes( )
+    if c->inMemory + len( b ) <= cast( int64, config.ReadAheadMB ) * 1000000 andalso len( s->fileName ) = 0 then
+        c->inMemory += len( b )
+        k->bytes = b
+    else
+        if len( s->fileName ) = 0 then
+            dim as fs.FsResultUStr nm = fs.CreateTempFile( "sqlitening" )
+            if nm.IsOk( ) = false then delete k : return false
+            s->fileName = nm.Value( )
+            dim as fs.OpenOptions o
+            o.Read = true : o.Write = true
+            if s->file.Open( s->fileName, o ).IsOk( ) = false then delete k : return false
+        end if
+        k->at = s->fileSize
+        k->size = len( b )
+        dim as integer at = 0
+        do while at < len( b )
+            dim as fs.FsResultI64 w = s->file.WriteAt( s->fileSize + at, cast( const ubyte ptr, strptr( b ) ) + at, len( b ) - at )
+            if w.IsOk( ) = false orelse w.Value( ) <= 0 then delete k : return false
+            at += w.Value( )
+        loop
+        s->fileSize += len( b )
+    end if
+    if s->last = nullptr then s->first = k else s->last->nextChunk = k
+    s->last = k
+    s->waiting += 1
+    return true
+end function
+
+'' Reads one chunk's rows into the writer. A failure after some rows is kept for the next time,
+'' so that the client gets those rows first. False only when nothing at all could be read.
+function ReadRows( byval s as RowSet ptr, byval size as integer ) as BoolResult
+    dim as engine.BoolResult r = s->writer.Fill( s->st, size )
+    if r.IsOk( ) = false then
+        if r.Failure( ).Number( ) <> SQLITE_BUSY_CODE orelse s->writer.RowCount( ) > 0 then s->finished = true
+        if s->writer.RowCount( ) = 0 then return Refuse( r.Failure( ) )
+        s->failure = r.Failure( )
+    elseif r.Value( ) = false then
+        s->finished = true
+    end if
+    if s->finished then s->st.Close( )              '' lets go of the database
+    return Done( )
+end function
+
+sub ReadAhead( byval c as Conn ptr, byval s as RowSet ptr )
+    dim as BoolResult r = ReadRows( s, config.ChunkKB * 1000 )
+    if r.IsOk( ) = false then
+        s->failure = r.Failure( )
+        s->finished = true
+        s->st.Close( )
+    elseif Store( c, s ) = false then
+        s->failure = SlFailure( SL_ERROR_AT_SERVER, "The server has no room for the rows of this set" )
+        s->finished = true
+        s->st.Close( )
+    end if
+end sub
+
+'' A set that can be read ahead now, or nullptr.
+function SetToRead( byval c as Conn ptr ) as RowSet ptr
+    dim as RowSet ptr s = c->sets
+    do while s <> nullptr andalso ( s->finished orelse s->fileSize > MOST_IN_FILE )
+        s = s->nextSet
+    loop
+    return s
+end function
+
+'' Before anything that may change data: what a set gives must not depend on what comes after it.
+sub ReadAllSets( byval c as Conn ptr )
+    dim as RowSet ptr s = c->sets
+    do while s <> nullptr
+        do until s->finished
+            ReadAhead( c, s )
+        loop
+        s = s->nextSet
+    loop
+end sub
+
+'' The next chunk for the client. more: the client should ask again.
+function TakeChunk( byval c as Conn ptr, byval s as RowSet ptr, byref bytes as string, byref more as boolean ) as BoolResult
+    bytes = ""
+    if s->first <> nullptr then
+        dim as Chunk ptr k = s->first
+        s->first = k->nextChunk
+        if s->first = nullptr then s->last = nullptr
+        s->waiting -= 1
+        if k->size > 0 then
+            bytes = space( k->size )
+            dim as integer at = 0
+            do while at < k->size
+                dim as fs.FsResultI64 r = s->file.ReadAt( k->at + at, cast( ubyte ptr, strptr( bytes ) ) + at, k->size - at )
+                if r.IsOk( ) = false orelse r.Value( ) <= 0 then
+                    delete k
+                    return Refuse( SlFailure( SL_ERROR_AT_SERVER ) )
+                end if
+                at += r.Value( )
+            loop
+        else
+            c->inMemory -= len( k->bytes )
+            swap bytes, k->bytes
+        end if
+        delete k
+    elseif s->finished = false then
+        dim as BoolResult r = ReadRows( s, config.ChunkKB * 1000 )
+        if r.IsOk( ) = false then return r
+        bytes = s->writer.Bytes( )
+    elseif s->failure.Number( ) <> 0 then
+        return Refuse( s->failure )
+    end if
+    more = cbool( s->finished = false orelse s->first <> nullptr orelse s->failure.Number( ) <> 0 )
+    return Done( )
+end function

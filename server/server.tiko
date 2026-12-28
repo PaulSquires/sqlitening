@@ -1,0 +1,223 @@
+#module "server"
+#import "std/async"
+#import "std/aio"
+#import "std/net"
+#import "std/fs"
+#import "std/outcome"
+#import "sqlitening/slerror"
+using outcome
+using slerror
+'' server -- the SQLitening server, in the calling program
+''
+''     dim as server.Settings s
+''     s.DataFolder = "data"
+''     server.Run( s )?                        '' until server.Stop( ) is called on another thread
+''
+'' One server in a program at a time. Needs -mt.
+''
+'' HOW IT WORKS. A few event loops own the sockets, so an idle connection costs memory and no
+'' thread. Each connection has two tasks on its loop: one reads messages, the other carries them
+'' out one at a time. SQL and file work is a job on the thread pool, which the second task awaits.
+'' A job never waits for a lock: it ends with "busy", its task sleeps, and the job runs again.
+''
+''   server.tiko     settings, starting, accepting and stopping
+''   conn.tiko       a connection's two tasks, and the list of connections
+''   requests.tiko   what each message does
+''   sets.tiko       rows read ahead of the client
+''   locks.tiko      named locks
+''   access.tiko     which files a client may use
+
+public type FileRule
+    as string Name                              '' relative to DataFolder
+    '' As in 1.70, separated by commas: * any password, ! nobody, empty for none; one with a %
+    '' in it only reads.
+    as string Passwords
+end type
+
+public type Settings
+    as string Address = "127.0.0.1"
+    as int32 Port = 51235                       '' 0 lets the system choose: see Port( )
+    as string DataFolder = "data"               '' made when it is not there
+    as boolean Insecure                         '' allow an address of the network without TLS and accounts
+    as boolean CreateDatabases                  '' may clients make new ones
+    as int32 MaxConnections                     '' 0: no limit
+    as int32 IdleMinutes = 30                   '' -1: no limit
+    as int32 ChunkKB = 500                      '' rows sent at a time, in units of 1000 bytes
+    as int32 ReadAheadMB = 64                   '' rows kept in memory for one connection; more go to a file
+    as int32 Loops                              '' 0: chosen by the number of processors
+    as sub( byref text as const string ) Log    '' nullptr: no log. Called from any thread
+    as FileRule Files( any )
+end type
+
+public type BoolResult as Result( of boolean, SlFailure )
+
+function Done( byval v as boolean = true ) as BoolResult
+    return Ok( of boolean, SlFailure )( v )
+end function
+
+function Refuse( byval f as SlFailure ) as BoolResult
+    return Fail( of boolean, SlFailure )( f )
+end function
+
+const MAX_LOOPS = 64
+
+'' One event loop and its connections. Only its own thread touches firstConn.
+type LoopState
+    as async.EventLoop ptr lp
+    as Conn ptr firstConn
+end type
+
+dim shared as Settings config
+dim shared as string dataRoot                   '' DataFolder without links, ending with a separator
+dim shared as LoopState loops( 0 to MAX_LOOPS - 1 )
+dim shared as int32 loopCount
+dim shared as int32 state                       '' 0 not running, 1 starting, 2 running, 3 stopping
+dim shared as int32 listenPort
+dim shared as SlFailure startFailure
+
+sub LogLine( byref text as const string )
+    if config.Log <> nullptr then config.Log( text )
+end sub
+
+function StateNow( ) as int32
+    return __tko_atomic_load( @state, 2 )
+end function
+
+'' The port in use, once the server runs; else 0.
+public function Port( ) as int32
+    return iif( StateNow( ) = 2, listenPort, 0 )
+end function
+
+'' For a program that runs the server on a thread of its own: true once it takes connections,
+'' false when it did not start.
+public function WaitUntilReady( ) as boolean
+    for i as int32 = 1 to 1000
+        if StateNow( ) = 2 then return true
+        sleep 10, 1
+    next
+    return false
+end function
+
+'' From any thread. Run returns when every connection has ended.
+public sub Stop( )
+    dim as int32 running = 2
+    discard __tko_atomic_cas( @state, @running, 3, 0, 3, 1 )
+end sub
+
+'' On the loop the connection is for.
+sub Adopt( byval p as any ptr )
+    dim as Conn ptr c = p
+    dim as LoopState ptr ls = @loops( c->loopIndex )
+    c->nextConn = ls->firstConn
+    ls->firstConn = c
+    discard async.StartSub( Serve( c ) )
+end sub
+
+async sub AcceptAll( byval lis as aio.TcpListener )
+    dim as int32 turn = 0
+    do
+        dim as Conn ptr c = nullptr
+        scope
+            dim as aio.StreamResult r = await lis.Accept( )
+            if r.IsOk( ) then
+                c = new Conn
+                c->stream = r.Value( )
+            end if
+        end scope
+        if c = nullptr then
+            await async.Delay( 20 )             '' too many open files, usually
+            continue do
+        end if
+        discard c->stream.SetNoDelay( true )
+        dim as net.NetResultAddr a = c->stream.PeerAddress( )
+        if a.IsOk( ) then
+            c->address = a.Value( ).Ip.ToString( )
+            c->isLocal = a.Value( ).Ip.IsLoopback( )
+        end if
+        ConnRegister( c )
+        c->loopIndex = turn
+        turn = ( turn + 1 ) mod loopCount
+        async.Post( loops( c->loopIndex ).lp, @Adopt, c )
+    loop
+end sub
+
+async function LoopMain( byval index as int32 ) as int32
+    __tko_atomic_store( @loops( index ).lp, async.CurrentLoop( ), 2 )
+    dim as aio.TcpListener lis
+    dim as async.Task accepting
+    dim as boolean isAccepting = false
+    if index = 0 then
+        for i as int32 = 1 to loopCount - 1
+            do while __tko_atomic_load( @loops( i ).lp, 2 ) = nullptr
+                await async.Delay( 1 )
+            loop
+        next
+        dim as boolean started = false
+        dim as net.NetResultIp ip = net.ParseIp( config.Address )
+        if ip.IsOk( ) then
+            dim as net.NetResultBool b = lis.Bind( net.SocketAddress( ip.Value( ), config.Port ) )
+            started = b.IsOk( )
+            if b.IsOk( ) = false then startFailure = SlFailure( SL_CAN_NOT_CONNECT, b.Failure( ).Message( ) )
+        end if
+        if started then
+            listenPort = lis.LocalAddress( ).Value( ).Port
+            LogLine( "Listening on " & config.Address & ":" & listenPort & ", data in " & dataRoot )
+            __tko_atomic_store( @state, 2, 3 )
+            accepting = async.StartSub( AcceptAll( lis ) )
+            isAccepting = true
+        else
+            __tko_atomic_store( @state, 3, 3 )
+        end if
+    end if
+    '' Once a second the loop looks for connections that are idle for too long or hang.
+    dim as int32 tick = 0
+    do until StateNow( ) = 3
+        await async.Delay( 50 )
+        tick += 1
+        if tick mod 20 = 0 then Sweep( loops( index ).firstConn )
+    loop
+    if isAccepting then accepting.Cancel( )
+    '' A connection just accepted may still be on its way here, so go by the common list.
+    do
+        dim as Conn ptr c = loops( index ).firstConn
+        do while c <> nullptr
+            ConnDrop( c )
+            c = c->nextConn
+        loop
+        if ConnCount( ) = 0 then exit do
+        await async.Delay( 5 )
+    loop
+    return 0
+end function
+
+'' Runs the server until Stop( ).
+public function Run( byref s as const Settings ) as BoolResult
+    dim as int32 idle = 0
+    if __tko_atomic_cas( @state, @idle, 1, 0, 3, 1 ) = 0 then return Refuse( SlFailure( SL_MISC_ERROR, "The server is already running" ) )
+    defer __tko_atomic_store( @state, 0, 3 )
+    config = s
+    dim as net.NetResultIp ip = net.ParseIp( s.Address )
+    if ip.IsOk( ) = false then return Refuse( SlFailure( SL_CAN_NOT_CONNECT, "Not an IP address: " & s.Address ) )
+    if ip.Value( ).IsLoopback( ) = false then
+        if s.Insecure = false then
+            return Refuse( SlFailure( SL_ACCESS_DENIED, "An address of the network needs TLS and accounts, which this version does not have yet; insecure allows it without" ) )
+        end if
+        LogLine( "WARNING: insecure: everybody who can reach this address can use the server, and nothing is encrypted" )
+    end if
+    if fs.CreateDirAll( s.DataFolder ).IsOk( ) = false orelse fs.CanonicalPath( s.DataFolder ).IsOk( ) = false then
+        return Refuse( SlFailure( SL_FILE_OPEN_GET_PUT_ERROR, "Can not use the data folder " & s.DataFolder ) )
+    end if
+    dataRoot = fs.CanonicalPath( s.DataFolder ).Value( )
+    if right( dataRoot, 1 ) <> SEPARATOR then dataRoot &= SEPARATOR
+    loopCount = iif( s.Loops > 0, s.Loops, ( async.LoopCount( ) + 3 ) \ 4 )
+    if loopCount > MAX_LOOPS then loopCount = MAX_LOOPS
+    for i as int32 = 0 to MAX_LOOPS - 1
+        loops( i ).lp = nullptr
+        loops( i ).firstConn = nullptr
+    next
+    startFailure = SlFailure( 0 )
+    discard async.RunLoops( loopCount, @LoopMain )
+    if startFailure.Number( ) <> 0 then return Refuse( startFailure )
+    LogLine( "Stopped" )
+    return Done( )
+end function

@@ -1,0 +1,71 @@
+#module "wire"
+#import "std/testing"
+
+test "numbers and texts come back"
+    dim as Packer p
+    dim as int64 n( 0 to 8 ) = { 0, 1, -1, 63, -64, 64, 1000000, 9223372036854775807ll, -9223372036854775807ll - 1 }
+    for i as integer = 0 to 8 : p.Number( n( i ) ) : next
+    p.Text( "" ) : p.Text( "a" & chr( 0 ) & "b" )
+    dim as string body = p.Bytes( )
+    dim as Unpacker u
+    u.Load( body )
+    for i as integer = 0 to 8 : testing.ExpectEq( u.Number( ), n( i ) ) : next
+    testing.ExpectEq( u.Text( ), "" )
+    testing.ExpectFalse( u.IsWhole( ) )
+    testing.ExpectEq( u.Text( ), "a" & chr( 0 ) & "b" )
+    testing.Expect( u.IsWhole( ) )
+    testing.ExpectEq( u.Number( ), 0ll )
+    testing.ExpectFalse( u.IsWhole( ) )
+end test
+
+test "a text longer than the message is refused"
+    dim as Packer p
+    p.Number( 1000 )
+    dim as string body = p.Bytes( ) & "abc"
+    dim as Unpacker u
+    u.Load( body )
+    testing.ExpectEq( u.Text( ), "" )
+    testing.ExpectFalse( u.IsWhole( ) )
+end test
+
+test "messages are found again in pieces of any size"
+    dim as string big = string( 100000, "x" )
+    dim as string all = Frame( MSG_EXEC, 7, "one" ) & Frame( MSG_PING, 8, "" ) & Frame( MSG_DONE, 9, big, true )
+    testing.Expect( cbool( len( all ) < 2000 ) )
+    for size as integer = 1 to 40 step 13
+        dim as Splitter s
+        dim as Header h
+        dim as string body, seen
+        dim as integer total = 0
+        for at as integer = 0 to len( all ) - 1 step size
+            s.Add( @all[ at ], iif( len( all ) - at < size, len( all ) - at, size ) )
+            do while s.TakeMessage( h, body )
+                seen &= h.Kind & "/" & h.Id & " "
+                total += len( body )
+            loop
+        next
+        testing.ExpectEq( seen, "6/7 2/8 100/9 " )
+        testing.ExpectEq( total, 100003 )
+        testing.ExpectFalse( s.IsBad( ) )
+    next
+end test
+
+test "what is not a message, or too large, is refused"
+    dim as Header h
+    dim as string body, junk = "GET / HTTP/1.1" & chr( 13, 10, 13, 10 )
+    dim as Splitter a, b, c
+    a.Add( strptr( junk ), len( junk ) )
+    testing.ExpectFalse( a.TakeMessage( h, body ) )
+    testing.Expect( a.IsBad( ) )
+    b.MaxSize = 10
+    dim as string m = Frame( MSG_EXEC, 1, "12345678901" )
+    b.Add( strptr( m ), len( m ) )
+    testing.ExpectFalse( b.TakeMessage( h, body ) )
+    testing.Expect( b.IsBad( ) )
+    '' Small on the way, too large when uncompressed.
+    c.MaxSize = 5000
+    m = Frame( MSG_EXEC, 1, string( 100000, "x" ), true )
+    c.Add( strptr( m ), len( m ) )
+    testing.ExpectFalse( c.TakeMessage( h, body ) )
+    testing.Expect( c.IsBad( ) )
+end test

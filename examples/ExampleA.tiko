@@ -4,8 +4,9 @@ using sqlitening
 ''
 '' From the folder that holds tiko.toml:   tiko -O2 examples/ExampleA.tiko
 ''
-'' SQLitening 1.70's Example A does the same three times: remote, local and remote. This version
-'' has no remote mode yet, so it is local only.
+'' That reads a local database. To read through a server, start one that allows new databases
+''     sqlitening serve --create
+'' and give this program its address:       examples/ExampleA localhost
 
 const ROWS = 100000
 
@@ -18,6 +19,7 @@ function ReadAll( ) as integer
     return n
 end function
 
+if len( command( 1 ) ) > 0 then slConnect( command( 1 ) )
 slOpen( "ExampleA.db3", "C" )
 slExe( "Drop Table If Exists Parts" )
 slExe( "Create Table Parts (PartID Integer Primary Key, Description, Price)" )
@@ -30,5 +32,6 @@ for pass as integer = 1 to 3
     print "Pass "; str( pass ); ":  "; str( n ); " rows in "; str( cast( int32, ( timer - start ) * 1000 ) ); " ms"
 next
 
+slExe( "Drop Table Parts" )
 slClose( )
-kill "ExampleA.db3"
+if len( command( 1 ) ) = 0 then kill "ExampleA.db3"
