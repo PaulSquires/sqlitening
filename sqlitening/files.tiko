@@ -1,0 +1,88 @@
+#module "sqlitening"
+#import "std/outcome"
+#import "std/fs"
+#import "sqlitening/engine"
+#import "sqlitening/slerror"
+using outcome
+using slerror
+'' slGetFile, slPutFile, and the calls that need a server.
+''
+'' FILE NAMES may go on after the name. "name<BS>password<BS>position,length" is a part of the
+'' file; "name<BS>password<VT>section<BS>entry" is an entry of an INI file. The password counts
+'' only in remote mode.
+
+'' Reads a file, a part of one, or from an INI file: an entry's value, a section's entry names, or
+'' the section names, separated by slNUL.
+public function slGetFile( byref fileName as const string, byref fileData as string, byref mods as const string = "" ) as int32
+    dim byref as ThreadState s = Mine( )
+    ClearError( s )
+    dim as string what = "GetFile """ & fileName & """"
+    dim as string whole = Part( fileName, slVT, 1 ), nm = BareName( whole )
+    if fs.Exists( nm ) = false then return HandleNumber( s, SL_FILE_DOES_NOT_EXIST, what, mods )
+    dim as engine.StringResult r
+    if instr( fileName, slVT ) > 0 then
+        dim as string ini = Part( fileName, slVT, 2 )
+        r = engine.GetFile( nm )
+        if r.IsOk( ) then r = engine.IniGet( r.Value( ), Part( ini, slBS, 1 ), Part( ini, slBS, 2 ) )
+    else
+        dim as string where = Part( whole, slBS, 3 )
+        dim as int64 position = vallng( Part( where, ",", 1 ) ), length = vallng( Part( where, ",", 2 ) )
+        r = engine.GetFile( nm, iif( position = 0, 1ll, position ), iif( length = 0, -1ll, length ) )
+    end if
+    if r.IsOk( ) then
+        fileData = r.Value( )
+        return 0
+    end if
+    if r.Failure( ).Number( ) = SL_INVALID_KEY_OR_NOT_FOUND then fileData = ""
+    return Handle( s, r.Failure( ), what, mods )
+end function
+
+'' Writes a file. Without a position it replaces the whole file; position -1 adds to its end.
+'' In an INI file an empty value removes the entry, and an empty entry name the section.
+'' ModChars: C create the file when it is not there, T end the file after what is written,
+'' D delete the file when it is then empty.
+public function slPutFile( byref fileName as const string, byref fileData as const string, byref mods as const string = "" ) as int32
+    dim byref as ThreadState s = Mine( )
+    ClearError( s )
+    dim as string what = "PutFile """ & fileName & """"
+    dim as string whole = Part( fileName, slVT, 1 ), nm = BareName( whole )
+    if instr( lcase( nm ), ":lognote:" ) > 0 then return 0          '' for the server's log
+    if Has( mods, "C" ) = false andalso fs.Exists( nm ) = false then return HandleNumber( s, SL_FILE_DOES_NOT_EXIST, what, mods )
+    dim as engine.BoolResult r
+    if instr( fileName, slVT ) > 0 then
+        dim as string ini = Part( fileName, slVT, 2 ), text
+        if len( Part( ini, slBS, 1 ) ) = 0 then return HandleNumber( s, SL_INVALID_KEY_OR_NOT_FOUND, what, mods )
+        if fs.Exists( nm ) then
+            dim as engine.StringResult g = engine.GetFile( nm )
+            if g.IsOk( ) = false then return Handle( s, g.Failure( ), what, mods )
+            text = g.Value( )
+        end if
+        r = engine.PutFile( nm, engine.IniPut( text, Part( ini, slBS, 1 ), Part( ini, slBS, 2 ), fileData ) )
+    else
+        r = engine.PutFile( nm, fileData, vallng( Part( whole, slBS, 3 ) ), Has( mods, "T" ) )
+        if r.IsOk( ) andalso Has( mods, "D" ) andalso len( engine.GetFile( nm, 1, 1 ).ValueOr( "?" ) ) = 0 then
+            if fs.RemoveFile( nm ).IsOk( ) = false then return HandleNumber( s, SL_FILE_OPEN_GET_PUT_ERROR, what, mods )
+        end if
+    end if
+    if r.IsOk( ) then return 0
+    return Handle( s, r.Failure( ), what, mods )
+end function
+
+'' Named locks are the server's: in local mode this only does the select, if there is one.
+public function slSetRelNamedLocks( byref lockNames as const string, byref mods as const string = "", byref statement as const string = "", _
+                                    byval setNumber as int32 = 0, byref selMods as const string = "" ) as int32
+    if len( statement ) > 0 then return slSel( statement, setNumber, selMods )
+    return 0
+end function
+
+'' Not in this version yet: always SQLitening_InvalidStringOrRequest.
+public function slRunProc( byref procName as const string, byref parm1 as int32, byref parm2 as int32, byref parm3 as string, _
+                           byref parm4 as string, byref mods as const string = "" ) as int32
+    return HandleNumber( Mine( ), SL_INVALID_STRING_OR_REQUEST, "RunProc " & procName, mods )
+end function
+
+'' Ends another connection to the server: always SQLitening_CanNotConnect in local mode.
+public function slKill( byval connectionNumber as int32 ) as int32
+    KeepError( Mine( ), SlFailure( SL_CAN_NOT_CONNECT ) )
+    return SL_CAN_NOT_CONNECT
+end function

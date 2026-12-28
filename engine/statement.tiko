@@ -17,6 +17,7 @@ const MAX_CACHED_SQL = 10000            '' bytes: longer ones are seldom repeate
 type Prepared
     as string sql
     as sqlite3_stmt ptr h
+    as boolean keep                     '' false for one that may change names or columns itself
     as int64 used                       '' the cache's clock when it was given back
 end type
 
@@ -86,6 +87,8 @@ public type Statement nomove
     declare destructor( )
     declare sub Close( )
     declare const function IsOpen( ) as boolean
+    declare const function IsEmpty( ) as boolean                        '' the SQL held no statement
+    declare const function Handle( ) as any ptr                         '' SQLite's own
 
     '' True when there is a row to read, false after the last one.
     declare function NextRow( ) as BoolResult
@@ -134,6 +137,10 @@ end function
 
 function Statement.Prepare_( byval conn as any ptr, byref sql as const string ) as BoolResult
     dim as Connection ptr c = conn
+    if c->guard.schemaChanged then
+        CacheClear( c->cache )
+        c->guard.schemaChanged = false
+    end if
     dim as Prepared ptr p = CacheTake( c->cache, sql )
     if p = nullptr then
         dim as sqlite3_stmt ptr h = nullptr
@@ -145,6 +152,7 @@ function Statement.Prepare_( byval conn as any ptr, byref sql as const string ) 
         p = new Prepared
         p->sql = sql
         p->h = h
+        p->keep = cbool( c->guard.schemaChanged = false )
     end if
     c->users += 1
     this.m_conn = c
@@ -159,7 +167,12 @@ sub Statement.Close( )
         PreparedFree( this.m_p )                '' the database has been closed
     else
         this.Reset( )
-        CacheGive( this.m_conn->cache, this.m_p )
+        if this.m_p->keep then
+            CacheGive( this.m_conn->cache, this.m_p )
+        else
+            this.m_conn->guard.schemaChanged = true          '' it may have run after the cache was last cleared
+            PreparedFree( this.m_p )
+        end if
     end if
     ConnRelease( this.m_conn )
     this.m_conn = nullptr
@@ -169,6 +182,15 @@ end sub
 
 const function Statement.IsOpen( ) as boolean
     return cbool( this.m_p <> nullptr )
+end function
+
+const function Statement.IsEmpty( ) as boolean
+    return cbool( this.m_p = nullptr orelse this.m_p->h = nullptr )
+end function
+
+const function Statement.Handle( ) as any ptr
+    if this.m_p = nullptr then return nullptr
+    return this.m_p->h
 end function
 
 function Statement.NextRow( ) as BoolResult
@@ -198,19 +220,18 @@ function Statement.Bind( byref dats as const string, byref at as integer, byval 
     dim as sub cdecl( byval p as any ptr ) copyIt = cast( any ptr, -1 )       '' SQLITE_TRANSIENT
     dim as int32 n = 0
     do while at < len( dats ) andalso ( count = 0 orelse n < count )
-        dim as Result( of codec.BindValue, SlFailure ) g = codec.NextBindDat( dats, at )
-        if g.IsOk( ) = false then return Fail( of boolean, SlFailure )( g.Failure( ) )
-        dim as codec.BindValue v = g.Value( )
+        dim as codec.BindValue v
+        if codec.NextBindDat( dats, at, v ) = false then return Refuse( SL_INVALID_STRING_OR_REQUEST )
         n += 1
         dim as int32 rc
-        dim as int32 cb = len( v.Dat )
-        '' An empty value must not become null, as it would with a null pointer.
-        dim as const zstring ptr p = iif( cb = 0, cast( const zstring ptr, @"" ), cast( const zstring ptr, strptr( v.Dat ) ) )
+        dim as int32 cb = v.Size
+        '' Never a null pointer, which would make an empty value null: a zero byte ends every string.
+        dim as const zstring ptr p = strptr( dats ) + v.First
         select case v.Kind
         case codec.BIND_TEXT    : rc = sqlite3_bind_text( this.m_p->h, n, p, cb, copyIt )
-        case codec.BIND_INT32   : rc = sqlite3_bind_int( this.m_p->h, n, clng( val( v.Dat ) ) )
-        case codec.BIND_INT64   : rc = sqlite3_bind_int64( this.m_p->h, n, WholeNumber( v.Dat ) )
-        case codec.BIND_FLOAT64 : rc = sqlite3_bind_double( this.m_p->h, n, val( v.Dat ) )
+        case codec.BIND_INT32   : rc = sqlite3_bind_int( this.m_p->h, n, clng( val( mid( dats, v.First + 1, cb ) ) ) )
+        case codec.BIND_INT64   : rc = sqlite3_bind_int64( this.m_p->h, n, WholeNumber( mid( dats, v.First + 1, cb ) ) )
+        case codec.BIND_FLOAT64 : rc = sqlite3_bind_double( this.m_p->h, n, val( mid( dats, v.First + 1, cb ) ) )
         case codec.BIND_NULL    : rc = sqlite3_bind_null( this.m_p->h, n )
         case else               : rc = sqlite3_bind_blob( this.m_p->h, n, p, cb, copyIt )
         end select

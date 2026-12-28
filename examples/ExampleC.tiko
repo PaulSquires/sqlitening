@@ -1,0 +1,297 @@
+#import "sqlitening/sqlitening"
+using sqlitening
+'' An orders database: most of what a complete application does.
+''
+''    1. Create a database with four tables: Customers, Parts, Orders, LineItems
+''    2. Insert customers, parts and orders
+''    3. Query, with and without joins, with and without bound values
+''    4. Update
+''    5. Move old orders to an attached archive database
+''    6. Compress and encrypt fields
+''    7. Query into an array and into a string
+''    8. Copy the databases as a backup
+''
+'' From the folder that holds tiko.toml:   tiko examples/ExampleC.tiko
+
+'' Constants are a good way to keep track of set numbers.
+const snCustomers = 1
+const snParts = 2
+const snOrders = 3
+const snLineItems = 4
+const snJoin = 5
+
+'' ---------------------------------------------------------------- 1. create
+
+sub CreateMainDatabase( )
+    slExe( "Begin" )
+    '' One slExe can run several statements.
+    slExe( "Drop Table If Exists Customers; Drop Table If Exists Parts;" _
+         & "Drop Table If Exists Orders; Drop Table If Exists LineItems" )
+    '' Autoincrement: a new customer never gets the number of a deleted one. Name and City have no
+    '' type, because in SQLite the type belongs to each value and not to the column.
+    slExe( "Create Table Customers (CustomerID Integer Primary Key Autoincrement, Name, City)" )
+    slExe( "Create Table Parts (PartID Integer Primary Key Autoincrement, Description, Price)" )
+    slExe( "Create Table Orders (OrderID Integer Primary Key Autoincrement, CustomerID, Date)" )
+    slExe( "Create Table LineItems (OrderID, PartID, Quantity, ExtendedPrice, Unique(OrderID, PartID))" )
+    slExe( "End" )
+end sub
+
+'' ---------------------------------------------------------------- 2. insert
+
+sub InsertCustomers( )
+    dim as ustring list( 0 to 5, 0 to 1 ) = { { "Goodwill Supply", "Englewood" }, { "Tractor Industries", "New York" }, _
+        { "Power To Go", "Portland" }, { "Jackson Holes", "Boise" }, { "ABC Stuff", "Little Rock" }, { "Last Stop Station", "Ghost Town" } }
+    slExe( "Begin" )
+    for i as integer = 0 to ubound( list )
+        '' slBuildInsertOrUpdate makes the SQL and takes care of the quotes. CustomerID is not
+        '' among the columns, so SQLite gives it a number.
+        slExe( slBuildInsertOrUpdate( "Customers", list( i, 0 ) & slNUL & list( i, 1 ), "Name,City" ) )
+    next
+    slExe( "End" )
+end sub
+
+sub InsertParts( )
+    dim as ustring list( 0 to 4, 0 to 1 ) = { { "Truck Tire", "387.50" }, { "Rear Bumper", "259.23" }, { "AM/FM Radio", "123.45" }, _
+        { "Muffler", "83.68" }, { "Seat Covers", "55.98" } }
+    slExe( "Begin" )
+    for i as integer = 0 to ubound( list )
+        '' Without column names there must be a value for every column. Null gives a new PartID.
+        slExe( slBuildInsertOrUpdate( "Parts", "Null" & slNUL & list( i, 0 ) & slNUL & list( i, 1 ) ) )
+    next
+    slExe( "End" )
+end sub
+
+'' Adds an order and gives its number, or 0 when there is no such customer.
+function AddOrder( byval customer as int32, byref day_ as const ustring ) as int64
+    '' Only whether there is a row matters, so the ModChar C closes the set at once.
+    slSel( "Select 1 from Customers where CustomerID = " & customer, snCustomers )
+    if slGetRow( snCustomers, "C" ) = 0 then
+        print "Invalid customer "; str( customer ); ". The order is not added."
+        return 0
+    end if
+    slExe( slBuildInsertOrUpdate( "Orders", day_ & slNUL & customer, "Date, CustomerID" ) )
+    return slGetInsertID( )
+end function
+
+sub AddLine( byval order_ as int64, byval part as int32, byval quantity as int32 )
+    slSel( "Select Price from Parts where PartID = " & part, snParts )
+    if slGetRow( snParts ) = 0 then
+        print "Invalid part "; str( part ); ". The line is not added."
+        exit sub
+    end if
+    '' A value that ends with slVT goes in without quotes: here a calculation.
+    dim as ustring values = part & slNUL & order_ & slNUL & quantity & slNUL & slFN( "Price", snParts ) & " * " & quantity & slVT
+    '' A set is open until slGetRow finds no more rows or slCloseSet closes it.
+    slCloseSet( snParts )
+    '' E returns errors instead of ending the program: a part may be on an order only once.
+    dim as int32 rc = slExe( slBuildInsertOrUpdate( "LineItems", values, "PartID, OrderID, Quantity, ExtendedPrice" ), "E" )
+    if rc = SQLite_Dups then
+        print "Part "; str( part ); " is already on order "; str( order_ ); "."
+    elseif rc <> SQLite_OK then
+        print slGetError( )
+        end 8
+    end if
+end sub
+
+sub CreateOrders( )
+    '' Customer, date, and three times a part and its quantity.
+    dim as ustring days( 0 to 6 ) = { "2008-01-01", "2008-02-02", "2008-03-03", "2008-04-04", "2008-05-05", "2008-06-06", "2008-07-07" }
+    dim as int32 list( 0 to 6, 0 to 6 ) = { { 1, 1, 10, 3, 5, 2, 15 }, { 2, 5, 10, 3, 5, 1, 15 }, { 3, 3, 10, 1, 5, 2, 15 }, _
+        { 3, 1, 10, 3, 5, 2, 15 }, { 4, 4, 10, 3, 5, 2, 15 }, { 4, 4, 10, 3, 5, 2, 15 }, { 5, 5, 10, 3, 5, 2, 15 } }
+    slExe( "Begin" )
+    for i as integer = 0 to ubound( list )
+        dim as int64 n = AddOrder( list( i, 0 ), days( i ) )
+        for k as integer = 1 to 5 step 2
+            AddLine( n, list( i, k ), list( i, k + 1 ) )
+        next
+    next
+    '' These three are refused.
+    discard AddOrder( 99, "2008-08-08" )
+    AddLine( 1, 99, 1 )
+    AddLine( 1, 1, 1 )
+    slExe( "End" )
+end sub
+
+'' ---------------------------------------------------------------- 3. query
+
+'' Four sets are open at the same time, one inside the other.
+sub ShowOrdersWithoutJoin( )
+    print : print "Parts on order, without a join, with bound values"
+    slSel( "Select CustomerID, Name from Customers", snCustomers )
+    do while slGetRow( snCustomers )
+        print "  "; slFN( "Name", snCustomers )
+        slSelBind( "Select OrderID, Date from Orders where CustomerID = ?", slBuildBindDat( slFN( "CustomerID", snCustomers ), "i" ), snOrders )
+        do while slGetRow( snOrders )
+            slSelBind( "Select PartID, Quantity from LineItems where OrderID = ?", slBuildBindDat( slFN( "OrderID", snOrders ), "i" ), snLineItems )
+            do while slGetRow( snLineItems )
+                slSelBind( "Select Description from Parts where PartID = ?", slBuildBindDat( slFN( "PartID", snLineItems ), "i" ), snParts )
+                if slGetRow( snParts ) then
+                    print "     Order "; slFN( "OrderID", snOrders ); "  "; slFN( "Date", snOrders ); "  "; slFN( "Description", snParts ); _
+                        "  Quantity "; slFN( "Quantity", snLineItems )
+                    slCloseSet( snParts )               '' only one row was read, so it is still open
+                end if
+            loop
+        loop
+    loop
+end sub
+
+'' One set does the same, sorted. On a server this is much faster: one request, not dozens.
+sub ShowOrdersWithJoin( )
+    print : print "Parts on order, with a join"
+    dim as ustring prior
+    slSel( "Select Customers.CustomerID as Customer, Name, Orders.OrderID, Description, Quantity from Customers " _
+         & "Left Join Orders On Customers.CustomerID = Orders.CustomerID " _
+         & "Left Join LineItems On Orders.OrderID = LineItems.OrderID " _
+         & "Left Join Parts On LineItems.PartID = Parts.PartID " _
+         & "Order By Customer, Orders.OrderID, Description", snJoin )
+    do while slGetRow( snJoin )
+        if prior <> slFN( "Customer", snJoin ) then
+            prior = slFN( "Customer", snJoin )
+            print "  "; slFN( "Name", snJoin )
+        end if
+        '' Null for a customer without orders, because of the left join.
+        if slIsFieldNull( 3, snJoin ) = 0 then
+            print "     Order "; slFN( "OrderID", snJoin ); "  "; slFN( "Description", snJoin ); "  Quantity "; slFN( "Quantity", snJoin )
+        end if
+    loop
+    '' 1 integer, 2 floating point, 3 text, 4 blob, 5 null; a digit for each field.
+    print "  Types of the fields in Parts: "; slGetFieldDataTypes( "Select * from Parts" )
+end sub
+
+'' ---------------------------------------------------------------- 4. update
+
+sub UpdateOrders( )
+    '' C makes it an error when no row was changed.
+    slExe( "Insert into Parts (Description, Price) values ('Free Product', 0)", "C" )
+    dim as int64 freePart = slGetInsertID( )
+    '' A named lock keeps other users of a server out; in local mode it does nothing.
+    slSetRelNamedLocks( "+UpdateOrders" )
+    slSel( "Select Min(OrderID) as OrderID from Orders Group By CustomerID", snOrders )
+    do while slGetRow( snOrders )
+        slExe( slBuildInsertOrUpdate( "LineItems", slFN( "OrderID", snOrders ) & slNUL & freePart & slNUL & "1" & slNUL & "0" ) )
+    loop
+    slSetRelNamedLocks( "", "R" )
+    '' Without a set number it is set 0.
+    slSel( "Select Price from Parts where PartID = 4" )
+    if slGetRow( ) then
+        dim as ustring price = slFN( "Price" )
+        slCloseSet( )
+        slExe( "Update LineItems Set ExtendedPrice = ExtendedPrice - " & price & " where PartID = 4" )
+        print : print "The price of "; str( slGetChangeCount( ) ); " lines went down by "; price
+    end if
+end sub
+
+'' ---------------------------------------------------------------- 5. archive
+
+sub MoveOldOrders( )
+    '' Puts the open database aside while another one is made.
+    slPushDatabase( )
+    slOpen( "ExampleC_Archive.Sld", "C" )
+    slExe( "Begin" )
+    slExe( "Drop Table If Exists Orders; Drop Table If Exists LineItems" )
+    slExe( "Create Table Orders (OrderID Integer Primary Key, CustomerID, Date)" )
+    slExe( "Create Table LineItems (OrderID, PartID, Quantity, ExtendedPrice, Unique(OrderID, PartID))" )
+    slExe( "End" )
+    slClose( )
+    slPopDatabase( )
+    slAttach( "ExampleC_Archive.Sld", "Archive" )
+
+    slExe( "Begin;" _
+         & "Insert into Archive.Orders Select * from Orders where OrderID in (1, 3, 5);" _
+         & "Insert into Archive.LineItems Select * from LineItems where OrderID in (1, 3, 5);" _
+         & "Delete from LineItems where OrderID in (1, 3, 5);" _
+         & "Delete from Orders where OrderID in (1, 3, 5);" _
+         & "End" )
+    print : print "Orders: "; slSelStr( "Select Count(*) from Main.Orders" ); ", in the archive: "; slSelStr( "Select Count(*) from Archive.Orders" )
+end sub
+
+'' ---------------------------------------------------------------- 6. compress and encrypt
+
+'' Writes a memo with ModChars, and reads it back with others.
+sub TryMemo( byref what as const ustring, byref memo as const ustring, byref writeMods as const ustring, byref readMods as const ustring )
+    for customer as integer = 1 to 5 step 2
+        slExeBind( "Update Customers Set Memo = ? where CustomerID = " & customer, slBuildBindDat( memo, writeMods ) )
+    next
+    slSel( "Select Memo from Customers where CustomerID = 1", snCustomers )
+    if slGetRow( snCustomers ) then
+        print "  "; what; ": "; str( len( slFN( "Memo", snCustomers ) ) ); " bytes, read back "; _
+            iif( slFNX( "Memo", readMods, snCustomers ) = memo, "the same", "DIFFERENT" )
+        slCloseSet( snCustomers )
+    end if
+end sub
+
+sub CompressAndEncrypt( )
+    dim as ustring memo = "This is a sample memo."
+    for i as integer = 1 to 500
+        memo &= " Now is the time for all good people to come to the aid of their country."
+    next
+    slExe( "Alter Table Customers Add Memo" )
+    slSetProcessMods( "KJustForTesting12" )             '' the key: 16, 24 or 32 characters
+    print : print "A memo of "; str( len( memo ) ); " bytes"
+    TryMemo( "Encrypted               ", memo, "TN", "D" )
+    TryMemo( "Encrypted the new way   ", memo, "TA", "D" )
+    TryMemo( "Compressed and encrypted", memo, "TCN", "DU" )
+    TryMemo( "Compressed              ", memo, "TC", "U" )
+end sub
+
+'' ---------------------------------------------------------------- 7. arrays and strings
+
+function MemoStart( byref memo as const ustring ) as ustring
+    if memo = slNUL then return "(null)"
+    return left( memo, 22 )
+end function
+
+sub QueryArray( )
+    '' Declared without dimensions: slSelAry makes it (columns, rows), with the names in row 0.
+    '' N4U4: in column 4 give a null as slNUL, and uncompress.
+    dim as string a( )
+    slSelAry( "Select * from Customers", a( ), "N4U4" )
+    print : print "From an array, last row first, then the names"
+    for row as integer = ubound( a, 2 ) to 0 step -1
+        print "  "; a( 1, row ), a( 2, row ), a( 3, row ), MemoStart( a( 4, row ) )
+    next
+end sub
+
+sub QueryString( )
+    '' Fields are separated by slBS and rows by slVT; C puts the names first.
+    dim as ustring all = slSelStr( "Select CustomerID, Name, City from Customers", "C" )
+    print : print "From a string"
+    dim as integer at = 1
+    do while at <= len( all )
+        dim as integer stop_ = instr( at, all, slVT )
+        if stop_ = 0 then stop_ = len( all ) + 1
+        dim as ustring row = mid( all, at, stop_ - at )
+        print "  ";
+        for i as integer = 1 to len( row )
+            if mid( row, i, 1 ) = slBS then print " | "; else print mid( row, i, 1 );
+        next
+        print
+        at = stop_ + 1
+    loop
+end sub
+
+'' ---------------------------------------------------------------- all of it
+
+slOpen( "ExampleC_Main.Sld", "C" )
+CreateMainDatabase( )
+InsertCustomers( )
+InsertParts( )
+CreateOrders( )
+ShowOrdersWithoutJoin( )
+UpdateOrders( )
+ShowOrdersWithJoin( )
+MoveOldOrders( )
+CompressAndEncrypt( )
+QueryArray( )
+QueryString( )
+
+'' 8. The copy is good even when other programs are using the database.
+slCopyDatabase( "ExampleC_Main.Bak" )
+slCopyDatabase( "ExampleC_Archive.Bak", "", "Archive" )
+print : print "Copied both databases"
+slClose( )
+
+kill "ExampleC_Main.Sld"
+kill "ExampleC_Archive.Sld"
+kill "ExampleC_Main.Bak"
+kill "ExampleC_Archive.Bak"

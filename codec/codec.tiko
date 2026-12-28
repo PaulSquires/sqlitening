@@ -199,28 +199,38 @@ end enum
 
 '' The length of the data plus one, the kind's letter, the data. Numbers are passed as text.
 public function BindDat( byref dat as const string, byval kind as BindKind ) as string
-    return PackU32( len( dat ) + 1 ) & chr( kind ) & dat
+    '' One string of the right size, not three joined: this runs for every value of every row.
+    dim as uint32 size = len( dat ) + 1
+    dim as string r = space( size + 4 )
+    r[ 0 ] = size and 255
+    r[ 1 ] = ( size shr 8 ) and 255
+    r[ 2 ] = ( size shr 16 ) and 255
+    r[ 3 ] = size shr 24
+    r[ 4 ] = kind
+    if size > 1 then fb_memcopy( r[ 5 ], dat[ 0 ], size - 1 )
+    return r
 end function
 
 public type BindValue
     as BindKind Kind
-    as string Dat
+    as integer First                    '' where the data starts, counting from 0
+    as integer Size                     '' in bytes
 end type
 
-'' The BindDat that starts at byte position 'at', counting from 0; moves 'at' past it. Check
-'' that at < len( dats ) first.
-public function NextBindDat( byref dats as const string, byref at as integer ) as Result( of BindValue, SlFailure )
-    dim as BindValue v
-    if at < 0 orelse at + 5 > len( dats ) then return Fail( of BindValue, SlFailure )( SlFailure( SL_INVALID_STRING_OR_REQUEST ) )
+'' Reads the BindDat that starts at byte position 'at', counting from 0, and moves 'at' past it.
+'' False when it is damaged or there is none. No Result here: this runs for every value of every row.
+public function NextBindDat( byref dats as const string, byref at as integer, byref v as BindValue ) as boolean
+    if at < 0 orelse at + 5 > len( dats ) then return false
     dim as int64 size = UnpackU32( dats, at )
-    if size < 1 orelse at + 4 + size > len( dats ) then return Fail( of BindValue, SlFailure )( SlFailure( SL_INVALID_STRING_OR_REQUEST ) )
+    if size < 1 orelse at + 4 + size > len( dats ) then return false
     select case dats[ at + 4 ]
     case BIND_BLOB, BIND_TEXT, BIND_INT32, BIND_INT64, BIND_FLOAT64, BIND_NULL
         v.Kind = cast( BindKind, dats[ at + 4 ] )
     case else
-        return Fail( of BindValue, SlFailure )( SlFailure( SL_INVALID_STRING_OR_REQUEST ) )
+        return false
     end select
-    v.Dat = mid( dats, at + 6, size - 1 )
+    v.First = at + 5
+    v.Size = size - 1
     at += 4 + size
-    return Ok( of BindValue, SlFailure )( v )
+    return true
 end function

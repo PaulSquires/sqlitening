@@ -1,0 +1,34 @@
+#import "sqlitening/sqlitening"
+using sqlitening
+'' How fast is it to read a table?
+''
+'' From the folder that holds tiko.toml:   tiko -O2 examples/ExampleA.tiko
+''
+'' SQLitening 1.70's Example A does the same three times: remote, local and remote. This version
+'' has no remote mode yet, so it is local only.
+
+const ROWS = 100000
+
+function ReadAll( ) as integer
+    dim as integer n = 0
+    slSel( "Select * from Parts" )
+    do while slGetRow( )
+        n += 1
+    loop
+    return n
+end function
+
+slOpen( "ExampleA.db3", "C" )
+slExe( "Drop Table If Exists Parts" )
+slExe( "Create Table Parts (PartID Integer Primary Key, Description, Price)" )
+slExe( "With Recursive N(I) as (Select 1 Union All Select I + 1 from N where I < " & ROWS & ") " _
+     & "Insert into Parts Select I, 'Part number ' || I, I * 0.25 from N" )
+
+for pass as integer = 1 to 3
+    dim as float64 start = timer
+    dim as integer n = ReadAll( )
+    print "Pass "; str( pass ); ":  "; str( n ); " rows in "; str( cast( int32, ( timer - start ) * 1000 ) ); " ms"
+next
+
+slClose( )
+kill "ExampleA.db3"

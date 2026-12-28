@@ -1,0 +1,133 @@
+#module "sqlitening"
+#import "std/outcome"
+#import "sqlitening/engine"
+#import "sqlitening/slerror"
+using outcome
+using slerror
+'' What is in the database.
+
+'' "T", "Archive.T", "[my table]": each part in quotes, so that nothing but a name gets into the SQL.
+function QuotedTable( byref nm as const string ) as string
+    dim as string t = trim( nm ), r, piece
+    dim as string closing                       '' inside quotes: what ends them
+    for i as integer = 1 to len( t )
+        dim as string c = mid( t, i, 1 )
+        if len( closing ) > 0 then
+            if c = closing then closing = ""
+        elseif instr( "[""'`", c ) > 0 then
+            closing = iif( c = "[", "]", c )
+        elseif c = "." then
+            r &= engine.QuoteName( PlainName( piece ) ) & "."
+            piece = ""
+            continue for
+        end if
+        piece &= c
+    next
+    return r & engine.QuoteName( PlainName( piece ) )
+end function
+
+'' Runs a statement and gives the fields of each row separated by 'between', the rows by slNUL.
+'' A failure is only kept, never shown.
+function RowsOf( byref s as ThreadState, byref sql as const string, byval firstColumn as int32, byval lastColumn as int32 ) as string
+    dim as engine.Database ptr db = Current( s )
+    if db = nullptr then return ""
+    dim as engine.Statement st
+    dim as engine.BoolResult r = db->Prepare( st, sql )
+    dim as string list
+    dim as boolean some = false
+    do
+        if r.IsOk( ) then r = st.NextRow( )
+        if r.IsOk( ) = false then
+            KeepError( s, r.Failure( ) )
+            return ""
+        end if
+        if r.Value( ) = false then return list
+        if some then list &= slNUL
+        some = true
+        for c as int32 = firstColumn to lastColumn
+            if c > firstColumn then list &= "|"
+            list &= st.Text( c )
+        next
+    loop
+end function
+
+'' The names, separated by slNUL.
+public function slGetTableNames( byref dbName as const string = "" ) as string
+    dim as string nm = PlainName( dbName )
+    dim as string master = "Sqlite_Master"
+    if ucase( nm ) = "TEMP" then
+        master = "Sqlite_Temp_Master"
+    elseif len( nm ) > 0 then
+        master = engine.QuoteName( nm ) & ".Sqlite_Master"
+    end if
+    return RowsOf( Mine( ), "Select Name from " & master & " where Type='table' order by name", 0, 0 )
+end function
+
+public function slGetTableColumnNames( byref tableName as const string ) as string
+    dim byref as ThreadState s = Mine( )
+    dim as engine.Database ptr db = Current( s )
+    if db = nullptr then return ""
+    dim as RowSet r
+    dim as engine.BoolResult p = db->Prepare( r.st, "Select * from " & QuotedTable( tableName ) & " Where 1=0" )
+    if p.IsOk( ) = false then
+        KeepError( s, p.Failure( ) )
+        return ""
+    end if
+    discard TakeNames( r, true )
+    return r.names
+end function
+
+public function slIsTableNameValid( byref tableName as const string, byref dbName as const string = "" ) as int32
+    dim as string nm = tableName
+    if len( dbName ) > 0 then nm = engine.QuoteName( PlainName( dbName ) ) & "." & nm
+    return iif( len( slGetTableColumnNames( nm ) ) > 0, -1, 0 )
+end function
+
+public function slIsDatabaseNameValid( byref dbName as const string = "" ) as int32
+    if len( slGetTableNames( dbName ) ) = 0 andalso slGetErrorNumber( ) <> 0 then return 0
+    return -1
+end function
+
+'' "main|C:\data\a.db3", and one for each attached database, separated by slNUL.
+public function slGetDatabaseAndFileNames( ) as string
+    dim byref as ThreadState s = Mine( )
+    if s.cur = nullptr then return ""
+    return RowsOf( s, "Pragma database_list", 1, 2 )
+end function
+
+'' For each row a digit for each field, rows separated by commas: 1 integer, 2 floating point,
+'' 3 text, 4 blob, 5 null.
+public function slGetFieldDataTypes( byref statement as const string ) as string
+    dim byref as ThreadState s = Mine( )
+    dim as engine.Database ptr db = Current( s )
+    if db = nullptr then return ""
+    dim as engine.Statement st
+    dim as engine.BoolResult r = db->Prepare( st, statement )
+    dim as string list
+    do
+        if r.IsOk( ) then r = st.NextRow( )
+        if r.IsOk( ) = false then
+            KeepError( s, r.Failure( ) )
+            return ""
+        end if
+        if r.Value( ) = false then return list
+        if len( list ) > 0 then list &= ","
+        for c as int32 = 0 to st.ColumnCount( ) - 1
+            list &= str( cast( int32, st.Kind( c ) ) )
+        next
+    loop
+end function
+
+'' 3: flags: remote, connected, returning errors, showing them, asking, not retrying, ready.
+'' 6: version of these calls, slVT, version of SQLite. The others are for a server; "" locally.
+public function slGetStatus( byval request as int32 ) as string
+    dim byref as ThreadState s = Mine( )
+    select case request
+    case 3
+        return "0,0," & iif( returnErrors, "1", "0" ) & "," & iif( showErrors, "1", "0" ) & "," & iif( askErrors, "1", "0" ) & "," _
+            & iif( s.noRetry, "1", "0" ) & ",1"
+    case 6
+        return "1.70" & slVT & engine.SqliteVersion( )              '' the calls are those of 1.70
+    end select
+    return ""
+end function

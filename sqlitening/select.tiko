@@ -1,0 +1,566 @@
+#module "sqlitening"
+#import "std/outcome"
+#import "sqlitening/engine"
+#import "sqlitening/codec"
+#import "sqlitening/slerror"
+using outcome
+using slerror
+'' Running SQL, sets and rows.
+
+'' ModChars: C fail with SQLitening_NochangedRows when no row changed, R release named locks.
+public function slExe( byref statement as const string, byref mods as const string = "" ) as int32
+    dim byref as ThreadState s = Mine( )
+    dim as engine.Database ptr db = Current( s )
+    if db = nullptr then return HandleNumber( s, SL_NO_OPEN_DATABASE, "Exe " & statement, mods )
+    do
+        dim as engine.BoolResult r = db->Exec( statement )
+        if r.IsOk( ) then exit do
+        if Retry( s, r.Failure( ), "Exe " & statement ) = false then return Handle( s, r.Failure( ), "Exe " & statement, mods )
+    loop
+    if Has( mods, "C" ) andalso db->Changes( ) = 0 then return HandleNumber( s, SL_NO_CHANGED_ROWS, "Exe " & statement, mods )
+    return 0
+end function
+
+'' ModChars: Vn run the statement for every n BindDats, R release named locks.
+public function slExeBind( byref statement as const string, byref bindDats as const string, byref mods as const string = "" ) as int32
+    dim byref as ThreadState s = Mine( )
+    dim as string what = "ExeBind " & statement
+    dim as engine.Database ptr db = Current( s )
+    if db = nullptr then return HandleNumber( s, SL_NO_OPEN_DATABASE, what, mods )
+    if len( bindDats ) = 0 then return HandleNumber( s, SL_INVALID_STRING_OR_REQUEST, what, mods )
+    dim as integer at = 0
+    do
+        dim as engine.BoolResult r = db->ExecBind( statement, bindDats, ModNumber( mods, "V", 0 ), @at )
+        if r.IsOk( ) then exit do
+        '' Going on from 'at' does not repeat the rows that are in.
+        if Retry( s, r.Failure( ), what ) = false then return Handle( s, r.Failure( ), what, mods )
+    loop
+    return 0
+end function
+
+'' -------------------------------------------------------------- sets
+
+public sub slCloseSet( byval setNumber as int32 = 0 )
+    dim byref as ThreadState s = Mine( )
+    dim as RowSet ptr r = FindSet( s, setNumber )
+    if r = nullptr then
+        KeepError( s, SlFailure( SL_INVALID_SET_NUMBER ) )
+        exit sub
+    end if
+    delete r
+    s.sets[ setNumber ] = nullptr
+    ClearError( s )
+end sub
+
+function HasTwins( byref upper as const string ) as boolean
+    dim as integer at = 1
+    do
+        dim as integer e = instr( at + 1, upper, slNUL )
+        if e = 0 then return false
+        if instr( e, upper, mid( upper, at, e - at + 1 ) ) > 0 then return true
+        at = e
+    loop
+end function
+
+'' Fills in the names. False when two are the same and that is not allowed.
+function TakeNames( byref r as RowSet, byval twinsAllowed as boolean ) as boolean
+    r.columns = r.st.ColumnCount( )
+    for i as int32 = 0 to r.columns - 1
+        r.names &= iif( i > 0, slNUL, "" ) & r.st.ColumnName( i )
+    next
+    r.upper = slNUL & ucase( r.names ) & slNUL
+    if r.columns = 0 then r.columns = 1                 '' 1.70 counts one, without a name, when there are none
+    return cbool( twinsAllowed orelse HasTwins( r.upper ) = false )
+end function
+
+function SelectInto( byref s as ThreadState, byref statement as const string, byref bindDats as const string, byval setNumber as int32, _
+                     byref mods as const string, byref what as const string ) as int32
+    if setNumber = 0 orelse Has( mods, "C" ) then slCloseSet( setNumber )
+    dim as engine.Database ptr db = Current( s )
+    if db = nullptr then return HandleNumber( s, SL_NO_OPEN_DATABASE, what, mods )
+    if setNumber < 0 orelse setNumber > MAX_SET orelse FindSet( s, setNumber ) <> nullptr then
+        return HandleNumber( s, SL_INVALID_SET_NUMBER, what, mods )
+    end if
+    if Has( mods, "B" ) then
+        dim as int32 kind = ModNumber( mods, "B", 0 )
+        do
+            dim as engine.BoolResult b = db->Exec( "Begin " & iif( kind = 2, "Exclusive", iif( kind = 1, "Immediate", "" ) ) )
+            if b.IsOk( ) then exit do
+            if Retry( s, b.Failure( ), what ) = false then return Handle( s, b.Failure( ), what, mods )
+        loop
+    end if
+    dim as RowSet ptr r = new RowSet
+    do
+        dim as engine.BoolResult p = db->Prepare( r->st, statement )
+        if p.IsOk( ) andalso len( bindDats ) > 0 then
+            dim as integer at = 0
+            p = r->st.Bind( bindDats, at )
+        end if
+        if p.IsOk( ) then exit do
+        if Retry( s, p.Failure( ), what ) = false then
+            dim as SlFailure f = p.Failure( )
+            delete r
+            return Handle( s, f, what, mods )
+        end if
+    loop
+    if r->st.IsEmpty( ) then                            '' no SQL: no failure, and no set
+        delete r
+        return 0
+    end if
+    if TakeNames( *r, Has( mods, "D" ) ) = false then
+        delete r
+        return HandleNumber( s, SL_INVALID_COLUMN, what, mods )
+    end if
+    PutSet( s, setNumber, r )
+    return 0
+end function
+
+'' ModChars: C close the set first (always for set 0), D allow two columns with one name, Bn
+'' begin a transaction first (1 immediate, 2 exclusive), Fn and R are for remote mode.
+public function slSel( byref statement as const string, byval setNumber as int32 = 0, byref mods as const string = "" ) as int32
+    return SelectInto( Mine( ), statement, "", setNumber, mods, "Sel " & statement )
+end function
+
+public function slSelBind( byref statement as const string, byref bindDats as const string, byval setNumber as int32 = 0, _
+                           byref mods as const string = "" ) as int32
+    return SelectInto( Mine( ), statement, bindDats, setNumber, mods, "SelBind " & statement )
+end function
+
+'' -1 when there is a row; 0 when there is none, and the set is closed.
+'' ModChars: C close the set even when there is a row.
+public function slGetRow( byval setNumber as int32 = 0, byref mods as const string = "" ) as int32
+    dim byref as ThreadState s = Mine( )
+    dim as RowSet ptr r = FindSet( s, setNumber )
+    if r = nullptr then
+        discard HandleNumber( s, SL_INVALID_SET_NUMBER, "GetRow", mods )
+        return 0
+    end if
+    dim as boolean more
+    do
+        dim as engine.BoolResult g = r->st.NextRow( )
+        if g.IsOk( ) then
+            more = g.Value( )
+            exit do
+        end if
+        if Retry( s, g.Failure( ), "GetRow" ) = false then
+            discard Handle( s, g.Failure( ), "GetRow", mods )
+            return 0
+        end if
+    loop
+    if more = false orelse Has( mods, "C" ) then slCloseSet( setNumber )
+    ClearError( s )
+    return iif( more, -1, 0 )
+end function
+
+public function slGetUnusedSetNumber( ) as int32
+    dim byref as ThreadState s = Mine( )
+    ClearError( s )
+    for i as int32 = 0 to s.setSlots - 1
+        if s.sets[ i ] = nullptr then return i
+    next
+    return s.setSlots
+end function
+
+public function slIsSetNumberValid( byval setNumber as int32 = 0 ) as int32
+    dim byref as ThreadState s = Mine( )
+    ClearError( s )
+    return iif( FindSet( s, setNumber ) = nullptr, 0, -1 )
+end function
+
+'' Puts a set aside: its number is free then. 'save' is for slPopSet only.
+public sub slPushSet overload ( byval setNumber as int32, byref save as string )
+    dim byref as ThreadState s = Mine( )
+    if setNumber < 0 orelse setNumber > MAX_SET then
+        discard HandleNumber( s, SL_INVALID_SET_NUMBER, "PushSet" )
+        exit sub
+    end if
+    save = "S0"
+    dim as RowSet ptr r = FindSet( s, setNumber )
+    if r = nullptr then exit sub
+    static as int64 ids
+    mutexlock( dbLock )
+    ids += 1
+    r->savedId = ids
+    mutexunlock( dbLock )
+    r->nextSaved = s.saved
+    s.saved = r
+    s.sets[ setNumber ] = nullptr
+    save = "S" & r->savedId
+end sub
+
+public sub slPushSet overload ( byval setNumber as int32 = 0 )
+    dim as string save
+    slPushSet( setNumber, save )
+    if len( save ) > 0 then StackPush( Mine( ), save )
+end sub
+
+public sub slPopSet overload ( byval setNumber as int32, byref save as const string )
+    dim byref as ThreadState s = Mine( )
+    if setNumber < 0 orelse setNumber > MAX_SET then
+        discard HandleNumber( s, SL_INVALID_SET_NUMBER, "PopSet" )
+        exit sub
+    end if
+    if FindSet( s, setNumber ) <> nullptr then slCloseSet( setNumber )
+    if left( save, 1 ) <> "S" then exit sub
+    dim as int64 id = vallng( mid( save, 2 ) )
+    dim as RowSet ptr ptr p = @s.saved
+    do while *p <> nullptr
+        if ( *p )->savedId = id then
+            dim as RowSet ptr r = *p
+            *p = r->nextSaved
+            PutSet( s, setNumber, r )
+            exit sub
+        end if
+        p = @( *p )->nextSaved
+    loop
+end sub
+
+public sub slPopSet overload ( byval setNumber as int32 = 0 )
+    if setNumber < 0 then
+        slPopSet( setNumber, "" )               '' says so, and leaves the stack alone
+    else
+        slPopSet( setNumber, StackPop( Mine( ) ) )
+    end if
+end sub
+
+'' -------------------------------------------------------------- columns and fields
+
+'' The set, or nullptr after handling the failure.
+function NeedSet( byref s as ThreadState, byval setNumber as int32, byref what as const string, byref mods as const string = "" ) as RowSet ptr
+    ClearError( s )
+    dim as RowSet ptr r = FindSet( s, setNumber )
+    if r = nullptr then discard HandleNumber( s, SL_INVALID_SET_NUMBER, what, mods )
+    return r
+end function
+
+'' 0 when there is no such column.
+function NumberOf( byref r as const RowSet, byref columnName as const string ) as int32
+    dim as integer p = instr( r.upper, slNUL & ucase( columnName ) & slNUL )
+    if p = 0 then return 0
+    dim as int32 n = 0
+    for i as integer = 0 to p - 1
+        if r.upper[ i ] = 0 then n += 1
+    next
+    return n
+end function
+
+public function slGetColumnCount( byval setNumber as int32 = 0 ) as int32
+    dim as RowSet ptr r = NeedSet( Mine( ), setNumber, "GetColumnCount" )
+    if r = nullptr then return 0
+    return r->columns
+end function
+
+'' Column 0 gives all the names, separated by slNUL.
+public function slGetColumnName( byval column as int32 = 0, byval setNumber as int32 = 0 ) as string
+    dim byref as ThreadState s = Mine( )
+    ClearError( s )
+    dim as RowSet ptr r = FindSet( s, setNumber )
+    if r = nullptr then
+        KeepError( s, SlFailure( SL_INVALID_SET_NUMBER ) )
+        return ""
+    end if
+    if column < 0 orelse column > r->columns then
+        KeepError( s, SlFailure( SL_INVALID_COLUMN ) )
+        return ""
+    end if
+    if column = 0 then return r->names
+    return Part( r->names, slNUL, column )
+end function
+
+public function slGetColumnNumber( byref columnName as const string, byval setNumber as int32 = 0 ) as int32
+    dim byref as ThreadState s = Mine( )
+    dim as RowSet ptr r = NeedSet( s, setNumber, "GetColumnNumber" )
+    if r = nullptr then return 0
+    dim as int32 n = NumberOf( *r, columnName )
+    if n = 0 then discard HandleNumber( s, SL_INVALID_COLUMN, "GetColumnNumber" )
+    return n
+end function
+
+public function slIsColumnNameValid( byref columnName as const string, byval setNumber as int32 = 0 ) as int32
+    dim as RowSet ptr r = NeedSet( Mine( ), setNumber, "IsColumnNameValid" )
+    if r = nullptr then return 0
+    return iif( NumberOf( *r, columnName ) > 0, -1, 0 )
+end function
+
+public function slIsColumnNumberValid( byval column as int32, byval setNumber as int32 = 0 ) as int32
+    dim as RowSet ptr r = NeedSet( Mine( ), setNumber, "IsColumnNumberValid" )
+    if r = nullptr then return 0
+    return iif( column >= 1 andalso column <= r->columns, -1, 0 )
+end function
+
+public function slIsFieldNull( byval column as int32, byval setNumber as int32 = 0 ) as int32
+    dim byref as ThreadState s = Mine( )
+    dim as RowSet ptr r = NeedSet( s, setNumber, "IsFieldNull" )
+    if r = nullptr then return 0
+    if column < 1 orelse column > r->columns then
+        discard HandleNumber( s, SL_INVALID_COLUMN, "IsFieldNull" )
+        return 0
+    end if
+    return iif( r->st.IsNull( column - 1 ), -1, 0 )
+end function
+
+'' A wrong column or set in slF and slFN always ends the program, whatever slSetProcessMods says.
+public function slF( byval column as int32, byval setNumber as int32 = 0 ) as string
+    dim byref as ThreadState s = Mine( )
+    dim as RowSet ptr r = NeedSet( s, setNumber, "GetField", "e" )
+    if r = nullptr then return ""
+    if column < 1 orelse column > r->columns then
+        discard HandleNumber( s, SL_INVALID_COLUMN, "GetField", "e" )
+        return ""
+    end if
+    return r->st.Text( column - 1 )
+end function
+
+public function slFN( byref columnName as const string, byval setNumber as int32 = 0 ) as string
+    dim byref as ThreadState s = Mine( )
+    dim as RowSet ptr r = NeedSet( s, setNumber, "GetFieldName " & columnName, "e" )
+    if r = nullptr then return ""
+    dim as int32 n = NumberOf( *r, columnName )
+    if n = 0 then
+        discard HandleNumber( s, SL_INVALID_COLUMN, "GetFieldName " & columnName, "e" )
+        return ""
+    end if
+    return r->st.Text( n - 1 )
+end function
+
+'' "date time" or "date time AM": digits with two - or /, a space, digits with colons.
+function IsDateTime( byref t as const string ) as boolean
+    dim as string day = Part( t, " ", 1 ), hour_ = Part( t, " ", 2 ), half = ucase( Part( t, " ", 3 ) )
+    if CountOf( t, " " ) <> iif( len( half ) > 0, 2, 1 ) then return false
+    if len( half ) > 0 andalso half <> "AM" andalso half <> "PM" then return false
+    return cbool( CountOf( day, "-/" ) = 2 andalso OnlyOf( day, "-/0123456789" ) andalso OnlyOf( hour_, ":0123456789" ) )
+end function
+
+function WithoutPart( byref t as const string, byref mods as const string ) as string
+    if IsDateTime( t ) = false then return t
+    if Has( mods, "t" ) then return Part( t, " ", 1 )
+    if Has( mods, "d" ) then return mid( t, instr( t, " " ) + 1 )
+    if OnlyOf( Part( t, " ", 2 ), ":0" ) = false then return t
+    return iif( Has( mods, "z" ), Part( t, " ", 1 ), "" )
+end function
+
+'' A field with the ModChars applied. False with the failure in f.
+function FieldX( byref s as ThreadState, byref r as RowSet, byval column as int32, byref mods as const string, byref dat as string, _
+                 byref f as SlFailure ) as boolean
+    if Has( mods, "N" ) andalso r.st.IsNull( column - 1 ) then
+        dat = slNUL
+        return true
+    end if
+    dat = r.st.Text( column - 1 )
+    if Has( mods, "D" ) then
+        dim as codec.StringResult c = s.cipher.Decrypt( dat )
+        if c.IsOk( ) = false then
+            f = c.Failure( )
+            return false
+        end if
+        dat = c.Value( )
+    end if
+    if Has( mods, "U" ) then
+        dim as codec.StringResult c = codec.Uncompress( dat )
+        if c.IsOk( ) = false then
+            f = c.Failure( )
+            return false
+        end if
+        dat = c.Value( )
+    end if
+    if Has( mods, "tzdy" ) then dat = WithoutPart( dat, mods )
+    return true
+end function
+
+'' ModChars: N null as slNUL, D decrypt, U uncompress; for a date and time: t without the time,
+'' z without it when it is zero, d without the date, y "" when the time is zero.
+public function slFX( byval column as int32, byref mods as const string = "", byval setNumber as int32 = 0 ) as string
+    dim byref as ThreadState s = Mine( )
+    dim as RowSet ptr r = NeedSet( s, setNumber, "GetFieldX", mods )
+    if r = nullptr then return ""
+    if column < 1 orelse column > r->columns then
+        discard HandleNumber( s, SL_INVALID_COLUMN, "GetFieldX", mods )
+        return ""
+    end if
+    dim as string dat
+    dim as SlFailure f
+    if FieldX( s, *r, column, mods, dat, f ) then return dat
+    discard Handle( s, f, "GetFieldX", mods )
+    return ""
+end function
+
+public function slFNX( byref columnName as const string, byref mods as const string = "", byval setNumber as int32 = 0 ) as string
+    dim byref as ThreadState s = Mine( )
+    dim as string what = "GetFieldNameX " & columnName
+    dim as RowSet ptr r = NeedSet( s, setNumber, what, mods )
+    if r = nullptr then return ""
+    dim as int32 n = NumberOf( *r, columnName )
+    if n > 0 then return slFX( n, mods, setNumber )
+    discard HandleNumber( s, SL_INVALID_COLUMN, what, mods )
+    return ""
+end function
+
+'' -------------------------------------------------------------- whole results
+
+'' Everything a statement gives, field by field: the names first when wanted.
+type Table
+    as string cells( any )
+    as int32 columns, rows
+    declare sub Add( byref v as const string )
+    as integer used
+end type
+
+sub Table.Add( byref v as const string )
+    if this.used = 0 then redim this.cells( 0 to 63 )
+    if this.used > ubound( this.cells ) then redim preserve this.cells( 0 to this.used * 2 - 1 )
+    this.cells( this.used ) = v
+    this.used += 1
+end sub
+
+'' ModChars followed by a list of columns, "N1,3D2": the ones for this column.
+function ColumnMods( byref mods as const string, byval column as int32 ) as string
+    dim as string letters = "BcDdEeNQRtUyz", r
+    for i as integer = 1 to len( letters )
+        dim as string c = mid( letters, i, 1 )
+        dim as integer p = instr( mods, c )
+        if p = 0 then continue for
+        dim as integer e = p + 1
+        do while e <= len( mods ) andalso instr( letters, mid( mods, e, 1 ) ) = 0
+            e += 1
+        loop
+        dim as string list = mid( mods, p + 1, e - p - 1 )
+        for n as int32 = 1 to CountOf( list, "," ) + 1
+            if valint( Part( list, ",", n ) ) = column then r &= c
+        next
+    next
+    return r
+end function
+
+function ReadTable( byref t as Table, byref statement as const string, byref mods as const string, byval withNames as boolean, _
+                    byref what as const string ) as int32
+    dim byref as ThreadState s = Mine( )
+    dim as int32 number = slGetUnusedSetNumber( )
+    dim as string selMods = "E"
+    if Has( mods, "B" ) then selMods &= "B" & ModNumber( mods, "B", 0 )
+    if slSel( statement, number, selMods ) <> 0 then return Handle( s, SlFailure( s.lastNumber, s.lastText ), what, mods )
+    dim as RowSet ptr r = FindSet( s, number )
+    if r = nullptr then return 0                            '' there was no SQL
+    defer slCloseSet( number )
+    t.columns = r->columns
+    dim as string colMods( any )
+    redim colMods( 1 to t.columns )
+    for c as int32 = 1 to t.columns
+        colMods( c ) = ColumnMods( mods, c )
+        if withNames then t.Add( Part( r->names, slNUL, c ) )
+    next
+    do
+        dim as engine.BoolResult g = r->st.NextRow( )
+        if g.IsOk( ) = false then
+            if Retry( s, g.Failure( ), what ) then continue do
+            return Handle( s, g.Failure( ), what, mods )
+        end if
+        if g.Value( ) = false then exit do
+        t.rows += 1
+        for c as int32 = 1 to t.columns
+            dim as string dat
+            dim as SlFailure f
+            if FieldX( s, *r, c, colMods( c ), dat, f ) = false then return Handle( s, f, what, mods )
+            t.Add( dat )
+        next
+    loop
+    return 0
+end function
+
+'' Two procedures, because one can give an array parameter only one number of dimensions.
+sub FillLines( a( ) as string, byref t as Table, byval first as int32, byref sep as const string )
+    dim as integer n = 0
+    redim a( first to t.rows )
+    for i as int32 = first to t.rows
+        for c as int32 = 1 to t.columns
+            if c > 1 then a( i ) &= sep
+            a( i ) &= t.cells( n )
+            n += 1
+        next
+    next
+end sub
+
+sub FillGrid( a( ) as string, byref t as Table, byval first as int32 )
+    dim as integer n = 0
+    '' Sized once: 'redim preserve' does not keep the values of two dimensions when the last one grows.
+    redim a( 1 to t.columns, first to t.rows )
+    for i as int32 = first to t.rows
+        for c as int32 = 1 to t.columns
+            swap a( c, i ), t.cells( n )
+            n += 1
+        next
+    next
+end sub
+
+'' Fills an array: ( 1 to columns, 0 to rows ), with the names in row 0. An error leaves it empty.
+'' ModChars: c no names and rows from 1, Qn one dimension with the columns separated by character
+'' n, Bn as in slSel; followed by a list of columns: D decrypt, U uncompress, N, t, z, d, y as in slFX.
+public function slSelAry( byref statement as const string, a( ) as string, byref mods as const string = "" ) as int32
+    erase a
+    dim as boolean withNames = cbool( Has( mods, "c" ) = false )
+    dim as Table t
+    dim as int32 rc = ReadTable( t, statement, mods, withNames, "slSelAry " & statement )
+    if rc <> 0 orelse t.used = 0 then
+        if rc = 0 then ClearError( Mine( ) )
+        return rc
+    end if
+    dim as int32 first = iif( withNames, 0, 1 )
+    if Has( mods, "Q" ) then FillLines( a( ), t, first, chr( ModNumber( mods, "Q", 0 ) ) ) else FillGrid( a( ), t, first )
+    ClearError( Mine( ) )
+    return 0
+end function
+
+'' All fields as one text: fields separated by slBS and rows by slVT.
+'' ModChars: C names as the first row, Qf.r other separators as character numbers, the rest as in slSelAry.
+public function slSelStr( byref statement as const string, byref mods as const string = "" ) as string
+    dim as string fieldSep = slBS, rowSep = slVT, m = mods
+    dim as integer q = instr( m, "Q" )
+    if q > 0 then
+        dim as integer e = q + 1
+        do while e <= len( m ) andalso mid( m, e, 1 ) < "A"
+            e += 1
+        loop
+        dim as string seps = mid( m, q + 1, e - q - 1 )
+        if len( trim( Part( seps, ".", 1 ) ) ) > 0 then fieldSep = chr( valint( Part( seps, ".", 1 ) ) )
+        if len( trim( Part( seps, ".", 2 ) ) ) > 0 then rowSep = chr( valint( Part( seps, ".", 2 ) ) )
+        m = left( m, q - 1 ) & mid( m, e )
+    end if
+    dim as Table t
+    if ReadTable( t, statement, m, Has( mods, "C" ), "slSelStr " & statement ) <> 0 then return ""
+    ClearError( Mine( ) )
+    '' Measured first and then filled: adding to a long string again and again would copy it each time.
+    dim as integer total = 0
+    for i as integer = 0 to t.used - 1
+        total += len( t.cells( i ) ) + 1
+    next
+    if total = 0 then return ""
+    dim as string r = space( total )
+    dim as integer at = 0
+    for i as integer = 0 to t.used - 1
+        dim as integer n = len( t.cells( i ) )
+        if n > 0 then fb_memcopy( r[ at ], t.cells( i )[ 0 ], n )
+        r[ at + n ] = asc( iif( ( i + 1 ) mod t.columns = 0, rowSep, fieldSep ) )
+        at += n + 1
+    next
+    return left( r, total - 1 )
+end function
+
+'' -------------------------------------------------------------- after a change
+
+'' Rows changed by the last insert, update or delete. ModChars: T by all since the database was opened.
+public function slGetChangeCount( byref mods as const string = "" ) as int32
+    dim byref as ThreadState s = Mine( )
+    dim as engine.Database ptr db = Current( s )
+    if db = nullptr then
+        discard HandleNumber( s, SL_NO_OPEN_DATABASE, "GetChangeCount", mods )
+        return -1
+    end if
+    return iif( Has( mods, "T" ), db->TotalChanges( ), db->Changes( ) )
+end function
+
+public function slGetInsertID( ) as int64
+    dim byref as ThreadState s = Mine( )
+    dim as engine.Database ptr db = Current( s )
+    if db <> nullptr then return db->LastInsertId( )
+    discard HandleNumber( s, SL_NO_OPEN_DATABASE, "GetInsertID" )
+    return 0
+end function

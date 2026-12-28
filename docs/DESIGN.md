@@ -1,6 +1,6 @@
 # SQLitening for tiko: design and implementation plan
 
-Status: **decisions made and phase 0 tests done, 2026-12-28. No product code has been written.**
+Status: **phases 0, 1 and 2 done, 2026-12-28: the `sl*` calls work in local mode. No server yet.**
 
 Section 2 records those decisions. The rest of the document follows them.
 
@@ -115,7 +115,8 @@ Decided by the author on 2026-12-28.
   ported-style calls [ran]. The other, `slGetDatabaseAndFileNames`, takes no parameters.
 - The original's three APIs (`sl*`, `sls*`, `slu*`) become one. `sls*` and `slu*` existed so that
   other languages could call the DLL.
-- `$NUL`, `$BS` and `$VT` are provided as `slNUL`, `slBS` and `slVT`.
+- `$NUL`, `$BS` and `$VT` are provided as `slNUL`, `slBS` and `slVT`. `slNUL` is a function, since tiko
+  drops the zero byte of a constant; it is written the same way.
 - `%SQLitening_…` and `%SQLite_…` constants keep their names without the `%`. The SQLite binding
   defines the same names as macros, so the public module must not import the binding. The engine
   lives in its own module, and this split works [ran].
@@ -245,6 +246,11 @@ Each of these goes in the migration guide.
 | `slGetError` after a success is always `0 = No error` | The original gives several texts, depending on the call before [ran] |
 | Connection lists show the address the server sees | The original shows whatever the client sends [ran] |
 | "Retry?" boxes appear only in programs with a window | Console programs and services return the error |
+| `slOpen` with a handle that is not open gives -21 | The original crashes [ran] |
+| `slGetTableColumnNames`, `slIsTableNameValid` and `slGetFieldDataTypes` leave the real error, or none | The original leaves -14, an invalid set number, even after a success [ran] |
+| `slExeBind` with a `Vn` that does not fit the values gives -19 for the last, unfinished row | The original keeps the values of the row before in it |
+| `slSelAry` needs an array declared `a( )`, not `a( any )` | In tiko `any` means exactly one dimension |
+| On Linux a thread that opens a database needs a stack size in `threadcreate` | tiko's default is 16 KB and SQLite crashes with it [ran]. `slOpen` refuses less than 64 KB with -21 and says what to do |
 
 ### 3.6 Errors shown to the user (D4)
 
@@ -633,12 +639,13 @@ itself, and connections between two physical machines.
   records them again. 75 match, including the errors and every compressed byte. The other five are damaged
   or wrongly keyed values: the original returns rubbish as a success, the new codec returns -17 or -19.
 - `slerror` was added as a module of its own, because both `engine` and `codec` need it.
-- `ATTACH` and `VACUUM INTO` in SQL give -15 in local mode too, since the check is in `engine`.
+- `ATTACH` and `VACUUM INTO` in SQL can be refused with -15. Phase 2 made that a setting for the server
+  only, because 1.70 allows them in local mode [ran].
 - Column names and counts are certain only after the first row is asked for. SQLite may compile a cached
-  `select *` again at that point, so the server must send names after its first step, not before.
+  `select *` again at that point, so the server must send names after its first step, not before. Phase 2
+  empties the cache when the same connection changes the schema; another connection still can.
 - Measured on Windows, in memory: a cached single-row lookup 0.53 µs, uncached 2.2 µs; 100,000 rows of
   three columns into chunks and out again 64 ms; both encryptions about 2,500 MB/s.
-- INI sections in `slGetFile` and `slPutFile` are left for phase 2. `engine` has whole files and parts.
 
 ### Phase 2: `sl*` in local mode
 
@@ -646,6 +653,19 @@ All routines, ModChars, error handling, per-thread state. Examples A to D ported
 
 *Done when:* the same script of calls gives the same results from the original DLL and the new package,
 except for the differences in section 3.5. **This is the first usable release.**
+
+**Done.** `tiko test` passes 47 tests on Windows (debug and release) and on Linux x86-64 [ran].
+
+- `tests/golden/calls.txt` has 439 calls; `calls.bas` ran them with the original DLL and `calls.out` holds
+  the results. 416 give the same result and error. The other 23 are listed with reasons in `calls.diff`:
+  most are newer SQLite wording or the real error in place of -14. Texts after a success are not compared.
+- The script runs on a thread and its folder is then deleted, which on Windows also shows that a thread's
+  databases are closed when it ends.
+- The examples are console programs in `examples`. Example A makes its own table and does the local part only.
+- Measured on Windows: 100,000 rows read through `slSel` and `slGetRow` in 21 ms; 300,000 inserts into three
+  files in 0.84 s with three threads and 1.5 s with none.
+- Not tested: the message and retry boxes of programs with a window, answering the `E2` question, macOS.
+- `slRunProc` gives -19 until phase 6; connecting to any server gives -16 until phase 3.
 
 ### Phase 3: server and network client
 

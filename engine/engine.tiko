@@ -25,6 +25,7 @@ using slerror
 ''   statement.tiko   Statement, and the cache of prepared ones
 ''   rows.tiko        ChunkWriter and ChunkReader: rows as bytes, for the network
 ''   files.tiko       GetFile and PutFile
+''   ini.tiko         IniGet and IniPut: entries of an INI file's text
 
 public type BoolResult as Result( of boolean, SlFailure )
 public type StringResult as Result( of string, SlFailure )

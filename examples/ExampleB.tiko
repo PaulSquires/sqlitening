@@ -1,0 +1,62 @@
+#import "sqlitening/sqlitening"
+using sqlitening
+'' Encrypting and compressing fields, and two ways to insert many rows.
+''
+'' From the folder that holds tiko.toml:   tiko -O2 examples/ExampleB.tiko
+
+const ROWS = 50000
+
+sub Check( byref what as const ustring, byref got as const ustring, byref wanted as const ustring )
+    print what; ": "; iif( got = wanted, "the same", "DIFFERENT" )
+end sub
+
+slOpen( "ExampleB_New1.Sld", "C" )
+slExe( "Drop Table If Exists T1" )
+slExe( "Create Table T1 (F1, F2, F3, F4)" )
+slClose( )
+
+slOpen( "ExampleB_New2.Sld", "C" )
+slExe( "Drop Table If Exists T1" )
+slExe( "Create Table T1 (F1, F2, F3)" )
+slAttach( "ExampleB_New1.Sld", "One" )
+
+'' The key has 16, 24 or 32 characters. T is text and B a blob; C compresses. N encrypts as
+'' SQLitening 1.70 does; A, which is new, also notices when somebody changed the field.
+slSetProcessMods( "K1234567890123456" )
+slExeBind( slBuildInsertOrUpdate( "One.T1", "?" & slNUL & "?" & slNUL & "?" & slNUL & "?" ), _
+             slBuildBindDat( "Encrypt and compress as text", "TNC" ) _
+           & slBuildBindDat( "Encrypt and compress as blob", "BNC" ) _
+           & slBuildBindDat( "Neither, as text", "T" ) _
+           & slBuildBindDat( "The new encryption", "TA" ) )
+
+slSel( "Select * from One.T1" )
+do while slGetRow( )
+    Check( "Field 1", slFX( 1, "DU" ), "Encrypt and compress as text" )
+    Check( "Field 2", slFX( 2, "DU" ), "Encrypt and compress as blob" )
+    Check( "Field 3", slF( 3 ), "Neither, as text" )
+    Check( "Field 4", slFX( 4, "D" ), "The new encryption" )
+loop
+
+'' One statement, and every row's values in one string: V2 says that a row takes two.
+dim as float64 start = timer
+dim as string values
+for i as integer = 1 to ROWS * 2
+    values &= slBuildBindDat( str( i ) )
+next
+slExe( "Begin" )
+slExeBind( "Insert into T1 values(?, 'X', ?)", values, "V2" )
+slExe( "End" )
+print "slExeBind inserted "; slSelStr( "Select Count(*) from T1" ); " rows in "; str( cast( int32, ( timer - start ) * 1000 ) ); " ms"
+
+'' The same number of rows, with a statement for each.
+start = timer
+dim as string sql = "Begin;"
+for i as integer = 1 to ROWS
+    sql &= "Insert into T1 values(1" & i & ", 'X', 2" & i & ");"
+next
+slExe( sql & "End" )
+print "slExe inserted "; str( ROWS ); " rows in "; str( cast( int32, ( timer - start ) * 1000 ) ); " ms"
+
+slClose( )
+kill "ExampleB_New1.Sld"
+kill "ExampleB_New2.Sld"

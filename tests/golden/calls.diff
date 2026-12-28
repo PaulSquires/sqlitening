@@ -1,0 +1,36 @@
+# Calls whose result differs from SQLitening 1.70 on purpose, in the order of calls.txt.
+# Each line is the number of the call (without comments and empty lines), the call, and the
+# result now, separated by tabs. The reason is in the comment above it.
+# SQLite words this message differently now.
+20	exe|insert into T1 values(1,'dup',0,0,0)	19 [19 19 = UNIQUE constraint failed: T1.id]
+21	exe|insert into T1 values(1,'dup',0,0,0)|E0	19 [19 19 = UNIQUE constraint failed: T1.id]
+22	error	19 = UNIQUE constraint failed: T1.id [19 19 = UNIQUE constraint failed: T1.id]
+31	exe|insert into T1(id) values(50); insert into T1(id) values(1); insert into T1(id) values(51)	19 [19 19 = UNIQUE constraint failed: T1.id]
+148	exebind|insert into T1(id) values(?)	19 [19 19 = UNIQUE constraint failed: T1.id]
+149	error	19 = UNIQUE constraint failed: T1.id [19 19 = UNIQUE constraint failed: T1.id]
+153	exebind|insert into T1(id) values(?)	25 [25 25 = column index out of range]
+168	exebind|insert into T1(id) values(?)|V1	19 [19 19 = UNIQUE constraint failed: T1.id]
+169	error	19 = UNIQUE constraint failed: T1.id [19 19 = UNIQUE constraint failed: T1.id]
+# PowerBASIC's Str$ rounds a 64-bit integer; the number is the same.
+175	insertid	9223372036854775807 [0 0 = No error]
+# SQLite words this message differently now.
+184	selbind|select id from T1 where id=?	25 [25 25 = column index out of range]
+# 1.70 reports an invalid set number; now it is SQLite's own message.
+262	tcols|nothere	 [1 1 = no such table: nothere]
+263	error	1 = no such table: nothere [1 1 = no such table: nothere]
+265	tvalid|nope	0 [1 1 = no such table: nope]
+266	error	1 = no such table: nope [1 1 = no such table: nope]
+# 1.70 leaves an invalid set number as the last error although nothing failed.
+270	types|select id,name,n from T1 where id<4 order by id	135,131,135 [0 0 = No error]
+271	types|select id from T1 where id<0	 [0 0 = No error]
+# 1.70 has several texts for 'no error'; now there is one.
+337	error	0 = No error [0 0 = No error]
+# SQLite now answers this pragma.
+362	str|pragma busy_timeout	10000 [0 0 = No error]
+# slPutFile without a position replaces the whole file (decision D9).
+392	getfile|f.bin	0  [0 0 = No error]
+# SQLite now answers this pragma.
+431	str|pragma busy_timeout	50 [0 0 = No error]
+# SQLite words this message differently now.
+433	exe|insert into F2 values(9)	19 [19 19 = FOREIGN KEY constraint failed]
+434	error	19 = FOREIGN KEY constraint failed [19 19 = FOREIGN KEY constraint failed]

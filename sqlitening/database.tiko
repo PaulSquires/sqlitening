@@ -1,0 +1,254 @@
+#module "sqlitening"
+#import "std/outcome"
+#import "std/fs"
+#import "sqlitening/engine"
+#import "sqlitening/slerror"
+using outcome
+using slerror
+'' Connecting, opening, attaching, copying, pushing.
+
+'' A server name of slNUL means local mode, as does never calling slConnect. This version has no
+'' remote mode yet: any other name gives SQLitening_CanNotConnect.
+public function slConnect overload ( byref server as const string, byval port as int32, byref mods as const string, byref outData as string ) as int32
+    dim byref as ThreadState s = Mine( )
+    ClearError( s )
+    s.cur = nullptr
+    if server = slNUL then return 0
+    return Handle( s, SlFailure( SL_CAN_NOT_CONNECT, "Can not connect -- this version has no remote mode yet" ), _
+        "Connect -- Server=" & iif( len( server ) > 0, server, "LocalHost" ) & " Port=" & port, mods )
+end function
+
+public function slConnect overload ( byref server as const string = "", byval port as int32 = 0, byref mods as const string = "" ) as int32
+    dim as string unused
+    return slConnect( server, port, mods, unused )
+end function
+
+public sub slDisconnect( )
+    ClearError( Mine( ) )
+end sub
+
+public function slIsOpen( ) as int32
+    return iif( Mine( ).cur = nullptr, 0, -1 )
+end function
+
+'' The database, or nullptr with the last error set to SQLitening_NoOpenDatabase.
+function Current( byref s as ThreadState ) as engine.Database ptr
+    ClearError( s )
+    if s.cur <> nullptr then return @s.cur->db
+    KeepError( s, SlFailure( SL_NO_OPEN_DATABASE ) )
+    return nullptr
+end function
+
+function IsMemory( byref nm as const string ) as boolean
+    return cbool( len( nm ) = 0 orelse ucase( nm ) = ":MEMORY:" )
+end function
+
+'' ModChars: C create, R read only, Tn busy timeout, f foreign keys off, E and e as everywhere.
+'' A name of digits only is a handle from slGetHandle, usually of another thread.
+public function slOpen( byref fileName as const string = "", byref mods as const string = "" ) as int32
+    dim byref as ThreadState s = Mine( )
+    ClearError( s )
+    s.noRetry = false
+    dim as string nm = BareName( fileName )
+    dim as string what = "Open """ & nm & """"
+    dim as int32 busyMs = ModNumber( mods, "T", engine.DEFAULT_BUSY_MS )
+    if s.stackSeen = false then
+        if StackIsEnough( ) = false then
+            return Handle( s, SlFailure( SL_MISC_ERROR, "Miscellaneous error. The stack of this thread is too small for SQLite: " _
+                & "give threadcreate a third parameter of 1000000." ), what, mods )
+        end if
+        s.stackSeen = true
+    end if
+    dim as OpenDb ptr d
+    dim as engine.BoolResult r
+    if len( nm ) > 0 andalso OnlyOf( nm, "0123456789" ) then
+        if Has( mods, "CR" ) orelse fileName <> nm then return HandleNumber( s, SL_MISC_ERROR, what, mods )
+        dim as OpenDb ptr owner = DbFind( -1, cast( any ptr, valulng( nm ) ) )
+        if owner = nullptr then return Handle( s, SlFailure( SL_MISC_ERROR, "Miscellaneous error. There is no open database with this handle." ), what, mods )
+        d = DbNew( )
+        d->owner = owner
+        r = d->db.Adopt( owner->db.Handle( ) )
+        if r.IsOk( ) andalso Has( mods, "T" ) then discard d->db.SetBusyMs( busyMs )
+    else
+        if IsMemory( nm ) = false andalso Has( mods, "C" ) = false andalso fs.Exists( nm ) = false then
+            return HandleNumber( s, SL_FILE_DOES_NOT_EXIST, what, mods )
+        end if
+        dim as int32 flags = engine.OPEN_LOAD_EXTENSION
+        if Has( mods, "C" ) then flags or= engine.OPEN_CREATE
+        if Has( mods, "R" ) then flags or= engine.OPEN_READ_ONLY
+        if Has( mods, "f" ) then flags or= engine.OPEN_NO_FOREIGN_KEYS
+        d = DbNew( )
+        r = d->db.Open( iif( IsMemory( nm ), lcase( nm ), nm ), flags, busyMs )
+    end if
+    if r.IsOk( ) = false then
+        DbRelease( d )
+        return Handle( s, r.Failure( ), what, mods )
+    end if
+    '' One that was open stays so until the thread ends, as in 1.70: its sets and its handle may be in use.
+    Hold( s, d )
+    s.cur = d
+    return 0
+end function
+
+public sub slClose( )
+    dim byref as ThreadState s = Mine( )
+    if s.cur <> nullptr andalso s.cur->owner <> nullptr then exit sub       '' another thread's to close
+    CloseAllSets( s )
+    if s.cur <> nullptr then LetGo( s, s.cur )
+    s.cur = nullptr
+    s.noRetry = false
+    ClearError( s )
+end sub
+
+'' Takes the quotes off a name: [a], "a", 'a' and `a` are a.
+function PlainName( byref nm as const string ) as string
+    dim as string t = trim( nm )
+    dim as string q = left( t, 1 )
+    if len( t ) >= 2 andalso instr( "[""'`", q ) > 0 andalso right( t, 1 ) = iif( q = "[", "]", q ) then
+        t = mid( t, 2, len( t ) - 2 )
+        if q <> "[" then
+            dim as string r
+            for i as integer = 1 to len( t )
+                r &= mid( t, i, 1 )
+                if mid( t, i, 1 ) = q andalso mid( t, i + 1, 1 ) = q then i += 1
+            next
+            return r
+        end if
+    end if
+    return t
+end function
+
+public function slAttach( byref fileName as const string, byref asName as const string, byref mods as const string = "" ) as int32
+    dim byref as ThreadState s = Mine( )
+    dim as string nm = BareName( fileName )
+    dim as string what = "Attach """ & nm & """"
+    if IsMemory( nm ) = false andalso fs.Exists( nm ) = false then return HandleNumber( s, SL_FILE_DOES_NOT_EXIST, what, mods )
+    dim as engine.Database ptr db = Current( s )
+    if db = nullptr then return HandleNumber( s, SL_NO_OPEN_DATABASE, what, mods )
+    dim as engine.BoolResult r = db->Attach( iif( IsMemory( nm ), lcase( nm ), nm ), PlainName( asName ) )
+    if r.IsOk( ) then return 0
+    return Handle( s, r.Failure( ), what, mods )
+end function
+
+'' ModChars: Pn pages at a time (-1 all), Sn milliseconds between, A open the copy and close this
+'' one, a open the copy and push this one.
+public function slCopyDatabase( byref destination as const string, byref mods as const string = "", byref dbName as const string = "" ) as int32
+    dim byref as ThreadState s = Mine( )
+    dim as string what = "CopyDatabase """ & destination & """" & iif( len( dbName ) > 0, "  """ & dbName & """", "" )
+    dim as engine.Database ptr db = Current( s )
+    if db = nullptr then return HandleNumber( s, SL_NO_OPEN_DATABASE, what, mods )
+    dim as string nm = BareName( destination )
+    dim as OpenDb ptr d = DbNew( )
+    dim as int32 pages = ModNumber( mods, "P", 100 )
+    dim as engine.BoolResult r = db->CopyInto( d->db, iif( IsMemory( nm ), lcase( nm ), nm ), iif( len( dbName ) > 0, dbName, "main" ), _
+        iif( pages = 0, 100, pages ), ModNumber( mods, "S", 25 ) )
+    if r.IsOk( ) = false then
+        '' 1.70: SQLite's number when the copy could not be opened, its own when copying failed.
+        dim as int32 number = iif( d->db.IsOpen( ), SL_MISC_ERROR, r.Failure( ).Number( ) )
+        dim as SlFailure f = SlFailure( number, r.Failure( ).Text( ) )
+        if number = SL_MISC_ERROR then f = SlFailure( number )
+        DbRelease( d )
+        return Handle( s, f, what, mods )
+    end if
+    if Has( mods, "aA" ) = false then
+        DbRelease( d )
+        return 0
+    end if
+    if Has( mods, "A" ) then slClose( ) else slPushDatabase( )
+    Hold( s, d )
+    s.cur = d
+    return 0
+end function
+
+'' ModChars: D the database (default), S a set. For calling SQLite itself; a database's handle
+'' can also be given to slOpen in another thread.
+public function slGetHandle( byref mods as const string = "", byval setNumber as int32 = 0 ) as uinteger
+    dim byref as ThreadState s = Mine( )
+    if Has( mods, "S" ) then
+        dim as RowSet ptr r = FindSet( s, setNumber )
+        if r <> nullptr then return cast( uinteger, r->st.Handle( ) )
+        discard HandleNumber( s, SL_INVALID_SET_NUMBER, "GetHandle" )
+        return 0
+    end if
+    if s.cur <> nullptr then return cast( uinteger, s.cur->db.Handle( ) )
+    discard HandleNumber( s, SL_NO_OPEN_DATABASE, "GetHandle" )
+    return 0
+end function
+
+'' -------------------------------------------------------------- pushing
+
+sub StackPush( byref s as ThreadState, byref item as const string )
+    s.stack &= item & chr( 10 )
+end sub
+
+function StackPop( byref s as ThreadState ) as string
+    if len( s.stack ) = 0 then return ""
+    dim as string rest = left( s.stack, len( s.stack ) - 1 )
+    dim as integer p = instrrev( rest, chr( 10 ) )
+    s.stack = left( rest, p )
+    return mid( rest, p + 1 )
+end function
+
+'' Puts the open database aside: none is open then. 'save' is for slPopDatabase only.
+public sub slPushDatabase overload ( byref save as string )
+    dim byref as ThreadState s = Mine( )
+    save = "D" & iif( s.cur = nullptr, 0ll, s.cur->id ) & "," & iif( s.noRetry, 1, 0 )
+    s.cur = nullptr
+    s.noRetry = false
+    ClearError( s )
+end sub
+
+public sub slPushDatabase overload ( )
+    dim as string save
+    slPushDatabase( save )
+    StackPush( Mine( ), save )
+end sub
+
+public sub slPopDatabase overload ( byref save as const string )
+    dim byref as ThreadState s = Mine( )
+    ClearError( s )
+    s.cur = nullptr
+    s.noRetry = cbool( Part( save, ",", 2 ) = "1" )
+    if left( save, 1 ) <> "D" orelse vallng( mid( save, 2 ) ) = 0 then exit sub
+    dim as OpenDb ptr d = DbFind( vallng( mid( save, 2 ) ), nullptr )
+    if d = nullptr then exit sub                                '' closed since
+    dim as HeldDb ptr h = s.held
+    do while h <> nullptr andalso h->d <> d
+        h = h->nextHeld
+    loop
+    if h = nullptr then Hold( s, d ) else DbRelease( d )        '' it needs only one hold
+    s.cur = d
+end sub
+
+public sub slPopDatabase overload ( )
+    slPopDatabase( StackPop( Mine( ) ) )
+end sub
+
+'' -------------------------------------------------------------- slSetProcessMods
+
+'' ModChars: Kx encryption key (alone), R and r retry when busy or not, Em and e return errors or
+'' not, Tn busy timeout, L0 local mode.
+public sub slSetProcessMods( byref mods as const string )
+    dim byref as ThreadState s = Mine( )
+    ClearError( s )
+    dim as integer k = instr( mods, "K" )
+    if k > 0 then
+        discard s.cipher.SetKey( mid( mods, k + 1 ) )           '' a wrong length shows when it is used, as in 1.70
+        exit sub
+    end if
+    if Has( mods, "R" ) then s.noRetry = false
+    if Has( mods, "r" ) then s.noRetry = true
+    if Has( mods, "E" ) then
+        dim as int32 n = ModNumber( mods, "E", 0 )
+        returnErrors = true
+        showErrors = cbool( n = 1 )
+        askErrors = cbool( n = 2 )
+    end if
+    if Has( mods, "e" ) then returnErrors = false
+    if Has( mods, "T" ) then
+        dim as engine.Database ptr db = Current( s )
+        if db = nullptr then exit sub
+        discard db->SetBusyMs( ModNumber( mods, "T", 0 ) )
+    end if
+    if Has( mods, "L" ) andalso ModNumber( mods, "L", 0 ) <> 0 then KeepError( s, SlFailure( SL_CAN_NOT_CONNECT ) )
+end sub

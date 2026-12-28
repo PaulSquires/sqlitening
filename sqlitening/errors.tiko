@@ -1,0 +1,149 @@
+#module "sqlitening"
+#import "sqlitening/slerror"
+#import "std/outcome"
+using outcome
+using slerror
+'' Failures: keeping the last one, showing it, asking whether to retry.
+
+'' Called with a failure that would be shown: its number, its text ("1 = near ...") and the
+'' statement or call. Return true to give the error number to the caller, false to go on to the
+'' message and what follows it.
+public type slErrorHandler as function( byval number as int32, byref text as const string, byref statement as const string ) as boolean
+
+dim shared as slErrorHandler onError
+dim shared as boolean returnErrors, showErrors, askErrors
+
+'' In place of the message box. nullptr goes back to it.
+public sub slOnError( byval handler as slErrorHandler )
+    onError = handler
+end sub
+
+sub ClearError( byref s as ThreadState )
+    s.lastNumber = 0
+    if len( s.lastText ) > 0 then s.lastText = ""
+end sub
+
+sub KeepError( byref s as ThreadState, byref f as const SlFailure )
+    s.lastNumber = f.Number( )
+    s.lastText = f.Text( )
+end sub
+
+public function slGetErrorNumber( ) as int32
+    return Mine( ).lastNumber
+end function
+
+public function slGetError( ) as string
+    dim byref as ThreadState s = Mine( )
+    return str( s.lastNumber ) & " = " & iif( s.lastNumber = 0, "No error", s.lastText )
+end function
+
+#ifdef TIKO_OS_WINDOWS
+#inclib "user32"
+extern "Windows"
+    declare function OsMessageBox alias "MessageBoxW" ( byval w as any ptr, byval text as const any ptr, byval title as const any ptr, _
+        byval kind as uint32 ) as int32
+    declare function OsModule alias "GetModuleHandleW" ( byval nm as const any ptr ) as any ptr
+end extern
+extern "c"
+    declare function OsIsTerminal alias "_isatty" ( byval f as int32 ) as int32
+    declare function OsWrite alias "_write" ( byval f as int32, byval p as const any ptr, byval n as uint32 ) as int32
+end extern
+
+'' Was the program built for a window? Its own header says: subsystem 2.
+function HasWindow( ) as boolean
+    dim as ubyte ptr p = OsModule( nullptr )
+    dim as int32 header = *cast( int32 ptr, p + &h3C )
+    return cbool( *cast( ushort ptr, p + header + 24 + 68 ) = 2 )
+end function
+
+function MessageBox_( byref text as const string, byval kind as uint32 ) as int32
+    dim as ustring t = text, title = "SQLitening"
+    return OsMessageBox( nullptr, strptr( t ), strptr( title ), kind )
+end function
+#else
+extern "c"
+    declare function OsIsTerminal alias "isatty" ( byval f as int32 ) as int32
+    declare function OsWrite alias "write" ( byval f as int32, byval p as const any ptr, byval n as uinteger ) as integer
+end extern
+
+function HasWindow( ) as boolean
+    return false
+end function
+
+function MessageBox_( byref text as const string, byval kind as uint32 ) as int32
+    return 0
+end function
+#endif
+
+const BOX_OK_CANCEL = 1
+const BOX_YES_NO = 4
+const BOX_STOP = &h10
+const BOX_QUESTION = &h20
+const BOX_WARNING = &h30
+const BOX_TASK_MODAL = &h2000
+const PRESSED_CANCEL = 2
+const PRESSED_YES = 6
+
+'' Not 'open err': on Linux that opens a redirected log a second time and writes over its start.
+sub ToStdErr( byref text as const string )
+    discard OsWrite( 2, strptr( text ), len( text ) )
+end sub
+
+'' False when the person wants to end the program.
+function Show( byref text as const string, byval ask as boolean, byval ending as boolean ) as boolean
+    if HasWindow( ) then
+        dim as uint32 kind = iif( ask, BOX_OK_CANCEL or BOX_QUESTION, iif( ending, BOX_STOP, BOX_WARNING ) )
+        return cbool( MessageBox_( text, kind or BOX_TASK_MODAL ) <> PRESSED_CANCEL )
+    end if
+    ToStdErr( text & chr( 10 ) )
+    if ask andalso OsIsTerminal( 0 ) <> 0 then ToStdErr( "Press Enter to go on, or C and Enter to end the program: " )
+    if ask = false orelse OsIsTerminal( 0 ) = 0 then return true
+    dim as string answer
+    line input answer
+    return cbool( lcase( left( trim( answer ), 1 ) ) <> "c" )
+end function
+
+'' Keeps a failure, and shows it as the ModChars and slSetProcessMods say. Ends the program when
+'' they do not say to return errors. Gives the error number.
+function Handle( byref s as ThreadState, byref f as const SlFailure, byref statement as const string, byref mods as const string ) as int32
+    KeepError( s, f )
+    dim as boolean returning = false, showing = true, asking = false
+    if instr( mods, "e" ) = 0 then
+        if instr( mods, "E" ) > 0 then
+            returning = true
+            dim as int32 n = ModNumber( mods, "E", 0 )
+            showing = cbool( n <> 0 )
+            asking = cbool( n = 2 )
+        elseif returnErrors then
+            returning = true
+            showing = cbool( showErrors orelse askErrors )
+            asking = askErrors
+        end if
+    end if
+    if returning andalso showing = false then return f.Number( )
+    dim as string text = str( f.Number( ) ) & " = " & f.Text( )
+    if onError <> nullptr andalso onError( f.Number( ), text, statement ) then
+        KeepError( s, f )                       '' the handler may have made calls of its own
+        return f.Number( )
+    end if
+    dim as string nl = chr( 10 )
+    dim as string message = "SQLite or SQLitening returned the following unexpected message!" & nl & nl & text & nl & nl _
+        & "Statement = " & left( statement, 2000 ) & iif( len( statement ) > 2000, nl & nl & "<<Statement Truncated>>", "" )
+    if Show( message, asking, cbool( returning = false ) ) = false then returning = false
+    KeepError( s, f )
+    if returning then return f.Number( )
+    end 8
+end function
+
+'' After a failure: true to try again. Only a program with a window asks, as in 1.70, and only
+'' when no handler is set.
+function Retry( byref s as ThreadState, byref f as const SlFailure, byref statement as const string ) as boolean
+    if f.Number( ) <> 5 /' busy '/ orelse s.noRetry orelse onError <> nullptr orelse HasWindow( ) = false then return false
+    return cbool( MessageBox_( left( statement, 255 ) & chr( 13, 13 ) & "The above request was unsuccessful because the database is " _
+        & "currently locked.  Want to try again?", BOX_YES_NO or BOX_QUESTION ) = PRESSED_YES )
+end function
+
+'' For calls that give no error number.
+function HandleNumber( byref s as ThreadState, byval number as int32, byref statement as const string, byref mods as const string = "" ) as int32
+    return Handle( s, SlFailure( number ), statement, mods )
+end function

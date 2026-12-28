@@ -1,0 +1,105 @@
+#module "sqlitening"
+#import "std/outcome"
+#import "sqlitening/codec"
+#import "sqlitening/slerror"
+using outcome
+using slerror
+'' Encryption, compression, BindDats, building SQL.
+
+'' Compresses, then encrypts, as the ModChars C, N and A say. False with the failure in f.
+function Pack( byref s as ThreadState, byref mods as const string, byref dat as string, byref f as SlFailure ) as boolean
+    dim as codec.StringResult r = Ok( of string, SlFailure )( dat )
+    if Has( mods, "C" ) then r = codec.Compress( dat )
+    if r.IsOk( ) andalso Has( mods, "A" ) then
+        r = s.cipher.Seal( r.Value( ) )
+    elseif r.IsOk( ) andalso Has( mods, "N" ) then
+        r = s.cipher.EncryptLegacy( r.Value( ) )
+    end if
+    if r.IsOk( ) then
+        dat = r.Value( )
+        return true
+    end if
+    f = r.Failure( )
+    dat = ""
+    return false
+end function
+
+'' ModChars: C compress, N encrypt as 1.70 does, A encrypt so that changes are noticed; or
+'' D decrypt (either kind), U uncompress. X gives the result in hexadecimal.
+public function slConvertDat( byref dat as const string, byref mods as const string = "" ) as string
+    dim byref as ThreadState s = Mine( )
+    ClearError( s )
+    dim as string r = dat
+    dim as SlFailure f
+    dim as boolean good = true
+    if Has( mods, "CNA" ) then
+        good = Pack( s, mods, r, f )
+    else
+        if Has( mods, "D" ) then
+            dim as codec.StringResult c = s.cipher.Decrypt( r )
+            if c.IsOk( ) then r = c.Value( ) else f = c.Failure( ) : good = false
+        end if
+        if good andalso Has( mods, "U" ) then
+            dim as codec.StringResult c = codec.Uncompress( r )
+            if c.IsOk( ) then r = c.Value( ) else f = c.Failure( ) : good = false
+        end if
+    end if
+    if good = false then
+        discard Handle( s, f, "ConvertDat", "" )
+        return ""
+    end if
+    if Has( mods, "X" ) then return codec.ToHex( r )
+    return r
+end function
+
+'' One value for slExeBind or slSelBind. ModChars: B blob (default), T text, i 32-bit integer,
+'' I 64-bit integer, D floating point, Z null; with B or T also C, N and A as in slConvertDat.
+public function slBuildBindDat( byref dat as const string, byref mods as const string = "" ) as string
+    dim byref as ThreadState s = Mine( )
+    ClearError( s )
+    dim as string v = dat
+    dim as string kind = trim( mods )
+    if Has( mods, "CNA" ) then
+        dim as SlFailure f
+        if Pack( s, mods, v, f ) = false then discard Handle( s, f, "BuildBindDat", "" )
+        kind = iif( Has( mods, "T" ), "T", "B" )
+    elseif len( kind ) = 0 then
+        kind = "B"
+    end if
+    return codec.BindDat( v, cast( codec.BindKind, asc( kind ) ) )
+end function
+
+'' Is it to go into SQL as it is: a number, ?, null, or quoted already?
+function IsPlain( byref v as const string ) as boolean
+    if v = "?" orelse ucase( v ) = "NULL" then return true
+    if left( v, 1 ) = "'" andalso right( v, 1 ) = "'" then return true
+    if OnlyOf( v, "+-.0123456789" ) = false orelse OnlyOf( v, "+-." ) then return false
+    if CountOf( v, "." ) > 1 orelse CountOf( v, "+-" ) > 1 then return false
+    return cbool( CountOf( v, "+-" ) = 0 orelse instr( "+-", left( v, 1 ) ) > 0 )
+end function
+
+'' The SQL for an insert, or with 'where' for an update ("*" updates every row). The values are
+'' separated by slNUL; one that ends with slVT goes in without quotes whatever it is.
+public function slBuildInsertOrUpdate( byref tableName as const string, byref values as const string, byref columns as const string = "", _
+                                       byref where as const string = "" ) as string
+    ClearError( Mine( ) )
+    dim as string r
+    for n as int32 = 1 to CountOf( values, slNUL ) + 1
+        dim as string v = Part( values, slNUL, n )
+        if len( v ) > 0 andalso right( v, 1 ) = slVT then
+            v = left( v, len( v ) - 1 )
+        elseif len( v ) = 0 orelse IsPlain( v ) = false then
+            dim as string q = "'"
+            for i as integer = 1 to len( v )
+                q &= mid( v, i, 1 )
+                if mid( v, i, 1 ) = "'" then q &= "'"
+            next
+            v = q & "'"
+        end if
+        if n > 1 then r &= ","
+        if len( where ) > 0 then r &= Part( columns, ",", n ) & "="
+        r &= v
+    next
+    if len( where ) > 0 then return "Update " & tableName & " Set " & r & iif( where = "*", "", " Where " & where )
+    return "Insert into " & tableName & iif( len( columns ) > 0, "(" & columns & ")", " " ) & "Values(" & r & ")"
+end function

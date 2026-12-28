@@ -1,0 +1,98 @@
+#module "engine"
+#import "std/outcome"
+#import "sqlitening/slerror"
+using outcome
+using slerror
+'' INI text, read and changed as Windows' own profile calls do it: names without regard to case,
+'' spaces around names and values dropped, one pair of quotes round a value dropped.
+
+const LF = chr( 10 )
+
+'' The line at 'at' (from 1) without its line end; moves 'at' to the next one.
+function IniLine( byref t as const string, byref at as integer ) as string
+    dim as integer e = instr( at, t, LF )
+    if e = 0 then e = len( t ) + 1
+    dim as string s = mid( t, at, e - at )
+    at = e + 1
+    if right( s, 1 ) = chr( 13 ) then s = left( s, len( s ) - 1 )
+    return s
+end function
+
+function IsSection( byref ln as const string, byref nm as string ) as boolean
+    dim as string s = trim( ln )
+    if left( s, 1 ) <> "[" then return false
+    dim as integer e = instr( s, "]" )
+    if e = 0 then e = len( s ) + 1
+    nm = trim( mid( s, 2, e - 2 ) )
+    return true
+end function
+
+function IsEntry( byref ln as const string, byref nm as string, byref value as string ) as boolean
+    dim as string s = trim( ln, any " " & chr( 9 ) )
+    dim as integer e = instr( s, "=" )
+    if e = 0 orelse left( s, 1 ) = ";" then return false
+    nm = trim( left( s, e - 1 ), any " " & chr( 9 ) )
+    value = trim( mid( s, e + 1 ), any " " & chr( 9 ) )
+    dim as string q = left( value, 1 )
+    if len( value ) >= 2 andalso ( q = """" orelse q = "'" ) andalso right( value, 1 ) = q then value = mid( value, 2, len( value ) - 2 )
+    return true
+end function
+
+'' The value of an entry. Without an entry, the names of all in the section; without a section,
+'' the names of all sections; both separated by NUL. SL_INVALID_KEY_OR_NOT_FOUND when not there.
+public function IniGet( byref t as const string, byref section as const string, byref entry as const string ) as StringResult
+    dim as string names, nm, value
+    dim as boolean inside = false, found = cbool( len( section ) = 0 )
+    dim as integer at = 1
+    do while at <= len( t )
+        dim as string ln = IniLine( t, at )
+        if IsSection( ln, nm ) then
+            if len( section ) = 0 then names &= nm & chr( 0 )
+            if inside then exit do                           '' only the first of that name counts
+            inside = cbool( len( section ) > 0 andalso lcase( nm ) = lcase( section ) )
+            if inside then found = true
+        elseif inside andalso IsEntry( ln, nm, value ) then
+            if len( entry ) = 0 then
+                names &= nm & chr( 0 )
+            elseif lcase( nm ) = lcase( entry ) then
+                return Ok( of string, SlFailure )( value )
+            end if
+        end if
+    loop
+    if found = false orelse ( len( section ) > 0 andalso len( entry ) > 0 ) then
+        return Fail( of string, SlFailure )( SlFailure( SL_INVALID_KEY_OR_NOT_FOUND ) )
+    end if
+    return Ok( of string, SlFailure )( left( names, len( names ) - 1 ) )
+end function
+
+'' The text with an entry set. An empty value removes the entry; an empty entry removes the section.
+public function IniPut( byref t as const string, byref section as const string, byref entry as const string, byref value as const string ) as string
+    dim as string nl = iif( len( t ) > 0 andalso instr( t, chr( 13 ) ) = 0, LF, chr( 13 ) & LF )
+    dim as string r, nm, old
+    dim as boolean inside = false, seen = false, done_ = cbool( len( entry ) = 0 orelse len( value ) = 0 )
+    dim as integer insertAt = 0                              '' in r: after the section's last line that is not blank
+    dim as integer at = 1
+    do while at <= len( t )
+        dim as string ln = IniLine( t, at )
+        if IsSection( ln, nm ) then
+            inside = cbool( seen = false andalso lcase( nm ) = lcase( section ) )
+            if inside then
+                seen = true
+                if len( entry ) = 0 then continue do
+            end if
+        elseif inside then
+            if len( entry ) = 0 then continue do
+            if IsEntry( ln, nm, old ) andalso lcase( nm ) = lcase( entry ) then
+                if len( value ) = 0 then continue do
+                if done_ then continue do
+                ln = nm & "=" & value
+                done_ = true
+            end if
+        end if
+        r &= ln & nl
+        if inside andalso len( trim( ln ) ) > 0 then insertAt = len( r )
+    loop
+    if done_ then return r
+    if seen then return left( r, insertAt ) & entry & "=" & value & nl & mid( r, insertAt + 1 )
+    return r & "[" & section & "]" & nl & entry & "=" & value & nl
+end function

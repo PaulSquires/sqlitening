@@ -1,0 +1,442 @@
+# One call per line: name|argument|argument. \hh is a byte in hexadecimal; \7C is the bar itself.
+# calls.bas runs these with the original SQLitening 1.70 and writes calls.out.
+# calls_test.tiko runs them with this package and compares. calls.diff lists the intended differences.
+mods|E0
+isopen
+exe|select 1
+error
+sel|select 1
+changes
+insertid
+close
+open|missing.db3
+isopen
+open|a.db3|C
+isopen
+dbfiles
+exe|create table T1(id integer primary key, Name text, v real, b blob, n)
+changes
+exe|insert into T1 values(1,'one',1.5,x'000102',null);insert into T1 values(2,'two',2,'',7)
+changes
+changes|T
+insertid
+exe|insert into T1 values(1,'dup',0,0,0)
+exe|insert into T1 values(1,'dup',0,0,0)|E0
+error
+exe|selec 1
+exe|insert into nothere values(1)
+exe|
+exe|update T1 set v=v where id=99
+exe|update T1 set v=v where id=99|C
+exe|update T1 set v=v where id>0|C
+changes
+exe|select * from T1
+exe|insert into T1(id) values(50); insert into T1(id) values(1); insert into T1(id) values(51)
+str|select id from T1 order by id
+exe|delete from T1 where id=50
+sel|select * from T1 order by id
+ccount
+cname|0
+cname|2
+cname|6
+cname|-1
+cnum|name
+cnum|NAME
+cnum|nope
+cnvalid|v
+cnvalid|w
+cvalid|5
+cvalid|6
+cvalid|0
+setvalid
+f|1
+row
+f|1
+f|2
+f|3
+f|4
+f|5
+fn|name
+fn|V
+fx|5|N
+fx|4|N
+fx|1|N
+fnx|n|N
+fnx|zz|N
+fx|9
+null|5
+null|4
+null|1
+null|9
+row
+f|2
+f|4
+null|4
+row
+row
+error
+setvalid
+ccount
+cname|1
+null|1
+closeset
+sel|select id from T1|3
+sel|select id from T1|3
+error
+sel|select name from T1|3|C
+setvalid|3
+setvalid|2
+unused
+sel|select 5|0
+unused
+sel|select 6|1
+unused
+row|3
+f|1|3
+row|3|C
+setvalid|3
+row|3
+sel|select id from T1|-1
+sel|select id from T1|32768
+closeset|7
+closeset
+closeset|1
+sel|select id, id from T1
+sel|select id, ID from T1|0|D
+fnx|id
+row
+fnx|id
+closeset
+sel|select id as x, id as xx from T1
+closeset
+sel|select id as aa, id as a, 1 as b from T1
+closeset
+sel|update T1 set v=v
+ccount
+cname|0
+row
+row
+sel|
+row
+sel|select 1; select 2
+row
+f|1
+closeset
+sel|selec
+sel|select * from nothere
+sel|attach 'missing2.db3' as q
+row
+sel|pragma user_version
+row
+f|1
+closeset
+sel|select id from T1|0|B1
+exe|begin
+error
+row
+closeset
+exe|rollback
+sel|select id from T1|0|B
+exe|rollback
+closeset
+bind|3|i
+bind|three|T
+bind|3.25|D
+bind|\00\01|B
+bind||Z
+exebind|insert into T1 values(?,?,?,?,?)
+changes
+str|select id,name,v,hex(b),n,typeof(id),typeof(name),typeof(v),typeof(b),typeof(n) from T1 where id=3
+bind|3|i
+exebind|insert into T1(id) values(?)
+error
+exebind|insert into T1(id) values(4)
+bind|4|i
+bind|5|i
+exebind|insert into T1(id) values(?)
+bind|4|i
+bind|5|i
+bind|6|i
+exebind|insert into T1(id) values(?)|V1
+changes
+bind|7|i
+bind|seven|T
+bind|8|i
+bind|eight|T
+exebind|insert into T1(id,name,n) values(?,?,?)|V2
+str|select id,name,n from T1 where id>3 order by id
+bind|10|i
+bind|10|i
+bind|11|i
+exebind|insert into T1(id) values(?)|V1
+error
+str|select id from T1 where id>9
+raw|abc
+exebind|insert into T1(id) values(?)
+bind|9223372036854775807|I
+exebind|insert into T1(id) values(?)
+insertid
+exe|delete from T1 where id>8
+bind|two|T
+selbind|select id,name from T1 where name=?
+row
+f|1
+row
+bind|2|i
+bind|3|i
+selbind|select id from T1 where id=?
+bind|2|i
+selbind|select id from T1 where id>=? and id<=?|4
+row|4
+closeset|4
+raw|junk
+selbind|select id from T1 where id=?
+raw|\02\00\00\00Qx
+selbind|select id from T1 where id=?
+selbind|select 5
+row
+f|1
+ary|select id,name,n from T1 where id<4 order by id
+ary|select id,name,n from T1 where id<4 order by id|c
+ary|select id,name,n from T1 where id<4 order by id|cN3
+ary|select id,name,n from T1 where id<4 order by id|Q44
+ary|select id,name,n from T1 where id<4 order by id|Q9cN3
+ary|select id from T1 where id<0
+ary|select id from T1 where id<0|c
+ary|select id from T1 where id<0|Q44c
+ary|select id from T1 where id<0|Q44
+ary|selec
+ary|select id, id from T1
+error
+str|select id,name from T1 where id<3 order by id
+str|select id,name from T1 where id<3 order by id|C
+str|select id,name from T1 where id<3 order by id|Q9.13
+str|select id,name from T1 where id<3 order by id|Q.30
+str|select id,name from T1 where id<3 order by id|Q7C
+str|select id,n from T1 where id<3 order by id|N2
+str|select id from T1 where id<0
+str|selec
+error
+exe|create table D(id integer primary key, d)
+exe|insert into D values(1,'2012-07-04 13:14:15');insert into D values(2,'2012-07-04 00:00:00');insert into D values(3,'07/04/2012 01:02 PM');insert into D values(4,'not a date');insert into D values(5,'2012-07-04')
+str|select id,d from D order by id|t2
+str|select id,d from D order by id|z2
+str|select id,d from D order by id|d2
+str|select id,d from D order by id|y2
+convert|abc|N
+mods|K0123456789ABCDEF
+bind|secret|TN
+bind|squeeze squeeze squeeze|TC
+bind|both both both both|CN
+exe|create table E1(a,b,c)
+exebind|insert into E1 values(?,?,?)
+str|select hex(a),hex(b),hex(c),typeof(a),typeof(b),typeof(c) from E1
+str|select a,b,c from E1|D1,3U2,3
+sel|select a,b,c from E1
+row
+fx|1|D
+fx|2|U
+fx|3|DU
+fnx|C|DU
+closeset
+mods|K
+convert|abc|N
+error
+convert|abc|X
+convert|abc
+buildio|T1|1\00two\003\00\00NULL
+buildio|T1|1\00two|id,name
+buildio|T1|1\00it's\00'quoted'\00?\00null|a,b,c,d,e
+buildio|T1|12-3\00-12\00+1.5\001.2.3\00.\00--1\00abc\0B|a,b,c,d,e,f,g
+buildio|T1|1\00two|id,name|id=1
+buildio|T1|1\00two|id,name|*
+buildio|T1|
+buildio|T1|1|id,name|id=1
+buildio|T1|5\0B\006
+tables
+tables|main
+tables|temp
+tables|nothere
+error
+exe|create temp table TT(q)
+tables|temp
+tcols|T1
+tcols|t1
+tcols|nothere
+error
+tvalid|T1
+tvalid|nope
+error
+dvalid
+dvalid|main
+dvalid|nope
+types|select id,name,n from T1 where id<4 order by id
+types|select id from T1 where id<0
+types|selec
+status|3
+status|1
+status|2
+status|4
+status|5
+status|7
+open|b.db3|C
+isopen
+dbfiles
+exe|create table B1(x); insert into B1 values('in b')
+pushdb
+isopen
+exe|select 1
+open|a.db3
+str|select count(*) from sqlite_master
+popdb
+str|select x from B1
+pushdbv
+isopen
+open|a.db3
+popdbv
+str|select x from B1
+popdb
+isopen
+popdbv
+isopen
+attach|a.db3|aa
+attach|missing.db3|bb
+error
+attach|a.db3|aa
+error
+str|select count(*) from aa.D
+tables|aa
+dvalid|aa
+tcols|aa.D
+dbfiles
+exe|detach aa
+exe|attach 'a.db3' as zz
+str|select count(*) from zz.D
+exe|detach zz
+sel|select x from B1|2
+pushset|2
+setvalid|2
+sel|select 'other'|2
+row|2
+f|1|2
+closeset|2
+popset|2
+setvalid|2
+row|2
+f|1|2
+fn|x|2
+closeset|2
+sel|select x from B1|2
+pushsetv|2
+popsetv|2
+row|2
+f|1|2
+closeset|2
+popset|2
+setvalid|2
+pushset|-1
+popset|-1
+copy|c.db3
+error
+copy|c.db3|P-1|main
+copy|c.db3||nothere
+error
+copy|d.db3|A
+str|select x from B1
+exe|insert into B1 values('in d')
+dbfiles
+copy|e.db3|a
+dbfiles
+popdb
+dbfiles
+close
+isopen
+close
+error
+open|c.db3|R
+exe|insert into B1 values(1)
+str|select x from B1
+close
+open|nothere.db3|R
+open|c.db3|f
+str|pragma foreign_keys
+open|c.db3
+str|pragma foreign_keys
+str|pragma busy_timeout
+open|123|C
+isopen
+close
+open
+isopen
+exe|create table m(a)
+tables
+close
+open|:memory:
+exe|create table m(a)
+tables
+close
+getfile|f.bin
+putfile|f.bin|0123456789
+putfile|f.bin|0123456789|C
+getfile|f.bin
+putfile|f.bin\08\083|xy
+getfile|f.bin
+putfile|f.bin\08pw\08-1|END
+getfile|f.bin
+getfile|f.bin\08pw\083,4
+getfile|f.bin\08\0811
+getfile|f.bin\08\0811,100
+getfile|f.bin\08\0850
+putfile|f.bin\08\083|ab|T
+getfile|f.bin
+getfile|f.bin||S
+putfile|:lognote:|a note
+putfile|f.bin|
+getfile|f.bin
+putfile|empty.bin||CD
+getfile|empty.bin
+putfile|t.ini\0BSec1\08Key1|Value 1
+putfile|t.ini\0BSec1\08Key1|Value 1|C
+putfile|t.ini\0BSec1\08Key2|  spaced  
+putfile|t.ini\0BSec2\08K|"quoted"
+getfile|t.ini
+getfile|t.ini\0BSec1\08Key1
+getfile|t.ini\0BSEC1\08KEY1
+getfile|t.ini\0BSec1\08Key2
+getfile|t.ini\0BSec2\08K
+getfile|t.ini\0BSec1\08None
+getfile|t.ini\0BNone\08Key1
+getfile|t.ini\0BSec1
+getfile|t.ini\0BSec1\08
+getfile|t.ini\0B
+putfile|t.ini\0BSec1\08Key1|changed
+getfile|t.ini\0BSec1\08Key1
+putfile|t.ini\0BSec1\08Key1|
+getfile|t.ini\0BSec1\08Key1
+getfile|t.ini
+putfile|t.ini\0BSec1\08|x
+getfile|t.ini
+putfile|t.ini\0BSec1\08|
+getfile|t.ini
+locks|+one
+open|c.db3
+locks|+one||select x from B1|5
+row|5
+f|1|5
+closeset|5
+locks|+one|T1|selec|5
+runproc|AStoreOrder
+runproc|ZNothing
+mods|r
+status|3
+mods|R
+mods|T50
+str|pragma busy_timeout
+exe|create table F1(a primary key); insert into F1 values(1); create table F2(a references F1(a))
+exe|insert into F2 values(9)
+error
+close
+mods|T50
+error
+disconnect
+error

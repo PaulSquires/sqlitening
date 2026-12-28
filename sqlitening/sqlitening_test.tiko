@@ -1,0 +1,163 @@
+#module "sqlitening"
+#import "std/testing"
+#import "std/fs"
+'' What golden/calls.txt cannot say: threads, handles, handlers, the ModChar A.
+
+dim shared as string heard
+dim shared as string made
+
+function Listen( byval number as int32, byref text as const string, byref statement as const string ) as boolean
+    heard &= number & "/" & text & "/" & statement
+    return true
+end function
+
+function CallsFromHandler( byval number as int32, byref text as const string, byref statement as const string ) as boolean
+    heard &= slGetTableNames( )
+    return true
+end function
+
+test "a handler gets a failure that would end the program"
+    heard = ""
+    slOnError( @Listen )
+    testing.ExpectEq( slExe( "x" ), -7 )
+    testing.ExpectEq( heard, "-7/-7 = No open database/Exe x" )
+    testing.ExpectEq( slOpen( "" ), 0 )
+    heard = ""
+    slExe( "nonsense", "E" )                                '' asked for the number: nothing to hear
+    testing.ExpectEq( heard, "" )
+    slSel( "select 1 as a" )
+    testing.ExpectEq( slGetRow( ), -1 )
+    slF( 2 )
+    testing.ExpectEq( heard, "-13/-13 = Invalid column name or number/GetField" )
+    slOnError( nullptr )
+    slClose( )
+end test
+
+test "calls made by a handler do not change the error it was called for"
+    heard = ""
+    slOnError( @CallsFromHandler )
+    slOpen( )
+    slExe( "create table T(a)" )
+    testing.ExpectEq( slExe( "nonsense" ), 1 )
+    testing.ExpectEq( heard, "T" )
+    testing.ExpectEq( slGetErrorNumber( ), 1 )
+    slOnError( nullptr )
+    slClose( )
+end test
+
+sub Other( byval handle_ as any ptr )
+    made = slIsOpen( ) & "," & slGetErrorNumber( )
+    if slOpen( str( cast( uinteger, handle_ ) ), "E" ) <> 0 then
+        made &= ",failed " & slGetErrorNumber( )
+        exit sub
+    end if
+    slExe( "insert into T values( 'from the thread' )", "E" )
+    slClose( )                                              '' not its database to close
+    made &= "," & slIsOpen( ) & "," & slSelStr( "select count(*) from T", "E" )
+end sub
+
+test "another thread uses a database by its handle"
+    slOpen( ":memory:" )
+    slExe( "create table T(a)" )
+    threadwait( threadcreate( @Other, cast( any ptr, slGetHandle( ) ), 1000000 ) )
+    testing.ExpectEq( made, "0,0,-1,1" )
+    testing.ExpectEq( slSelStr( "select a from T" ), "from the thread" )
+    slClose( )
+end test
+
+test "a handle of a closed database is refused"
+    slOpen( )
+    dim as uinteger h = slGetHandle( )
+    testing.Expect( cbool( h <> 0 ) )
+    slClose( )
+    threadwait( threadcreate( @Other, cast( any ptr, h ), 1000000 ) )
+    testing.ExpectEq( made, "0,0,failed -21" )
+end test
+
+dim shared as string folder
+dim shared as int32 failures( 0 to 7 )
+
+sub Writer( byval n as any ptr )
+    dim as integer me_ = cast( integer, n )
+    slOpen( folder & "/many.db3" )
+    for i as integer = 1 to 50
+        if slExe( "insert into T values( " & me_ & "," & i & " )", "E" ) <> 0 then failures( me_ ) += 1
+        slSel( "select count(*) from T where a=" & me_ )
+        if slGetRow( ) = 0 orelse valint( slF( 1 ) ) <> i then failures( me_ ) += 1
+        slCloseSet( )
+    next
+end sub
+
+test "eight threads write to one file"
+    folder = fs.CreateTempDir( "slthreads" ).Value( )
+    slOpen( folder & "/many.db3", "C" )
+    slExe( "pragma journal_mode=wal; create table T(a,b)" )
+    dim as any ptr t( 0 to 7 )
+    for i as integer = 0 to 7
+        t( i ) = threadcreate( @Writer, cast( any ptr, i ), 1000000 )
+    next
+    for i as integer = 0 to 7
+        threadwait( t( i ) )
+        testing.ExpectEq( failures( i ), 0 )
+    next
+    testing.ExpectEq( slSelStr( "select count(*), count(distinct a) from T", "Q44" ), "400,8" )
+    slClose( )
+    testing.Expect( fs.RemoveDirAll( folder ).IsOk( ) )     '' and all eight closed it
+end test
+
+test "the ModChar A encrypts so that a change is noticed"
+    slOpen( )
+    slSetProcessMods( "K1234567890123456" )
+    dim as string sealed = slConvertDat( "secret", "A" ), plain = slConvertDat( "secret", "N" )
+    testing.Expect( cbool( sealed <> slConvertDat( "secret", "A" ) ) )
+    testing.ExpectEq( plain, slConvertDat( "secret", "N" ) )
+    testing.ExpectEq( slConvertDat( sealed, "D" ), "secret" )
+    testing.ExpectEq( slConvertDat( plain, "D" ), "secret" )
+    slExe( "create table T(a)" )
+    slExeBind( "insert into T values(?)", slBuildBindDat( "words words words words", "CA" ) )
+    slSel( "select a from T" )
+    slGetRow( )
+    testing.ExpectEq( slFX( 1, "DU" ), "words words words words" )
+    slCloseSet( )
+    slSetProcessMods( "E0" )
+    sealed[ len( sealed ) - 1 ] = sealed[ len( sealed ) - 1 ] xor 1
+    testing.ExpectEq( slConvertDat( sealed, "D" ), "" )
+    testing.Expect( cbool( slGetErrorNumber( ) <> 0 ) )
+    slSetProcessMods( "e" )
+    slClose( )
+end test
+
+test "slNUL keeps its zero byte wherever it is used"
+    dim as string s = slNUL
+    testing.ExpectEq( len( s ), 1 )
+    s = "a" & slNUL & "b" & slBS & slVT
+    testing.ExpectEq( len( s ), 5 )
+    testing.ExpectEq( slBuildInsertOrUpdate( "T", "1" & slNUL & "it's" ), "Insert into T Values(1,'it''s')" )
+end test
+
+test "a large result comes back whole"
+    dim as string a( )
+    slOpen( )
+    dim as string sql = "with recursive n(i) as (select 1 union all select i+1 from n where i<20000) select i, 'row '||i from n"
+    testing.ExpectEq( slSelAry( sql, a( ) ), 0 )
+    testing.ExpectEq( ubound( a, 2 ), 20000 )
+    testing.ExpectEq( a( 2, 0 ), "'row '||i" )
+    testing.ExpectEq( a( 2, 20000 ), "row 20000" )
+    dim as string t = slSelStr( sql )
+    testing.ExpectEq( right( t, 15 ), "20000" & slBS & "row 20000" )
+    testing.ExpectEq( CountOf( t, slVT ), 19999 )
+    slClose( )
+end test
+
+sub SmallStack( byval unused as any ptr )
+    made = str( slOpen( ":memory:", "E" ) )
+end sub
+
+test "a thread with too small a stack is told so"
+    threadwait( threadcreate( @SmallStack ) )
+#ifdef TIKO_OS_LINUX
+    testing.ExpectEq( made, "-21" )
+#else
+    testing.ExpectEq( made, "0" )
+#endif
+end test

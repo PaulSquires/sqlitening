@@ -1,0 +1,253 @@
+#module "sqlitening"
+#import "std/outcome"
+#import "sqlitening/engine"
+#import "sqlitening/codec"
+#import "sqlitening/slerror"
+using outcome
+using slerror
+'' What each thread has, and the list of databases that are open.
+
+'' -------------------------------------------------------------- open databases
+
+'' One slOpen. Threads that open the same database by its handle keep the first one alive.
+type OpenDb
+    as engine.Database db
+    as int64 id                             '' never used again, so that an old one is known to be old
+    as OpenDb ptr owner                     '' for one opened by handle: whose connection it is
+    as int32 users
+    as OpenDb ptr nextDb
+end type
+
+dim shared as any ptr dbLock
+dim shared as OpenDb ptr firstDb
+dim shared as int64 lastId
+dbLock = mutexcreate( )
+
+function DbNew( ) as OpenDb ptr
+    dim as OpenDb ptr d = new OpenDb
+    mutexlock( dbLock )
+    lastId += 1
+    d->id = lastId
+    d->users = 1
+    d->nextDb = firstDb
+    firstDb = d
+    mutexunlock( dbLock )
+    return d
+end function
+
+sub DbRelease( byval d as OpenDb ptr )
+    do while d <> nullptr
+        mutexlock( dbLock )
+        d->users -= 1
+        dim as boolean last = cbool( d->users = 0 )
+        if last then
+            dim as OpenDb ptr ptr p = @firstDb
+            do while *p <> d
+                p = @( *p )->nextDb
+            loop
+            *p = d->nextDb
+        end if
+        mutexunlock( dbLock )
+        if last = false then exit sub
+        dim as OpenDb ptr owner = d->owner
+        delete d
+        d = owner
+    loop
+end sub
+
+'' The open database with this id, or with this SQLite handle, with one more user; or nullptr.
+function DbFind( byval id as int64, byval sqlite as any ptr ) as OpenDb ptr
+    mutexlock( dbLock )
+    dim as OpenDb ptr d = firstDb
+    do while d <> nullptr
+        if d->id = id orelse ( sqlite <> nullptr andalso d->owner = nullptr andalso d->db.Handle( ) = sqlite ) then
+            d->users += 1
+            exit do
+        end if
+        d = d->nextDb
+    loop
+    mutexunlock( dbLock )
+    return d
+end function
+
+'' -------------------------------------------------------------- one thread's state
+
+const MAX_SET = 32767
+
+type RowSet
+    as engine.Statement st
+    as string names                         '' separated by NUL, as SQLite gives them
+    as string upper                         '' in capitals, with a NUL at each end too
+    as int32 columns
+    as int64 savedId                        '' while it is pushed
+    as RowSet ptr nextSaved
+end type
+
+type HeldDb
+    as OpenDb ptr d
+    as HeldDb ptr nextHeld
+end type
+
+type ThreadState
+    as OpenDb ptr cur                       '' the open database, or nullptr
+    as boolean noRetry
+    as boolean stackSeen                    '' it is large enough
+    as HeldDb ptr held                      '' every database this thread opened and has not closed
+    as RowSet ptr ptr sets
+    as int32 setSlots
+    as RowSet ptr saved                     '' pushed sets
+    as string stack                         '' what was pushed without a variable, one line each
+    as int32 lastNumber
+    as string lastText
+    as boolean remote                       '' slSetProcessMods "L1"
+    as codec.Cipher cipher
+end type
+
+sub Hold( byref s as ThreadState, byval d as OpenDb ptr )
+    dim as HeldDb ptr h = new HeldDb
+    h->d = d
+    h->nextHeld = s.held
+    s.held = h
+end sub
+
+'' Ends this thread's use of a database.
+sub LetGo( byref s as ThreadState, byval d as OpenDb ptr )
+    dim as HeldDb ptr ptr p = @s.held
+    do while *p <> nullptr
+        if ( *p )->d = d then
+            dim as HeldDb ptr h = *p
+            *p = h->nextHeld
+            delete h
+            DbRelease( d )
+            exit sub
+        end if
+        p = @( *p )->nextHeld
+    loop
+end sub
+
+sub CloseAllSets( byref s as ThreadState )
+    for i as int32 = 0 to s.setSlots - 1
+        delete s.sets[ i ]
+        s.sets[ i ] = nullptr
+    next
+end sub
+
+sub StateFree( byval s as ThreadState ptr )
+    CloseAllSets( *s )
+    deallocate( s->sets )
+    do while s->saved <> nullptr
+        dim as RowSet ptr r = s->saved
+        s->saved = r->nextSaved
+        delete r
+    loop
+    do while s->held <> nullptr
+        LetGo( *s, s->held->d )
+    loop
+    delete s
+end sub
+
+'' tiko has no thread-local variables: each system's own slot holds the pointer, and the system
+'' calls StateGone when a thread ends.
+#ifdef TIKO_OS_WINDOWS
+type SlotEnd as sub stdcall( byval p as any ptr )
+extern "Windows"
+    declare function OsSlotNew alias "FlsAlloc" ( byval gone as SlotEnd ) as uint32
+    declare function OsSlotGet alias "FlsGetValue" ( byval slot as uint32 ) as any ptr
+    declare function OsSlotSet alias "FlsSetValue" ( byval slot as uint32, byval p as any ptr ) as int32
+end extern
+dim shared as uint32 slot
+
+sub StateGone stdcall( byval p as any ptr )
+    if p <> nullptr then StateFree( p )
+end sub
+slot = OsSlotNew( @StateGone )
+#else
+type SlotEnd as sub cdecl( byval p as any ptr )
+#ifdef TIKO_OS_MACOS
+type SlotKey as uinteger
+#else
+type SlotKey as uint32
+#endif
+extern "c"
+    declare function OsKeyNew alias "pthread_key_create" ( byval k as SlotKey ptr, byval gone as SlotEnd ) as int32
+    declare function OsSlotGet alias "pthread_getspecific" ( byval k as SlotKey ) as any ptr
+    declare function OsSlotSet alias "pthread_setspecific" ( byval k as SlotKey, byval p as any ptr ) as int32
+end extern
+dim shared as SlotKey slot
+
+sub StateGone cdecl( byval p as any ptr )
+    if p <> nullptr then StateFree( p )
+end sub
+discard OsKeyNew( @slot, @StateGone )
+#endif
+
+'' tiko gives a thread 16 KB of stack on Linux unless threadcreate says otherwise, and SQLite needs
+'' more: without this check the program would crash with nothing to say why.
+const LEAST_STACK = 65536
+
+#ifdef TIKO_OS_LINUX
+extern "c"
+    declare function OsSelf alias "pthread_self" ( ) as uinteger
+    declare function OsThreadAttr alias "pthread_getattr_np" ( byval t as uinteger, byval a as any ptr ) as int32
+    declare function OsAttrStack alias "pthread_attr_getstack" ( byval a as any ptr, byval addr as any ptr ptr, byval size as uinteger ptr ) as int32
+    declare function OsAttrEnd alias "pthread_attr_destroy" ( byval a as any ptr ) as int32
+end extern
+
+function StackIsEnough( ) as boolean
+    dim as uint64 attr( 0 to 15 )               '' a pthread_attr_t is 56 or 64 bytes
+    dim as any ptr address
+    dim as uinteger size
+    if OsThreadAttr( OsSelf( ), @attr( 0 ) ) <> 0 then return true
+    discard OsAttrStack( @attr( 0 ), @address, @size )
+    discard OsAttrEnd( @attr( 0 ) )
+    return cbool( size >= LEAST_STACK )
+end function
+#else
+function StackIsEnough( ) as boolean
+    return true
+end function
+#endif
+
+function Mine( ) byref as ThreadState
+    dim as ThreadState ptr s = OsSlotGet( slot )
+    if s = nullptr then
+        s = new ThreadState
+        discard OsSlotSet( slot, s )
+    end if
+    return *s
+end function
+
+'' The main thread's databases close when the program ends.
+type AtEnd
+    as int32 unused
+    declare destructor( )
+end type
+
+destructor AtEnd( )
+    dim as ThreadState ptr s = OsSlotGet( slot )
+    if s = nullptr then exit destructor
+    discard OsSlotSet( slot, nullptr )
+    StateFree( s )
+end destructor
+
+dim shared as AtEnd closeMain
+
+'' -------------------------------------------------------------- sets
+
+function FindSet( byref s as ThreadState, byval number as int32 ) as RowSet ptr
+    if number < 0 orelse number >= s.setSlots then return nullptr
+    return s.sets[ number ]
+end function
+
+'' number is from 0 to MAX_SET.
+sub PutSet( byref s as ThreadState, byval number as int32, byval r as RowSet ptr )
+    if number >= s.setSlots then
+        dim as int32 slots = iif( number < 16, 16, iif( number * 2 > MAX_SET, MAX_SET + 1, number * 2 ) )
+        s.sets = reallocate( s.sets, slots * sizeof( any ptr ) )
+        for i as int32 = s.setSlots to slots - 1
+            s.sets[ i ] = nullptr
+        next
+        s.setSlots = slots
+    end if
+    s.sets[ number ] = r
+end sub

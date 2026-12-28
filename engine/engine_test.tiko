@@ -229,10 +229,10 @@ test "a statement outlives its database altogether"
     testing.Expect( st.NextRow( ).Value( ) )
 end test
 
-test "ATTACH works only through Attach"
+test "with OPEN_NO_ATTACH, only Attach attaches"
     dim as Folder d
     dim as Database db
-    testing.Require( db.Open( d.File( "a.db3" ), OPEN_CREATE ).IsOk( ) )
+    testing.Require( db.Open( d.File( "a.db3" ), OPEN_CREATE or OPEN_NO_ATTACH ).IsOk( ) )
     testing.Expect( db.Attach( d.File( "b.db3" ), "other" ).IsOk( ) )
     testing.Expect( db.Exec( "create table other.t(a); insert into other.t values(7)" ).IsOk( ) )
     testing.ExpectEq( Rows( db, "select a from other.t" ), "7;" )
@@ -244,12 +244,70 @@ test "ATTACH works only through Attach"
     testing.ExpectFalse( fs.Exists( f ) )
     testing.ExpectEq( Why( db.Exec( "vacuum" ) ), 0 )
     testing.ExpectEq( Why( db.Exec( "detach other" ) ), 0 )
+    testing.Require( db.Open( d.File( "a.db3" ), OPEN_CREATE ).IsOk( ) )
+    testing.ExpectEq( Why( db.Exec( "attach '" & f & "' as c; vacuum main into '" & d.File( "v.db3" ) & "'" ) ), 0 )
+end test
+
+test "Adopt shares a connection and leaves it open"
+    dim as Database a, b
+    testing.Require( a.Open( ":memory:" ).IsOk( ) )
+    testing.Require( a.Exec( "create table t(a); insert into t values(1)" ).IsOk( ) )
+    testing.Require( b.Adopt( a.Handle( ) ).IsOk( ) )
+    testing.ExpectEq( Rows( b, "select a from t" ), "1;" )
+    b.Close( )
+    testing.ExpectEq( Rows( a, "select a from t" ), "1;" )
+end test
+
+test "column names are right at once after the tables change"
+    dim as Database db
+    dim as Statement st
+    testing.Require( db.Open( ":memory:" ).IsOk( ) )
+    testing.Require( db.Exec( "create table t(a)" ).IsOk( ) )
+    dim as string changes( 0 to 3 ) = { "", "alter table t add column b", "alter table t rename column b to c", "begin; alter table t add column d; rollback" }
+    dim as string last( 0 to 3 ) = { "a", "b", "c", "c" }
+    for i as integer = 0 to 3
+        testing.Require( db.Exec( changes( i ) ).IsOk( ) )
+        testing.Require( db.Prepare( st, "select * from t" ).IsOk( ) )
+        testing.ExpectEq( st.ColumnName( st.ColumnCount( ) - 1 ), last( i ) )
+        st.Close( )
+    next
+    '' The same when a Statement makes the change.
+    testing.Require( db.Prepare( st, "alter table t add column e" ).IsOk( ) )
+    testing.ExpectFalse( st.NextRow( ).Value( ) )
+    testing.Require( db.Prepare( st, "select * from t" ).IsOk( ) )
+    testing.ExpectEq( st.ColumnName( st.ColumnCount( ) - 1 ), "e" )
+end test
+
+test "INI text: reading"
+    dim as string t = !"; c\r\n[ One ]\r\nKey = v 1 \r\n;k=z\r\nq='x'\r\n[Two]\r\n[one]\r\nlate=1\r\n"
+    testing.ExpectEq( IniGet( t, "ONE", "key" ).ValueOr( "!" ), "v 1" )
+    testing.ExpectEq( IniGet( t, "one", "q" ).ValueOr( "!" ), "x" )
+    testing.ExpectEq( IniGet( t, "one", "k" ).ValueOr( "!" ), "!" )
+    testing.ExpectEq( IniGet( t, "one", "" ).ValueOr( "!" ), "Key" & chr( 0 ) & "q" )
+    testing.ExpectEq( IniGet( t, "", "" ).ValueOr( "!" ), "One" & chr( 0 ) & "Two" & chr( 0 ) & "one" )
+    testing.ExpectEq( IniGet( t, "three", "" ).ValueOr( "!" ), "!" )
+end test
+
+test "INI text: writing"
+    dim as string t = IniPut( "", "S", "a", "1" )
+    testing.ExpectEq( t, !"[S]\r\na=1\r\n" )
+    t = IniPut( t, "T", "z", "9" )
+    t = IniPut( t, "s", "b", "2" )
+    t = IniPut( t, "S", "A", "3" )
+    testing.ExpectEq( t, !"[S]\r\na=3\r\nb=2\r\n[T]\r\nz=9\r\n" )
+    testing.ExpectEq( IniPut( t, "s", "a", "" ), !"[S]\r\nb=2\r\n[T]\r\nz=9\r\n" )
+    testing.ExpectEq( IniPut( t, "s", "", "" ), !"[T]\r\nz=9\r\n" )
+    testing.ExpectEq( IniPut( t, "none", "", "" ), t )
+    '' A blank line stays between sections, and a file with line feeds only keeps them.
+    testing.ExpectEq( IniPut( !"[S]\na=1\n\n[T]\nz=9", "s", "b", "2" ), !"[S]\na=1\nb=2\n\n[T]\nz=9\n" )
 end test
 
 test "load_extension is refused"
     dim as Database db
     testing.Require( db.Open( ":memory:" ).IsOk( ) )
-    testing.ExpectEq( left( Rows( db, "select load_extension('x')" ), 1 ), "!" )
+    testing.ExpectEq( Rows( db, "select load_extension('x')" ), "!1" )
+    dim as BoolResult r = db.Exec( "select load_extension('x')" )
+    if r.IsOk( ) = false then testing.ExpectEq( r.Failure( ).Text( ), "not authorized" )
 end test
 
 test "CopyTo copies over a file, to a new one, and an attached database"
@@ -343,6 +401,9 @@ test "files: replace, write over, append, read a part"
     testing.Expect( PutFile( f, "abc", 4 ).IsOk( ) )
     testing.Expect( PutFile( f, "end", PUT_APPEND ).IsOk( ) )
     testing.ExpectEq( GetFile( f ).Value( ), "012abc6789end" )
+    testing.Expect( PutFile( f, "MNOP", 9, true ).IsOk( ) )
+    testing.ExpectEq( GetFile( f, 7 ).Value( ), "67MNOP" )
+    testing.Expect( PutFile( f, "012abc6789end" ).IsOk( ) )
     testing.ExpectEq( GetFile( f, 4, 3 ).Value( ), "abc" )
     testing.ExpectEq( GetFile( f, 11, 100 ).Value( ), "end" )
     testing.ExpectEq( GetFile( f, 50 ).Value( ), "" )

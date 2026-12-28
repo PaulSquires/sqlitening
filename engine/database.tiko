@@ -9,6 +9,8 @@ using slerror
 public const OPEN_READ_ONLY = 1
 public const OPEN_CREATE = 2                '' make the file when it is not there
 public const OPEN_NO_FOREIGN_KEYS = 4
+public const OPEN_NO_ATTACH = 8             '' ATTACH and VACUUM INTO in SQL give SL_ATTACH_IS_INVALID: for the server
+public const OPEN_LOAD_EXTENSION = 16       '' allow load_extension() in SQL
 
 public const DEFAULT_BUSY_MS = 10000        '' as in 1.70
 
@@ -18,23 +20,30 @@ public type Database nomove
 
     '' ":memory:" is a database in memory; "" is a temporary one on disk.
     declare function Open( byref path as const string, byval flags as int32 = 0, byval busyMs as int32 = DEFAULT_BUSY_MS ) as BoolResult
+    '' Shares a connection that another Database has open, which must stay open. Close leaves it open.
+    declare function Adopt( byval other as any ptr ) as BoolResult
     declare sub Close( )
     declare const function IsOpen( ) as boolean
 
     '' Runs every statement in the SQL, in order, and stops at the first that fails. Rows are ignored.
     declare function Exec( byref sql as const string ) as BoolResult
     '' Runs one statement with BindDats. With perRow = 0 they are all for one run; otherwise the
-    '' statement runs once for every perRow of them. Stops at the first run that fails.
-    declare function ExecBind( byref sql as const string, byref dats as const string, byval perRow as int32 = 0 ) as BoolResult
+    '' statement runs once for every perRow of them. Stops at the first run that fails: *at is then
+    '' the byte position of that run's first BindDat, from which a second call can go on.
+    declare function ExecBind( byref sql as const string, byref dats as const string, byval perRow as int32 = 0, _
+        byval at as integer ptr = nullptr ) as BoolResult
     '' Makes st ready to step. SQL after the first statement is ignored.
     declare function Prepare( byref st as Statement, byref sql as const string ) as BoolResult
 
-    '' Files are attached only through here: ATTACH and VACUUM INTO in SQL give SL_ATTACH_IS_INVALID.
+    '' Works with OPEN_NO_ATTACH too.
     declare function Attach( byref path as const string, byref asName as const string ) as BoolResult
     '' Copies the database called dbName over the file 'path', making it when needed. Sleeps
     '' sleepMs after every 'pages' pages so that others can write; pages = -1 copies all at once.
     declare function CopyTo( byref path as const string, byref dbName as const string = "main", byval pages as int32 = 100, _
         byval sleepMs as int32 = 25 ) as BoolResult
+    '' The same into 'dst', which is left open.
+    declare function CopyInto( byref dst as Database, byref path as const string, byref dbName as const string = "main", _
+        byval pages as int32 = 100, byval sleepMs as int32 = 25 ) as BoolResult
 
     declare function Changes( ) as int64               '' rows changed by the last statement
     declare function TotalChanges( ) as int64
@@ -64,7 +73,8 @@ end type
 
 '' What the authorizer sees.
 type Guard
-    as boolean allowAttach              '' Attach( ) is running
+    as boolean noAttach                 '' refuse it
+    as boolean schemaChanged            '' names and columns may differ: forget the cached statements
     as boolean refusedAttach            '' the statement just compiled tried to attach
 end type
 
@@ -74,8 +84,14 @@ end type
 function AskGuard cdecl ( byval user as any ptr, byval action as int32, byval a as const zstring ptr, byval b as const zstring ptr, _
                           byval c as const zstring ptr, byval d as const zstring ptr ) as int32
     dim as Guard ptr g = user
-    if action <> SQLITE_ATTACH then return SQLITE_OK
-    if g->allowAttach then return SQLITE_OK
+    select case action
+    case SQLITE_CREATE_INDEX to SQLITE_CREATE_VIEW, SQLITE_DROP_INDEX to SQLITE_DROP_VIEW, SQLITE_ALTER_TABLE, _
+         SQLITE_CREATE_VTABLE, SQLITE_DROP_VTABLE, SQLITE_ATTACH, SQLITE_DETACH, SQLITE_PRAGMA
+        g->schemaChanged = true
+    case SQLITE_TRANSACTION, SQLITE_SAVEPOINT
+        if a <> nullptr andalso *a = "ROLLBACK" then g->schemaChanged = true
+    end select
+    if action <> SQLITE_ATTACH orelse g->noAttach = false then return SQLITE_OK
     if a <> nullptr andalso len( *a ) = 0 then return SQLITE_OK
     g->refusedAttach = true
     return SQLITE_DENY
@@ -88,6 +104,7 @@ type Connection
     as Guard guard
     as Cache cache
     as int32 users
+    as boolean borrowed                 '' db is another Connection's to close
 end type
 
 function ConnFailure( byref c as Connection, byval rc as int32 ) as SlFailure
@@ -141,6 +158,8 @@ function Database.Open( byref path as const string, byval flags as int32, byval 
     if rc = SQLITE_OK then rc = sqlite3_busy_timeout( this.m_conn->db, busyMs )
     if rc = SQLITE_OK then rc = sqlite3_db_config( this.m_conn->db, SQLITE_DBCONFIG_ENABLE_FKEY, iif( ( flags and OPEN_NO_FOREIGN_KEYS ) <> 0, 0, 1 ), nullptr )
     if rc = SQLITE_OK then rc = sqlite3_set_authorizer( this.m_conn->db, @AskGuard, @this.m_conn->guard )
+    if rc = SQLITE_OK andalso ( flags and OPEN_LOAD_EXTENSION ) <> 0 then rc = sqlite3_enable_load_extension( this.m_conn->db, 1 )
+    this.m_conn->guard.noAttach = cbool( ( flags and OPEN_NO_ATTACH ) <> 0 )
     if rc <> SQLITE_OK then
         dim as SlFailure f = ConnFailure( *this.m_conn, rc )
         this.Close( )
@@ -149,11 +168,22 @@ function Database.Open( byref path as const string, byval flags as int32, byval 
     return Done( )
 end function
 
+function Database.Adopt( byval other as any ptr ) as BoolResult
+    this.Close( )
+    if other = nullptr then return Refuse( SL_NO_OPEN_DATABASE )
+    this.m_conn = new Connection
+    this.m_conn->users = 1
+    this.m_conn->borrowed = true
+    '' No cache: the authorizer that says when to forget it reports to the other Connection.
+    this.m_conn->db = other
+    return Done( )
+end function
+
 sub Database.Close( )
     if this.m_conn = nullptr then exit sub
     CacheClear( this.m_conn->cache )
     '' _v2 waits for statements that are still held: they free themselves when they are closed.
-    discard sqlite3_close_v2( this.m_conn->db )
+    if this.m_conn->borrowed = false then discard sqlite3_close_v2( this.m_conn->db )
     this.m_conn->db = nullptr
     ConnRelease( this.m_conn )
     this.m_conn = nullptr
@@ -190,21 +220,24 @@ function Database.Exec( byref sql as const string ) as BoolResult
     return Done( ran )
 end function
 
-function Database.ExecBind( byref sql as const string, byref dats as const string, byval perRow as int32 ) as BoolResult
+function Database.ExecBind( byref sql as const string, byref dats as const string, byval perRow as int32, byval at as integer ptr ) as BoolResult
     if perRow < 0 then return Refuse( SL_INVALID_STRING_OR_REQUEST )
     dim as Statement st
     dim as BoolResult r = this.Prepare( st, sql )
     if r.IsOk( ) = false then return r
-    dim as integer at = 0
+    dim as integer here = 0
+    if at = nullptr then at = @here
     do
-        r = st.Bind( dats, at, perRow )
+        dim as integer nxt = *at
+        r = st.Bind( dats, nxt, perRow )
         if r.IsOk( ) = false then return r
         do
             r = st.NextRow( )
             if r.IsOk( ) = false then return r
         loop while r.Value( )
         st.Reset( )
-    loop while at < len( dats )
+        *at = nxt
+    loop while *at < len( dats )
     return Done( )
 end function
 
@@ -216,7 +249,8 @@ function Database.Attach( byref path as const string, byref asName as const stri
     dim as const zstring ptr tail = nullptr
     dim as string p = path, nm = asName
     dim as BoolResult r
-    this.m_conn->guard.allowAttach = true
+    dim as boolean noAttach = this.m_conn->guard.noAttach
+    this.m_conn->guard.noAttach = false
     dim as int32 rc = ConnCompile( *this.m_conn, "attach ? as ?", -1, h, tail )
     if rc = SQLITE_OK then
         discard sqlite3_bind_text( h, 1, strptr( p ), len( p ), nullptr )
@@ -225,14 +259,19 @@ function Database.Attach( byref path as const string, byref asName as const stri
     end if
     if rc = SQLITE_DONE then r = Done( ) else r = ConnRefuse( *this.m_conn, rc )
     discard sqlite3_finalize( h )
-    this.m_conn->guard.allowAttach = false
+    this.m_conn->guard.noAttach = noAttach
     return r
 end function
 
 function Database.CopyTo( byref path as const string, byref dbName as const string, byval pages as int32, byval sleepMs as int32 ) as BoolResult
+    dim as Database dst
+    return this.CopyInto( dst, path, dbName, pages, sleepMs )
+end function
+
+function Database.CopyInto( byref dst as Database, byref path as const string, byref dbName as const string, byval pages as int32, _
+                            byval sleepMs as int32 ) as BoolResult
     if this.m_conn = nullptr then return Refuse( SL_NO_OPEN_DATABASE )
     if pages = 0 then return Refuse( SL_INVALID_STRING_OR_REQUEST )
-    dim as Database dst
     dim as BoolResult r = dst.Open( path, OPEN_CREATE )
     if r.IsOk( ) = false then return r
     dim as string nm = dbName & chr( 0 )

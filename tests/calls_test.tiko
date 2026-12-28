@@ -1,0 +1,177 @@
+#import "std/testing"
+#import "std/fs"
+#import "sqlitening/sqlitening"
+using sqlitening
+'' Runs golden/calls.txt and compares each result with the one of SQLitening 1.70 in
+'' golden/calls.out. golden/calls.diff has the lines that are meant to differ, and why.
+
+function Un( byref t as const string ) as string
+    dim as string r
+    for i as integer = 1 to len( t )
+        if mid( t, i, 1 ) = "\" then
+            r &= chr( valint( "&h" & mid( t, i + 1, 2 ) ) )
+            i += 2
+        else
+            r &= mid( t, i, 1 )
+        end if
+    next
+    return r
+end function
+
+function Es( byref t as const string, byref home as const string ) as string
+    dim as string r
+    dim as integer i = 0
+    do while i < len( t )
+        if mid( t, i + 1, len( home ) ) = home then
+            r &= "~"
+            i += len( home )
+            continue do
+        end if
+        if t[ i ] < 32 orelse t[ i ] > 126 orelse t[ i ] = asc( "\" ) then r &= "\" & hex( t[ i ], 2 ) else r &= chr( t[ i ] )
+        i += 1
+    loop
+    return r
+end function
+
+function Show( a( ) as string ) as string
+    if ubound( a ) < lbound( a ) then return "empty"
+    dim as string r = "(" & lbound( a ) & " to " & ubound( a )
+    if ubound( a, 0 ) = 2 then
+        r &= ", " & lbound( a, 2 ) & " to " & ubound( a, 2 ) & ")"
+        for j as integer = lbound( a, 2 ) to ubound( a, 2 )
+            for i as integer = lbound( a ) to ubound( a )
+                r &= "<" & a( i, j ) & ">"
+            next
+        next
+        return r
+    end if
+    r &= ")"
+    for i as integer = lbound( a ) to ubound( a )
+        r &= "<" & a( i ) & ">"
+    next
+    return r
+end function
+
+dim shared as string binds, savedDb, savedSet
+
+function RunCall( byref ln as const string ) as string
+    dim as string p( 0 to 6 ), rest = ln & "|", a( ), d, u, keep
+    dim as int32 x, y
+    for i as integer = 0 to 6
+        dim as integer e = instr( rest, "|" )
+        if e > 0 then p( i ) = Un( left( rest, e - 1 ) ) : rest = mid( rest, e + 1 )
+    next
+    keep = binds
+    select case p( 0 )
+    case "mods"      : slSetProcessMods( p( 1 ) )
+    case "isopen"    : return str( slIsOpen( ) )
+    case "open"      : return str( slOpen( p( 1 ), p( 2 ) ) )
+    case "close"     : slClose( )
+    case "exe"       : return str( slExe( p( 1 ), p( 2 ) ) )
+    case "error"     : return slGetError( )
+    case "changes"   : return str( slGetChangeCount( p( 1 ) ) )
+    case "insertid"  : return str( slGetInsertID( ) )
+    case "sel"       : return str( slSel( p( 1 ), valint( p( 2 ) ), p( 3 ) ) )
+    case "row"       : return str( slGetRow( valint( p( 1 ) ), p( 2 ) ) )
+    case "f"         : if slIsColumnNumberValid( valint( p( 1 ) ), valint( p( 2 ) ) ) then return slF( valint( p( 1 ) ), valint( p( 2 ) ) )
+    case "fn"        : if slIsColumnNameValid( p( 1 ), valint( p( 2 ) ) ) then return slFN( p( 1 ), valint( p( 2 ) ) )
+    case "fx"        : return slFX( valint( p( 1 ) ), p( 2 ), valint( p( 3 ) ) )
+    case "fnx"       : return slFNX( p( 1 ), p( 2 ), valint( p( 3 ) ) )
+    case "null"      : return str( slIsFieldNull( valint( p( 1 ) ), valint( p( 2 ) ) ) )
+    case "ccount"    : return str( slGetColumnCount( valint( p( 1 ) ) ) )
+    case "cname"     : return slGetColumnName( valint( p( 1 ) ), valint( p( 2 ) ) )
+    case "cnum"      : return str( slGetColumnNumber( p( 1 ), valint( p( 2 ) ) ) )
+    case "cnvalid"   : return str( slIsColumnNameValid( p( 1 ), valint( p( 2 ) ) ) )
+    case "cvalid"    : return str( slIsColumnNumberValid( valint( p( 1 ) ), valint( p( 2 ) ) ) )
+    case "setvalid"  : return str( slIsSetNumberValid( valint( p( 1 ) ) ) )
+    case "closeset"  : slCloseSet( valint( p( 1 ) ) )
+    case "unused"    : return str( slGetUnusedSetNumber( ) )
+    case "bind"      : d = slBuildBindDat( p( 1 ), p( 2 ) ) : binds &= d : return d
+    case "raw"       : binds = p( 1 )
+    case "exebind"   : binds = "" : return str( slExeBind( p( 1 ), keep, p( 2 ) ) )
+    case "selbind"   : binds = "" : return str( slSelBind( p( 1 ), keep, valint( p( 2 ) ), p( 3 ) ) )
+    case "ary"       : x = slSelAry( p( 1 ), a( ), p( 2 ) ) : return x & " " & Show( a( ) )
+    case "str"       : return slSelStr( p( 1 ), p( 2 ) )
+    case "convert"   : return slConvertDat( p( 1 ), p( 2 ) )
+    case "buildio"   : return slBuildInsertOrUpdate( p( 1 ), p( 2 ), p( 3 ), p( 4 ) )
+    case "tables"    : return slGetTableNames( p( 1 ) )
+    case "tcols"     : return slGetTableColumnNames( p( 1 ) )
+    case "tvalid"    : return str( slIsTableNameValid( p( 1 ) ) )
+    case "dvalid"    : return str( slIsDatabaseNameValid( p( 1 ) ) )
+    case "types"     : return slGetFieldDataTypes( p( 1 ) )
+    case "status"    : return slGetStatus( valint( p( 1 ) ) )
+    case "dbfiles"   : return slGetDatabaseAndFileNames( )
+    case "pushdb"    : slPushDatabase( )
+    case "popdb"     : slPopDatabase( )
+    case "pushdbv"   : slPushDatabase( savedDb )
+    case "popdbv"    : slPopDatabase( savedDb )
+    case "pushset"   : slPushSet( valint( p( 1 ) ) )
+    case "popset"    : slPopSet( valint( p( 1 ) ) )
+    case "pushsetv"  : slPushSet( valint( p( 1 ) ), savedSet )
+    case "popsetv"   : slPopSet( valint( p( 1 ) ), savedSet )
+    case "attach"    : return str( slAttach( p( 1 ), p( 2 ), p( 3 ) ) )
+    case "copy"      : return str( slCopyDatabase( p( 1 ), p( 2 ), p( 3 ) ) )
+    case "getfile"   : d = "before" : x = slGetFile( p( 1 ), d, p( 2 ) ) : return x & " " & d
+    case "putfile"   : return str( slPutFile( p( 1 ), p( 2 ), p( 3 ) ) )
+    case "locks"     : return str( slSetRelNamedLocks( p( 1 ), p( 2 ), p( 3 ), valint( p( 4 ) ), p( 5 ) ) )
+    case "runproc"   : return str( slRunProc( p( 1 ), x, y, d, u, p( 2 ) ) )
+    case "disconnect" : slDisconnect( )
+    case else        : return "?? unknown call"
+    end select
+    return ""
+end function
+
+function ReadLines( byref nm as const string, lines( ) as string ) as integer
+    dim as int32 f = freefile( )
+    if open( nm for input as #f ) <> 0 then return 0
+    dim as integer n = 0
+    redim lines( 1 to 2000 )
+    do until eof( f )
+        dim as string ln
+        line input #f, ln
+        if left( ln, 1 ) = "#" orelse ( len( ln ) = 0 ) then continue do
+        n += 1
+        lines( n ) = ln
+    loop
+    close #f
+    return n
+end function
+
+dim shared as string calls( any ), expected( any ), diffs( any ), problems
+dim shared as integer callCount, diffCount
+
+'' On a thread of its own: when that ends, every database the script left open must be closed.
+sub Script( byval unused as any ptr )
+    dim as string home = curdir( ) & iif( instr( curdir( ), "\" ) > 0, "\", "/" )
+    dim as integer nextDiff = 1
+    for i as integer = 1 to callCount
+        dim as string r = Es( RunCall( calls( i ) ), home )
+        dim as string got = r & " [" & slGetErrorNumber( ) & " " & Es( slGetError( ), home ) & "]", want = expected( i )
+        '' After a success 1.70 gives several texts, this package always one.
+        dim as integer p = instr( want, " [0 0 = " )
+        if p > 0 then want = left( want, p ) & "[0 0 = No error]"
+        dim as string start = i & chr( 9 ) & calls( i ) & chr( 9 )
+        if nextDiff <= diffCount andalso left( diffs( nextDiff ), len( start ) ) = start then
+            if got = want then problems &= "calls.diff has a line too many: " & start & chr( 10 )
+            want = mid( diffs( nextDiff ), len( start ) + 1 )
+            nextDiff += 1
+        end if
+        if got <> want then problems &= "call " & i & ": " & calls( i ) & chr( 10 ) & "      gives " & got & chr( 10 ) & "      not   " & want & chr( 10 )
+    next
+    if nextDiff <> diffCount + 1 then problems &= "calls.diff does not match from: " & diffs( nextDiff ) & chr( 10 )
+end sub
+
+test "the same results as SQLitening 1.70, call by call"
+    callCount = ReadLines( "tests/golden/calls.txt", calls( ) )
+    diffCount = ReadLines( "tests/golden/calls.diff", diffs( ) )
+    testing.Require( cbool( callCount > 400 ) )
+    testing.RequireEq( ReadLines( "tests/golden/calls.out", expected( ) ), callCount )
+    dim as string before = curdir( ), folder = fs.CreateTempDir( "slcalls" ).Value( )
+    testing.RequireEq( chdir( folder ), 0 )
+    threadwait( threadcreate( @Script, nullptr, 1000000 ) )
+    slSetProcessMods( "e" )
+    testing.ExpectEq( chdir( before ), 0 )
+    '' Windows does not delete an open file, so this also says that all databases are closed.
+    testing.Expect( fs.RemoveDirAll( folder ).IsOk( ) )
+    if len( problems ) > 0 then testing.Fail( problems )
+end test

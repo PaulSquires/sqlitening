@@ -1,0 +1,109 @@
+#module "sqlitening"
+'' sqlitening -- one small set of calls for SQLite databases, local or on a server
+''
+''     #import "sqlitening/sqlitening"
+''     using sqlitening
+''
+''     slOpen( "orders.db3", "C" )
+''     slExe( "create table if not exists Parts( PartID integer primary key, Product, Price )" )
+''     slExe( slBuildInsertOrUpdate( "Parts", "1" & slNUL & "Bolt" & slNUL & "0.25" ) )
+''     slSel( "select * from Parts" )
+''     do while slGetRow( )
+''         print slF( 1 ), slFN( "Product" )
+''     loop
+''     slClose( )
+''
+'' The calls, their parameters and their ModChars are those of SQLitening 1.70 for PowerBASIC.
+'' docs/DESIGN.md section 3 says what is different.
+''
+'' ERRORS. Unless a call is given the ModChar E, or slSetProcessMods "E" was called, a failure is
+'' shown and ends the program with exit code 8. slOnError puts a handler of your own in the way.
+''
+'' THREADS. Each thread has its own database, sets, last error and encryption key. Make a series
+'' of calls on one thread: an async task may be moved from one to another.
+'' Start threads with threadcreate( @Proc, parameter, 1000000 ): on Linux tiko's own stack size is
+'' too small for SQLite, and slOpen refuses it.
+''
+''   state.tiko      what each thread has, and the databases that are open
+''   errors.tiko     failures: keeping, showing, asking to retry
+''   database.tiko   connecting, opening, copying, pushing
+''   select.tiko     running SQL, sets and rows
+''   convert.tiko    encryption, compression, BindDats, building SQL
+''   info.tiko       what is in the database
+''   files.tiko      slGetFile, slPutFile and the calls that need a server
+
+public const slBS = chr( 8 )
+public const slVT = chr( 11 )
+
+public const SQLitening_NoOpenDatabase = -7
+public const SQLitening_AccessDenied = -8
+public const SQLitening_FileDoesNotExist = -9
+public const SQLitening_FileOpenGetPutError = -10
+public const SQLitening_LockTimeout = -11
+public const SQLitening_NochangedRows = -12
+public const SQLitening_InvalidColumnNameNumber = -13
+public const SQLitening_InvalidSetNumber = -14
+public const SQLitening_AttachIsInvalid = -15
+public const SQLitening_CanNotConnect = -16
+public const SQLitening_InvalidKeyOrNotFound = -17
+public const SQLitening_SendOrReceiveError = -18
+public const SQLitening_InvalidStringOrRequest = -19
+public const SQLitening_ErrorAtServer = -20
+public const SQLitening_MiscError = -21
+public const SQLitening_MaxConnections = -22
+public const SQLitening_VersionConflict = -23
+'' SQLite's header, which 'engine' brings along, has macros of these names, whatever the case.
+#undef SQLITE_OK
+#undef SQLITE_BUSY
+public const SQLite_OK = 0
+public const SQLite_Busy = 5
+public const SQLite_Dups = 19
+
+'' Written slNUL, as a constant would be. It is not one because tiko drops the zero byte when a
+'' constant is assigned to a string or passed to a call.
+public function slNUL( ) as string
+    return chr( 0 )
+end function
+
+'' -------------------------------------------------------------- small helpers
+
+function Has( byref mods as const string, byref letters as const string ) as boolean
+    return cbool( instr( mods, any letters ) > 0 )
+end function
+
+'' The number that follows a ModChar, or 'other' when the ModChar is not there.
+function ModNumber( byref mods as const string, byref letter as const string, byval other as int32 ) as int32
+    dim as integer p = instr( mods, letter )
+    if p = 0 then return other
+    return valint( mid( mods, p + 1 ) )
+end function
+
+'' Part n, from 1, of a text with separators; "" when there are fewer.
+function Part( byref s as const string, byref sep as const string, byval n as int32 ) as string
+    dim as integer at = 1
+    for i as int32 = 2 to n
+        at = instr( at, s, sep )
+        if at = 0 then return ""
+        at += len( sep )
+    next
+    dim as integer e = instr( at, s, sep )
+    if e = 0 then return mid( s, at )
+    return mid( s, at, e - at )
+end function
+
+function CountOf( byref s as const string, byref letters as const string ) as int32
+    dim as int32 n = 0
+    for i as integer = 1 to len( s )
+        if instr( letters, mid( s, i, 1 ) ) > 0 then n += 1
+    next
+    return n
+end function
+
+function OnlyOf( byref s as const string, byref letters as const string ) as boolean
+    return cbool( CountOf( s, letters ) = len( s ) )
+end function
+
+'' slOpen "name<BS>password": the name.
+function BareName( byref fileName as const string ) as string
+    return Part( fileName, slBS, 1 )
+end function

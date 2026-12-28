@@ -101,20 +101,22 @@ end test
 test "BindDats are read back in order"
     dim as string s = BindDat( "abc", BIND_TEXT ) & BindDat( "", BIND_NULL ) & BindDat( "12", BIND_INT32 )
     dim as integer at = 0
-    dim as BindValue v = NextBindDat( s, at ).Value( )
-    testing.ExpectEq( v.Dat, "abc" ) : testing.ExpectEq( v.Kind, BIND_TEXT )
-    v = NextBindDat( s, at ).Value( )
-    testing.ExpectEq( v.Dat, "" ) : testing.ExpectEq( v.Kind, BIND_NULL )
-    v = NextBindDat( s, at ).Value( )
-    testing.ExpectEq( v.Dat, "12" ) : testing.ExpectEq( v.Kind, BIND_INT32 )
+    dim as BindValue v
+    testing.Expect( NextBindDat( s, at, v ) )
+    testing.ExpectEq( mid( s, v.First + 1, v.Size ), "abc" ) : testing.ExpectEq( v.Kind, BIND_TEXT )
+    testing.Expect( NextBindDat( s, at, v ) )
+    testing.ExpectEq( mid( s, v.First + 1, v.Size ), "" ) : testing.ExpectEq( v.Kind, BIND_NULL )
+    testing.Expect( NextBindDat( s, at, v ) )
+    testing.ExpectEq( mid( s, v.First + 1, v.Size ), "12" ) : testing.ExpectEq( v.Kind, BIND_INT32 )
     testing.ExpectEq( at, len( s ) )
 end test
 
 test "damaged BindDats are refused"
+    dim as BindValue w
     dim as string bad( 0 to 4 ) = { "", "abc", PackU32( 0 ) & "T", PackU32( 9 ) & "Tabc", PackU32( 4 ) & "Qabc" }
     for i as integer = 0 to 4
         dim as integer at = 0
-        testing.ExpectFalse( NextBindDat( bad( i ), at ).IsOk( ) )
+        testing.ExpectFalse( NextBindDat( bad( i ), at, w ) )
         testing.ExpectEq( at, 0 )
     next
 end test

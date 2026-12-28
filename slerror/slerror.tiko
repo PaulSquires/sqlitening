@@ -57,12 +57,12 @@ public function StandardText( byval number_ as int32 ) as string
     case SL_ATTACH_IS_INVALID         : return "Can not use SQL Attach"
     case SL_CAN_NOT_CONNECT           : return "Can not connect"
     case SL_INVALID_KEY_OR_NOT_FOUND  : return "Invalid string/key or key not found"
-    case SL_SEND_OR_RECEIVE_ERROR     : return "Error sending or receiving a message"
+    case SL_SEND_OR_RECEIVE_ERROR     : return "Error sending or receiving TCP message. Normal cause is server/network failure or controls."
     case SL_INVALID_STRING_OR_REQUEST : return "Invalid string or request"
-    case SL_ERROR_AT_SERVER           : return "An error occurred at server -- check server log"
-    case SL_MISC_ERROR                : return "Miscellaneous error"
-    case SL_MAX_CONNECTIONS           : return "Max connections exceeded"
-    case SL_VERSION_CONFLICT          : return "Version conflict"
+    case SL_ERROR_AT_SERVER           : return "An error occurred at server -- check server log."
+    case SL_MISC_ERROR                : return "Miscellaneous error."
+    case SL_MAX_CONNECTIONS           : return "Max connections exceeded."
+    case SL_VERSION_CONFLICT          : return "Version conflict."
     end select
     return "Unknown error"
 end function

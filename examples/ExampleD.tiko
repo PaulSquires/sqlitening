@@ -1,0 +1,67 @@
+#cmdline "-mt"
+#import "sqlitening/sqlitening"
+using sqlitening
+'' Threads: each one has its own open database, sets and last error.
+''
+'' From the folder that holds tiko.toml:   tiko -O2 examples/ExampleD.tiko
+
+const ROWS = 50000                      '' for database 1; twice and three times that for 2 and 3
+
+function FileOf( byval n as integer ) as ustring
+    return "ExampleD_" & n & ".Sld"
+end function
+
+sub FillDatabase( byval number as any ptr )
+    dim as integer n = cast( integer, number )
+    slOpen( FileOf( n ) )
+    slExe( "Begin" )
+    for i as integer = 1 to n * ROWS
+        slExe( slBuildInsertOrUpdate( "T1", "Field 1" & slNUL & "22222" ) )
+    next
+    slExe( "End" )
+    slClose( )
+end sub
+
+sub EmptyAll( )
+    slOpen( FileOf( 1 ), "C" )
+    slExe( "Drop Table If Exists T1" )
+    slExe( "Create Table T1 (F1, F2)" )
+    slCopyDatabase( FileOf( 2 ) )
+    slCopyDatabase( FileOf( 3 ) )
+    slClose( )
+end sub
+
+function CountAll( ) as integer
+    dim as integer total = 0
+    for n as integer = 1 to 3
+        slOpen( FileOf( n ) )
+        total += valint( slSelStr( "Select Count(*) from T1" ) )
+        slClose( )
+    next
+    return total
+end function
+
+EmptyAll( )
+dim as float64 start = timer
+dim as any ptr threads( 1 to 3 )
+for n as integer = 1 to 3
+    '' The stack size matters on Linux, where a thread has only 16 KB unless one is given.
+    threads( n ) = threadcreate( @FillDatabase, cast( any ptr, n ), 1000000 )
+next
+for n as integer = 1 to 3
+    threadwait( threads( n ) )
+next
+dim as float64 seconds = timer - start
+print "3 threads: "; str( CountAll( ) ); " rows in "; str( cast( int32, seconds * 1000 ) ); " ms"
+
+EmptyAll( )
+start = timer
+for n as integer = 1 to 3
+    FillDatabase( cast( any ptr, n ) )
+next
+seconds = timer - start
+print "No threads: "; str( CountAll( ) ); " rows in "; str( cast( int32, seconds * 1000 ) ); " ms"
+
+for n as integer = 1 to 3
+    kill FileOf( n )
+next

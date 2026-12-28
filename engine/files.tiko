@@ -47,8 +47,9 @@ end function
 public const PUT_REPLACE = 0
 public const PUT_APPEND = -1
 
-'' position: PUT_REPLACE, PUT_APPEND, or where to write over what is there. Makes the file when needed.
-public function PutFile( byref path as const string, byref s as const string, byval position as int64 = PUT_REPLACE ) as BoolResult
+'' position: PUT_REPLACE, PUT_APPEND, or where to write over what is there. Makes the file when
+'' needed. cutOff ends the file after the last byte written.
+public function PutFile( byref path as const string, byref s as const string, byval position as int64 = PUT_REPLACE, byval cutOff as boolean = false ) as BoolResult
     if position < PUT_APPEND then return Refuse( SL_INVALID_STRING_OR_REQUEST )
     dim as fs.OpenOptions o
     if position = PUT_REPLACE then
@@ -70,6 +71,7 @@ public function PutFile( byref path as const string, byref s as const string, by
         if r.IsOk( ) = false then return Fail( of boolean, SlFailure )( RefuseFile( r.Failure( ) ) )
         done_ += r.Value( )
     loop
+    if cutOff andalso position > 0 andalso f.SetSize( position - 1 + len( s ) ).IsOk( ) = false then return Refuse( SL_FILE_OPEN_GET_PUT_ERROR )
     if f.Close( ).IsOk( ) = false then return Refuse( SL_FILE_OPEN_GET_PUT_ERROR )
     return Done( )
 end function
