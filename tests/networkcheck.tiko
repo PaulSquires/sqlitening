@@ -1,0 +1,85 @@
+#cmdline "-mt"
+#import "sqlitening/sqlitening"
+using sqlitening
+'' The client of docs/CHECK-1.0.md:
+''
+''     networkcheck SERVER [USER CERTIFICATE] [PORT]     tests a connection; asks for the password
+''     networkcheck SERVER [USER CERTIFICATE] [PORT] wait    then asks every second until the connection breaks
+''
+'' "" for USER and CERTIFICATE: no login. The server must allow new databases, or have a check.db3.
+
+dim shared as int32 mistakes
+
+sub Tell( byref what as const string, byval good as boolean, byref more as const string = "" )
+    if good = false then mistakes += 1
+    print iif( good, "ok      ", "FAILED  " ) & what & iif( len( more ) > 0, ": " & more, "" )
+end sub
+
+function Ms( byval since as double, byval times as int32 = 1 ) as string
+    dim as int64 hundredths = clngint( ( timer - since ) * 100000 / times )
+    return hundredths \ 100 & "." & right( "0" & ( hundredths mod 100 ), 2 ) & " ms"
+end function
+
+if len( command( 1 ) ) = 0 then
+    print "networkcheck SERVER [USER CERTIFICATE] [PORT] [wait]"
+    end 1
+end if
+slSetProcessMods( "E0" )
+if len( command( 2 ) ) > 0 then
+    dim as string pw
+    print "Password (it is shown): ";
+    dim as int32 f = freefile( )
+    open cons for input as #f
+    if eof( f ) = false then line input #f, pw
+    close #f
+    slSetCredentials( command( 2 ), pw, command( 3 ) )
+end if
+
+dim as double t = timer
+dim as int32 e = slConnect( command( 1 ), valint( command( 4 ) ), iif( len( command( 2 ) ) > 0, "S", "" ) )
+Tell( "connect", cbool( e = 0 ), iif( e = 0, Ms( t ), slGetError( ) ) )
+if e <> 0 then end 1
+e = slOpen( "check.db3", "C" )
+Tell( "open check.db3", cbool( e = 0 ), slGetError( ) )
+if e <> 0 then end 1
+Tell( "write", cbool( slExe( "create table if not exists T( n ); insert into T values( 1 )", "C" ) = 0 ), slGetError( ) )
+
+t = timer
+dim as int32 good = 0
+for i as int32 = 1 to 200
+    if slSelStr( "select " & i ) = str( i ) then good += 1
+next
+Tell( "200 small selects", cbool( good = 200 ), Ms( t, 200 ) & " each" )
+
+t = timer
+dim as int64 rows, sum
+e = slSel( "with recursive c( n ) as ( select 1 union all select n + 1 from c where n < 100000 ) select n, 'some text ' || n from c" )
+do while slGetRow( )
+    rows += 1
+    sum += vallng( slF( 1 ) )
+loop
+Tell( "100000 rows", cbool( rows = 100000 andalso sum = 5000050000 ), Ms( t ) )
+
+Tell( "a named lock", cbool( slSetRelNamedLocks( "+Check" ) = 0 andalso slSetRelNamedLocks( "-Check" ) = 0 ), slGetError( ) )
+dim as int32 a, b
+dim as string c, d
+e = slRunProc( "AEntry1", a, b, c, d )
+if e = SQLitening_InvalidStringOrRequest then
+    print "        no library of Procs at this server"
+else
+    Tell( "a Proc", cbool( e = 0 andalso a = 88 ), slGetError( ) )
+end if
+
+if command( 5 ) = "wait" then
+    print "Now stop the server or pull the cable. Asking every second ..."
+    t = timer
+    do while slSelStr( "select 1" ) = "1"
+        t = timer
+        sleep 1000, 1
+    loop
+    Tell( "the broken connection is noticed", cbool( slGetErrorNumber( ) = SQLitening_SendOrReceiveError ), "after " & Ms( t ) & ", " & slGetError( ) )
+end if
+slDisconnect( )
+print
+print iif( mistakes = 0, "Everything worked.", mistakes & " FAILED" )
+end mistakes

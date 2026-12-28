@@ -826,7 +826,7 @@ release) and on Linux x86-64 [ran].
 - **`import-config`** converts the passwords of Procs too.
 - [API.md](API.md), [MIGRATING.md](MIGRATING.md) and [SERVER.md](SERVER.md) are written.
 
-Before 1.0: follow the guides on clean machines; use two physical machines. Also not
+Before 1.0: the list in [CHECK-1.0.md](CHECK-1.0.md), with clean machines and two physical ones. Also not
 tested: a library as part of the Windows service, `convert-text` on a real database of a user, macOS.
 
 ### Phase 7: typed async API (D6)
