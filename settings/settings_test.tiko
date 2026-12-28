@@ -13,7 +13,7 @@ test "every setting is read, and files are relative to the settings file"
     dim as ustring f = NewFolder( ), p = fs.PathJoin( f, "s.toml" )
     discard fs.WriteAllText( p, !"[server]\naddress = \"0.0.0.0\"\nport = 5000\ndata = \"db\"\ncreateDatabases = true\nmaxConnections = 9\n" _
         & !"idleMinutes = -1\nchunkKB = 100\nreadAheadMB = 5\nloginAlways = true\ninsecure = true\n[log]\nfile = \"x.log\"\nmaxKB = 50\nkeep = 2\n" _
-        & !"connections = false\ninvalidMessages = true\n[files]\n\"a.db3\" = { passwords = [ \"one\", \"\" ], readOnly = [ \"two\" ] }\n\"b\" = { readOnly = [ \"r\" ] }\n\"c\" = { }\n" )
+        & !"connections = false\ninvalidMessages = true\n[legacy]\nenabled = true\naddress = \"0.0.0.0\"\nport = 6000\nallow = [ \"10.0.0.7\", \"192.168.1.0/24\" ]\n[files]\n\"a.db3\" = { passwords = [ \"one\", \"\" ], readOnly = [ \"two\" ] }\n\"b\" = { readOnly = [ \"r\" ] }\n\"c\" = { }\n" )
     dim as LoadedResult r = Load( p )
     if r.IsOk( ) = false then testing.ExpectEq( r.Failure( ).Text( ), "" )
     testing.Require( r.IsOk( ) )
@@ -31,6 +31,10 @@ test "every setting is read, and files are relative to the settings file"
     testing.ExpectEq( a.LogFile, fs.PathJoin( f, "x.log" ) )
     testing.ExpectEq( a.LogMaxKB, 50 )
     testing.ExpectEq( a.LogKeep, 2 )
+    testing.Expect( a.Server.LegacyEnabled )
+    testing.ExpectEq( a.Server.LegacyAddress, "0.0.0.0" )
+    testing.ExpectEq( a.Server.LegacyPort, 6000 )
+    testing.ExpectEq( a.Server.LegacyAllow, "10.0.0.7,192.168.1.0/24" )
     testing.ExpectEq( a.Server.Files( 0 ).Passwords, "one," )
     testing.ExpectEq( a.Server.Files( 0 ).ReadOnly, "two" )
     testing.ExpectEq( a.Server.Files( 1 ).Passwords, NO_PASSWORD )
@@ -40,10 +44,10 @@ end test
 
 test "what is wrong is said, with its place"
     dim as ustring f = NewFolder( ), p = fs.PathJoin( f, "s.toml" )
-    dim as ustring bad( 0 to 7 ) = { !"[server]\nprot = 1\n", !"[server]\nport = 70000\n", !"[server]\nport = \"x\"\n", !"[sever]\n", !"port = 1\n", _
-        !"[server\n", !"[files]\na = { password = [ \"x\" ] }\n", !"[tls]\ncertificate = \"none.pem\"\n" }
-    dim as string says( 0 to 7 ) = { "prot", "65535", "65535", "sever", "before the first section", "line 1", "readOnly", "none.pem" }
-    for i as int32 = 0 to 7
+    dim as ustring bad( 0 to 8 ) = { !"[server]\nprot = 1\n", !"[server]\nport = 70000\n", !"[server]\nport = \"x\"\n", !"[sever]\n", !"port = 1\n", _
+        !"[server\n", !"[files]\na = { password = [ \"x\" ] }\n", !"[tls]\ncertificate = \"none.pem\"\n", !"[legacy]\nallow = \"10.0.0.7\"\n" }
+    dim as string says( 0 to 8 ) = { "prot", "65535", "65535", "sever", "before the first section", "line 1", "readOnly", "none.pem", "192.168.1.7" }
+    for i as int32 = 0 to 8
         discard fs.WriteAllText( p, bad( i ) )
         dim as LoadedResult r = Load( p )
         testing.ExpectFalse( r.IsOk( ) )
@@ -74,12 +78,12 @@ test "accounts are kept, and a secret in the data folder is refused"
 end test
 
 test "the settings file of 1.70 becomes one that loads"
-    dim as ustring old = !"[General]\r\nPort = Default\r\nHosts = LocalHost, 192.168.1.9\r\nLogConnDcon=Yes\r\nCreateDatabaseAllowed=Yes\r\n" _
+    dim as ustring old = !"[General]\r\nPort = 51240\r\nHosts = LocalHost, 192.168.1.9\r\nLogConnDcon=Yes\r\nCreateDatabaseAllowed=Yes\r\n" _
         & !"MaxChunkSize=\r\nMaxConnections=12\r\nConnectionTimeOut=-1\r\n\r\n[FACT]\r\nTest.Sld = Goffy, Another,   ReadOnly%Password, \r\n" _
         & !">AEntry1 = pass\r\nData\\New.Jpg = *\r\nT.Dat =\r\nN.Dat = !\r\nR.Dat = a%\r\n[Documentation]\r\nPort = 1\r\n free text\r\n"
     dim as Array( of ustring ) notes
     dim as Loaded a = FromOld( old, notes )
-    testing.ExpectEq( notes.Count( ), 2 )
+    testing.ExpectEq( notes.Count( ), 3 )
     testing.Expect( cbool( a.Server.LogConnections andalso a.Server.CreateDatabases ) )
     dim as ustring f = NewFolder( ), p = fs.PathJoin( f, "s.toml" )
     discard fs.WriteAllText( p, ToText( a ) )
@@ -88,6 +92,10 @@ test "the settings file of 1.70 becomes one that loads"
     dim as Loaded b = r.ValueOr( Defaults( "" ) )
     testing.ExpectEq( b.Server.Address, "0.0.0.0" )
     testing.ExpectEq( b.Server.Port, 51235 )
+    testing.ExpectFalse( b.Server.LegacyEnabled )
+    testing.ExpectEq( b.Server.LegacyAddress, "0.0.0.0" )
+    testing.ExpectEq( b.Server.LegacyPort, 51240 )
+    testing.ExpectEq( b.Server.LegacyAllow, "" )
     testing.ExpectEq( b.Server.MaxConnections, 12 )
     testing.ExpectEq( b.Server.IdleMinutes, -1 )
     testing.RequireEq( ubound( b.Server.Files ), 4 )

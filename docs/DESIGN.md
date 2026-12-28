@@ -1,7 +1,8 @@
 # SQLitening for tiko: design and implementation plan
 
-Status: **phases 0 to 4 built, 2026-12-28: the `sl*` calls work in local mode and through the new server,
-with encryption and accounts, and as a Windows service. The Linux service is untested (section 9, phase 4).**
+Status: **phases 0 to 5 built, 2026-12-28: the `sl*` calls work in local mode and through the new server,
+with encryption and accounts, and as a Windows service. Unmodified programs can use it with the 1.70 DLLs.
+The Linux service is untested (section 9, phase 4).**
 
 Section 2 records those decisions. The rest of the document follows them.
 
@@ -297,7 +298,6 @@ The server never uses these paths. It always handles errors itself.
 | `wire` | Protocol messages and framing, shared by client and server |
 | `client` | Connecting, TLS, login, requests |
 | `server` | Listeners, sessions, locks, permissions, procs, admin, logging |
-| `legacy` | The 1.70 protocol, translated to the same server calls |
 
 Local and remote mode sit behind one `Session` interface. The `sl*` layer does not know which it is
 using. The server runs the same `engine` as local mode, so the two cannot drift apart.
@@ -342,7 +342,7 @@ One package holds all the modules and the server program. This was built and run
 sqlitening/
     tiko.toml               one package, with the server as a build target
     sqlitening/             the public sl* module
-    engine/  codec/  wire/  client/  server/  legacy/
+    engine/  codec/  wire/  client/  server/
     main/                   the sqlitening program
 ```
 
@@ -484,11 +484,11 @@ invalidMessages = false
 [files]
 "orders.db3" = { passwords = [ "secret" ], readOnly = [ "viewer" ] }
 
-[legacy]                    # the 1.70 protocol; phase 5, refused until then
+[legacy]                    # the 1.70 protocol
 enabled = false
 address = "127.0.0.1"
 port = 51234
-allow = [ "192.168.1.0/24" ]
+allow = [ ]                 # such as [ "192.168.1.7", "10.0.0.0/24" ]; this computer always may
 ```
 
 A name that is not known is an error. Users are in `accounts.toml`, which `sqlitening user` writes.
@@ -604,12 +604,12 @@ that needs OpenSSL 3 at run time, which tiko's TLS already needs.
 ### 8.1 Keeping a PowerBASIC program (D1)
 
 1. Install the new server and run `import-config`.
-2. Set `enabled = true` under `[legacy]`, and list the allowed addresses.
+2. Set `enabled = true` under `[legacy]`. For a network also set its address, and list the allowed addresses.
 3. Stop the old service and start the new one on port 51234.
 
-The legacy listener answers everything a 1.70 client can ask: selects, statements, binds, files, locks,
-procs and status. The protocol was captured, decoded and replayed from a separate client [ran].
-Appendix C describes it. Tests will run original clients against both servers and compare the results.
+The legacy listener answers what a 1.70 client can ask: selects, statements, binds, files, locks and
+status. Procs follow in phase 6; until then `slRunProc` gives -19. Appendix C describes the protocol, and
+[SERVER.md](SERVER.md) what differs for these programs. Section 9, phase 5 has the comparison.
 
 Programs using clients older than 1.70 must first update to 1.70, as the original already requires.
 
@@ -760,6 +760,32 @@ on a clean machine. `tiko test` passes 82 tests on Windows
 *Done when:* the original example programs, unmodified, run against the new server and give the same
 results as against the original server.
 
+**Built 2026-12-28.** `server/legacy.tiko` turns each old request into the new one that does the same, so
+both kinds of client share the rules for files, waiting and reading ahead. Results [ran]:
+
+- **The four original examples** ran unmodified on both servers. Texts and databases are the same, but for
+  one thing: example C selects a column that its `Group By` leaves open, and SQLite 3.54.0 takes it from
+  another row than 3.7.13. Plain SQLite does so without any server.
+- **The 439 calls** of `calls.txt`, through the original DLLs, give the same on both servers except for those
+  in `tests/golden/legacy.diff`: newer SQLite wording, and errors of the original that are not repeated.
+- **Speed** with the original DLLs, all on one machine: 100,000 rows in 0.21 s (original server 0.36 s). A
+  single-row select stays at 18 ms, because the old DLL waits that long itself.
+- **Load:** 20 clients for 20 seconds, 18,059 requests with inserts, locks and sets given up halfway.
+  Every total was exact.
+- **Network:** the original DLL on Windows used the server in WSL, with settings from `import-config`. It was
+  refused until its address was in `allow` and `sqlitening reload` had run.
+
+Choices:
+
+- A client that sends nothing for three minutes is dropped, as in the original. The old DLL gives a sign of
+  life every two minutes, which does not count as using the connection.
+- The old client does not tell the server when it closes a set. A set ends when its number is used again, or
+  with its database.
+- All these clients have the role `writer`, on this computer too.
+- Names of files that are not UTF-8 are read as code page 1252.
+
+Not tested: two physical machines, clients on Windows versions before 11, and programs that use Procs.
+
 ### Phase 6: procs, exits, migration tools, documentation
 
 Includes the API reference, migration guide and server guide. *Done when:* version 1.0 is ready.
@@ -789,7 +815,7 @@ Tests use only databases they create themselves.
 
 | Risk | Response |
 | --- | --- |
-| The legacy protocol has details the source does not make obvious | Basic traffic is captured and decoded (appendix C). Procs, exits and lock waiting are not. Keep phase 5 separate, so it cannot delay the rest |
+| The legacy protocol has details the source does not make obvious | Settled in phase 5 for all but Procs and exits, which follow in phase 6 |
 | tiko is before 1.0 and may change | Pin the compiler version. Report problems upstream |
 | A user's database depends on FTS3 or R-Tree | `check-db` reports it. The migration guide says so at the start |
 | Users rely on behaviour nobody wrote down | Comparison tests, and an early local-mode release for feedback |
@@ -874,3 +900,12 @@ number as data. The victim is disconnected the next time the server checks its c
 connection.
 
 The client asks for the error text separately (request 6), which costs a second round trip.
+
+**Other details** that phase 5 settled, all used by the original DLLs:
+
+- **Named locks** (4) sends four texts with their lengths: names, ModChars, a select and its ModChars. If the
+  locks are set and there is a select, the reply is that of the select.
+- **Copy** (13) names two open databases, the second as value 2: the client opens the copy itself first.
+- **Changes** (9, 10) come back in the 16 bits of the result.
+- **Sign of life** (24) has only the first seven bytes, and no answer.
+- **Opening `*` and a handle** uses the database of another connection.

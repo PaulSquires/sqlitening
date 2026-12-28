@@ -1,0 +1,47 @@
+#module "server"
+#import "std/testing"
+#import "std/net"
+#import "sqlitening/engine"
+
+function Allowed( byref ip as const string, byref list as const string ) as boolean
+    return IsInRanges( net.ParseIp( ip ).ValueOr( net.IpAddress( ) ), list )
+end function
+
+test "address lists"
+    testing.Expect( Allowed( "192.168.1.7", "10.0.0.1, 192.168.1.7" ) )
+    testing.ExpectFalse( Allowed( "192.168.1.8", "10.0.0.1,192.168.1.7" ) )
+    testing.Expect( Allowed( "192.168.1.255", "192.168.1.0/24" ) )
+    testing.ExpectFalse( Allowed( "192.168.2.0", "192.168.1.0/24" ) )
+    testing.Expect( Allowed( "10.1.2.3", "10.0.0.0/15" ) )
+    testing.ExpectFalse( Allowed( "10.2.0.0", "10.0.0.0/15" ) )
+    testing.Expect( Allowed( "8.8.8.8", "0.0.0.0/0" ) )
+    testing.ExpectFalse( Allowed( "fe80::1", "0.0.0.0/0" ) )
+    testing.Expect( Allowed( "fd00::5", "fd00::/8" ) )
+    testing.ExpectFalse( Allowed( "10.0.0.1", "" ) )
+    testing.ExpectEq( BadRange( "10.0.0.1, 192.168.0.0/16" ), "" )
+    testing.ExpectEq( BadRange( "" ), "" )
+    dim as string bad( 0 to 6 ) = { "10.0.0", "10.0.0.0/33", "10.0.0.0/", "10.0.0.0/2x", "pc7", "10.0.0.0/-1", "10.0.0.1,,10.0.0.2" }
+    for i as int32 = 0 to 6
+        testing.Expect( cbool( len( BadRange( bad( i ) ) ) > 0 ) )
+    next
+end test
+
+test "names in Windows' Western code page become UTF-8, and UTF-8 stays"
+    testing.ExpectEq( NameFromOld( "plain.db3" ), "plain.db3" )
+    testing.ExpectEq( NameFromOld( "Gr" & chr( &hF6, &hDF ) & "e" & chr( &h80 ) ), "Gr" & chr( &hC3, &hB6, &hC3, &h9F ) & "e" & chr( &hE2, &h82, &hAC ) )
+    testing.ExpectEq( NameFromOld( "Gr" & chr( &hC3, &hB6 ) ), "Gr" & chr( &hC3, &hB6 ) )
+    testing.ExpectEq( FileFromOld( chr( &hF6, 8, &hF6 ) ), chr( &hC3, &hB6, 8, &hF6 ) )        '' the password as it is
+end test
+
+test "rows in the old form"
+    dim as engine.Database db
+    testing.Require( db.Open( ":memory:" ).IsOk( ) )
+    dim as engine.Statement st
+    testing.Require( db.Prepare( st, "select null, '', 'ab', printf('%.*c', 253, 'x') union all select 1, 2, 3, printf('%.*c', 254, 'y')" ).IsOk( ) )
+    dim as engine.ChunkWriter w
+    testing.Require( w.Fill( st, 100000 ).IsOk( ) )
+    dim as string first = chr( 254, 0, 2 ) & "ab" & chr( 253 ) & string( 253, "x" )
+    dim as string second = chr( 1 ) & "1" & chr( 1 ) & "2" & chr( 1 ) & "3" & chr( 255, 254, 0, 0, 0 ) & string( 254, "y" )
+    testing.Expect( cbool( RowsToOld( w.Bytes( ), 4 ) = OldText( first ) & OldText( second ) ) )
+    testing.ExpectEq( RowsToOld( "", 4 ), "" )
+end test

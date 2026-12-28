@@ -181,6 +181,10 @@ public type Splitter
     '' True when a whole message was there. False when more bytes are needed, or IsBad( ).
     declare function TakeMessage( byref h as Header, byref body as string ) as boolean
     declare const function IsBad( ) as boolean          '' too large, or not a message at all
+    '' The bytes themselves, for messages of another kind.
+    declare const function Waiting( ) as integer
+    declare const function Peek( byval n as integer ) as string
+    declare function Take( byval n as integer ) as string
     as integer MaxSize = 268435456                      '' of a body, compressed or not
 private:
     as string m_buf                                     '' larger than what is in it
@@ -234,6 +238,24 @@ function Splitter.TakeMessage( byref h as Header, byref body as string ) as bool
         body = c.Value( )
     end if
     return true
+end function
+
+const function Splitter.Waiting( ) as integer
+    return this.m_end - this.m_at
+end function
+
+const function Splitter.Peek( byval n as integer ) as string
+    return mid( this.m_buf, this.m_at + 1, n )
+end function
+
+function Splitter.Take( byval n as integer ) as string
+    dim as string r = this.Peek( n )
+    this.m_at += n
+    if len( this.m_buf ) > 1048576 andalso this.m_at = this.m_end then
+        this.m_buf = ""
+        this.m_at = 0 : this.m_end = 0
+    end if
+    return r
 end function
 
 const function Splitter.IsBad( ) as boolean

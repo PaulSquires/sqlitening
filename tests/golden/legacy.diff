@@ -1,0 +1,32 @@
+# Calls whose result differs when the original DLLs of 1.70 use this server and not the original one.
+# Each line has the number of the call, the call, the result here, and the result there. Made by hand with
+# calls.bas, which has to be compiled with PowerBASIC, on 2026-12-28. All other calls gave the same.
+# SQLite words these differently today.
+20	exe|insert into T1 values(1,'dup',0,0,0)	19 [19 19 = UNIQUE constraint failed: T1.id]	19 [19 19 = PRIMARY KEY must be unique]
+21	exe|insert into T1 values(1,'dup',0,0,0)|E0	19 [19 19 = UNIQUE constraint failed: T1.id]	19 [19 19 = PRIMARY KEY must be unique]
+22	error	19 = UNIQUE constraint failed: T1.id [19 19 = UNIQUE constraint failed: T1.id]	19 = PRIMARY KEY must be unique [19 19 = PRIMARY KEY must be unique]
+31	exe|insert into T1(id) values(50); insert into T1(id) values(1); insert into T1(id) values(51)	19 [19 19 = UNIQUE constraint failed: T1.id]	19 [19 19 = PRIMARY KEY must be unique]
+148	exebind|insert into T1(id) values(?)	19 [19 19 = UNIQUE constraint failed: T1.id]	19 [19 19 = PRIMARY KEY must be unique]
+149	error	19 = UNIQUE constraint failed: T1.id [19 19 = UNIQUE constraint failed: T1.id]	19 = PRIMARY KEY must be unique [19 19 = PRIMARY KEY must be unique]
+153	exebind|insert into T1(id) values(?)	25 [25 25 = column index out of range]	25 [25 25 = bind or column index out of range]
+154	bind|4|i	\02\00\00\00i4 [0 0 = column index out of range]	\02\00\00\00i4 [0 0 = bind or column index out of range]
+155	bind|5|i	\02\00\00\00i5 [0 0 = column index out of range]	\02\00\00\00i5 [0 0 = bind or column index out of range]
+156	bind|6|i	\02\00\00\00i6 [0 0 = column index out of range]	\02\00\00\00i6 [0 0 = bind or column index out of range]
+185	bind|2|i	\02\00\00\00i2 [0 0 = column index out of range]	\02\00\00\00i2 [0 0 = bind or column index out of range]
+433	exe|insert into F2 values(9)	19 [19 19 = FOREIGN KEY constraint failed]	19 [19 19 = foreign key constraint failed]
+434	error	19 = FOREIGN KEY constraint failed [19 19 = FOREIGN KEY constraint failed]	19 = foreign key constraint failed [19 19 = foreign key constraint failed]
+# The original server says nothing when a row of several fails, and goes on with the next.
+157	exebind|insert into T1(id) values(?)|V1	19 [19 19 = UNIQUE constraint failed: T1.id]	0 [0 0 = (description not available)]
+158	changes	0 [0 0 = (description not available)]	1 [0 0 = (description not available)]
+164	str|select id,name,n from T1 where id>3 order by id	4\08\08\0B7\08seven\08\0B8\08eight\08 [0 0 = (description not available)]	4\08\08\0B5\08\08\0B6\08\08\0B7\08seven\08\0B8\08eight\08 [0 0 = (description not available)]
+168	exebind|insert into T1(id) values(?)|V1	19 [19 19 = UNIQUE constraint failed: T1.id]	0 [0 0 = (description not available)]
+169	error	19 = UNIQUE constraint failed: T1.id [19 19 = UNIQUE constraint failed: T1.id]	0 = (description not available) [0 0 = (description not available)]
+170	str|select id from T1 where id>9	10 [0 0 = (description not available)]	10\0B11 [0 0 = (description not available)]
+# The original sends the number wrong.
+175	insertid	9.22337203685478E+18 [0 0 = (description not available)]	-9.22337203685478E+18 [0 0 = (description not available)]
+# The original sends nothing for a value that does not fit, and ends the connection.
+184	selbind|select id from T1 where id=?	25 [25 25 = column index out of range]	-18 [-18 -18 = Error sending or receiving TCP message. Normal cause is server/network failure or controls.]
+# SQLite never waits at the server: the server does. 3.7.13 has no answer to this.
+362	str|pragma busy_timeout	0 [0 0 = (description not available)]	 [0 0 = (description not available)]
+431	str|pragma busy_timeout	0 [0 0 = (description not available)]	 [0 0 = (description not available)]
+# slGetStatus( 2 ) has a time and names in it, and the address that the server sees, not one from the client.

@@ -28,6 +28,7 @@ using slerror
 ''   locks.tiko      named locks
 ''   access.tiko     which files a client may use
 ''   accounts.tiko   users, passwords, and settings that change while it runs
+''   legacy.tiko     clients of SQLitening 1.70, on a port of their own
 
 public type FileRule
     as string Name                              '' relative to DataFolder
@@ -71,6 +72,12 @@ public type Settings
     as boolean LogConnections = true            '' connecting and disconnecting
     as boolean LogInvalid                       '' what is not from a SQLitening client
     as FileRule Files( any )
+    '' For programs with the DLLs of 1.70. No encryption and no login: only this computer and the
+    '' addresses in LegacyAllow, separated by commas, such as "192.168.1.0/24, 10.0.0.7".
+    as boolean LegacyEnabled
+    as string LegacyAddress = "127.0.0.1"
+    as int32 LegacyPort = 51234
+    as string LegacyAllow
     '' Gives the settings anew when an administrator asks for it. nullptr: they can not change.
     as function( byref s as Settings ) as BoolResult Reload
 end type
@@ -96,9 +103,9 @@ dim shared as string dataRoot                   '' DataFolder without links, end
 dim shared as LoopState loops( 0 to MAX_LOOPS - 1 )
 dim shared as int32 loopCount
 dim shared as int32 state                       '' 0 not running, 1 starting, 2 running, 3 stopping
-dim shared as int32 listenPort
+dim shared as int32 listenPort, legacyListenPort
 dim shared as SlFailure startFailure
-dim shared as string startedAt, listenText
+dim shared as string startedAt, listenText, legacyText
 
 sub LogLine( byref text as const string )
     if config.Log = nullptr then exit sub
@@ -117,6 +124,11 @@ end function
 '' The port in use, once the server runs; else 0.
 public function Port( ) as int32
     return iif( StateNow( ) = 2, listenPort, 0 )
+end function
+
+'' The one for clients of 1.70, or 0.
+public function LegacyPortInUse( ) as int32
+    return iif( StateNow( ) = 2, legacyListenPort, 0 )
 end function
 
 '' For a program that runs the server on a thread of its own: true once it takes connections,
@@ -144,7 +156,7 @@ sub Adopt( byval p as any ptr )
     discard async.StartSub( Serve( c ) )
 end sub
 
-async sub AcceptAll( byval lis as aio.TcpListener )
+async sub AcceptAll( byval lis as aio.TcpListener, byval isLegacy as boolean )
     dim as int32 turn = 0
     do
         dim as Conn ptr c = nullptr
@@ -165,6 +177,13 @@ async sub AcceptAll( byval lis as aio.TcpListener )
             c->address = a.Value( ).Ip.ToString( )
             c->isLocal = a.Value( ).Ip.IsLoopback( )
         end if
+        c->isLegacy = isLegacy
+        if isLegacy andalso ( a.IsOk( ) = false orelse LegacyAllows( a.Value( ).Ip ) = false ) then
+            if config.LogConnections then LogLine( "Refused " & c->address & " (1.70): its address is not in the list 'allow'" )
+            c->stream.Close( )
+            delete c
+            continue do
+        end if
         ConnRegister( c )
         c->loopIndex = turn
         turn = ( turn + 1 ) mod loopCount
@@ -175,7 +194,8 @@ end sub
 async function LoopMain( byval index as int32 ) as int32
     __tko_atomic_store( @loops( index ).lp, async.CurrentLoop( ), 2 )
     dim as aio.TcpListener lis
-    dim as async.Task accepting
+    dim as aio.TcpListener oldLis
+    dim as async.Task accepting, acceptingOld
     dim as boolean isAccepting = false
     if index = 0 then
         for i as int32 = 1 to loopCount - 1
@@ -190,12 +210,28 @@ async function LoopMain( byval index as int32 ) as int32
             started = b.IsOk( )
             if b.IsOk( ) = false then startFailure = SlFailure( SL_CAN_NOT_CONNECT, b.Failure( ).Message( ) )
         end if
+        legacyListenPort = 0
+        legacyText = ""
+        if started andalso config.LegacyEnabled then
+            dim as net.NetResultBool b = oldLis.Bind( net.SocketAddress( net.ParseIp( config.LegacyAddress ).Value( ), config.LegacyPort ) )
+            if b.IsOk( ) then
+                legacyListenPort = oldLis.LocalAddress( ).Value( ).Port
+            else
+                started = false
+                startFailure = SlFailure( SL_CAN_NOT_CONNECT, "For clients of 1.70: " & b.Failure( ).Message( ) )
+            end if
+        end if
         if started then
             listenPort = lis.LocalAddress( ).Value( ).Port
             listenText = config.Address & ":" & listenPort
             LogLine( "Listening on " & listenText & ", data in " & dataRoot )
             __tko_atomic_store( @state, 2, 3 )
-            accepting = async.StartSub( AcceptAll( lis ) )
+            accepting = async.StartSub( AcceptAll( lis, false ) )
+            if config.LegacyEnabled then
+                legacyText = "legacy" & chr( 8 ) & config.LegacyAddress & ":" & legacyListenPort & chr( 11 )
+                LogLine( "Listening for clients of 1.70 on " & config.LegacyAddress & ":" & legacyListenPort )
+                acceptingOld = async.StartSub( AcceptAll( oldLis, true ) )
+            end if
             isAccepting = true
         else
             __tko_atomic_store( @state, 3, 3 )
@@ -208,7 +244,10 @@ async function LoopMain( byval index as int32 ) as int32
         tick += 1
         if tick mod 20 = 0 then Sweep( loops( index ).firstConn )
     loop
-    if isAccepting then accepting.Cancel( )
+    if isAccepting then
+        accepting.Cancel( )
+        if legacyListenPort <> 0 then acceptingOld.Cancel( )
+    end if
     '' A connection just accepted may still be on its way here, so go by the common list.
     do
         dim as Conn ptr c = loops( index ).firstConn
@@ -235,6 +274,9 @@ public function Run( byref s as const Settings ) as BoolResult
     ForgetLogins( )
     startedAt = date( ) & " " & time( )
     if s.Insecure then LogLine( "WARNING: insecure: connections need no encryption" & iif( HasAccounts( ), "", " and no login" ) )
+    if s.LegacyEnabled andalso net.ParseIp( s.LegacyAddress ).Value( ).IsLoopback( ) = false then
+        LogLine( "WARNING: clients of 1.70 may connect over the network from " & s.LegacyAllow & ", without encryption and login" )
+    end if
     if fs.CreateDirAll( s.DataFolder ).IsOk( ) = false orelse fs.CanonicalPath( s.DataFolder ).IsOk( ) = false then
         return Refuse( SlFailure( SL_FILE_OPEN_GET_PUT_ERROR, "Can not use the data folder " & s.DataFolder ) )
     end if

@@ -1,0 +1,654 @@
+#module "server"
+#import "std/async"
+#import "std/aio"
+#import "std/containers"
+#import "std/net"
+#import "std/outcome"
+#import "sqlitening/codec"
+#import "sqlitening/engine"
+#import "sqlitening/slerror"
+#import "sqlitening/wire"
+using containers
+using outcome
+using slerror
+'' The protocol of SQLitening 1.70, for programs that use the original DLLs. Appendix C of
+'' docs/DESIGN.md describes it.
+''
+'' A request is turned into the one of the new protocol that does the same, so that the rules for
+'' files, waiting and reading ahead are the same for both. It has a listener of its own, no
+'' encryption and no login, so only the addresses in Settings.LegacyAllow may connect.
+
+enum LegacyCode
+    OLD_SELECT
+    OLD_EXEC
+    OLD_EXEC_BIND
+    OLD_FETCH
+    OLD_LOCKS
+    OLD_BUSY_MS
+    OLD_ERROR_TEXT
+    OLD_ERROR_NUMBER
+    OLD_INSERT_ID
+    OLD_CHANGES
+    OLD_TOTAL_CHANGES
+    OLD_ATTACH
+    OLD_CLOSE
+    OLD_COPY
+    OLD_SELECT_BIND
+    OLD_TYPES                           '' up to here: with the handle of an open database
+    OLD_CONNECT
+    OLD_OPEN
+    OLD_DISCONNECT
+    OLD_GET_FILE
+    OLD_PUT_FILE
+    OLD_RUN_PROC
+    OLD_STATUS
+    OLD_ADMIN
+    OLD_STILL_HERE                      '' every two minutes, and never answered
+end enum
+
+const OLD_HEAD = 15                     '' size, flags, code, value 1, value 2
+const OLD_VERSION = 17000
+const OLD_SILENT_SECONDS = 180          '' a client that is alive sends something before that
+const OLD_LEAST_TO_COMPRESS = 1024
+
+'' -------------------------------------------------------------- who may connect
+
+'' "192.168.1.0/24" or "192.168.1.7". False when it is neither.
+function ParseRange( byref s as const string, byref ip as net.IpAddress, byref bits as int32 ) as boolean
+    dim as integer e = instr( s, "/" )
+    dim as string host = s
+    if e > 0 then host = left( s, e - 1 )
+    dim as net.NetResultIp r = net.ParseIp( host )
+    if r.IsOk( ) = false then return false
+    ip = r.Value( )
+    dim as int32 most = iif( ip.IsV4( ), 32, 128 )
+    bits = most
+    if e = 0 then return true
+    dim as string n = mid( s, e + 1 )
+    if len( n ) = 0 orelse len( n ) > 3 then return false
+    for i as integer = 0 to len( n ) - 1
+        if n[ i ] < asc( "0" ) orelse n[ i ] > asc( "9" ) then return false
+    next
+    bits = valint( n )
+    return cbool( bits <= most )
+end function
+
+'' The first entry of the list that is not an address, or "".
+function BadRange( byref list as const string ) as string
+    dim as string rest = list
+    do while len( rest ) > 0
+        dim as string one = trim( Part( rest, ",", 1 ) )
+        rest = mid( rest, len( Part( rest, ",", 1 ) ) + 2 )
+        dim as net.IpAddress ip
+        dim as int32 bits
+        if len( one ) = 0 orelse ParseRange( one, ip, bits ) = false then return """" & one & """"
+    loop
+    return ""
+end function
+
+function IsInRanges( byref ip as const net.IpAddress, byref list as const string ) as boolean
+    dim as string rest = list
+    dim as Array( of ubyte ) a = ip.Bytes( )
+    do while len( rest ) > 0
+        dim as string one = Part( rest, ",", 1 )
+        rest = mid( rest, len( one ) + 2 )
+        dim as net.IpAddress first
+        dim as int32 bits
+        if ParseRange( trim( one ), first, bits ) = false then continue do
+        dim as Array( of ubyte ) b = first.Bytes( )
+        if a.Count( ) <> b.Count( ) then continue do
+        dim as boolean same = true
+        for i as int32 = 0 to a.Count( ) - 1
+            dim as int32 n = bits - i * 8
+            if n <= 0 then exit for
+            dim as int32 mask = iif( n >= 8, 255, ( 255 shl ( 8 - n ) ) and 255 )
+            if ( a[ i ] and mask ) <> ( b[ i ] and mask ) then same = false
+        next
+        if same then return true
+    loop
+    return false
+end function
+
+function LegacyAllows( byref ip as const net.IpAddress ) as boolean
+    dim as net.IpAddress plain = ip.Unmap( )
+    if plain.IsLoopback( ) then return true
+    mutexlock( rulesMutex )
+    dim as string list = config.LegacyAllow
+    mutexunlock( rulesMutex )
+    return IsInRanges( plain, list )
+end function
+
+'' -------------------------------------------------------------- texts and rows
+
+function IsUtf8( byref s as const string ) as boolean
+    dim as integer i = 0
+    do while i < len( s )
+        dim as int32 more = 0
+        if s[ i ] >= &hF0 andalso s[ i ] < &hF5 then
+            more = 3
+        elseif s[ i ] >= &hE0 andalso s[ i ] < &hF0 then
+            more = 2
+        elseif s[ i ] >= &hC2 andalso s[ i ] < &hE0 then
+            more = 1
+        elseif s[ i ] > 127 then
+            return false
+        end if
+        for k as int32 = 1 to more
+            if i + k >= len( s ) orelse ( s[ i + k ] and &hC0 ) <> &h80 then return false
+        next
+        i += more + 1
+    loop
+    return true
+end function
+
+'' Names from a PowerBASIC program are in Windows' Western code page; here they are UTF-8.
+function NameFromOld( byref s as const string ) as string
+    if IsUtf8( s ) then return s
+    '' What 1252 has in place of the control characters 128 to 159.
+    static as const uint16 special( 0 to 31 ) = { _
+        &h20AC, &h81, &h201A, &h0192, &h201E, &h2026, &h2020, &h2021, &h02C6, &h2030, &h0160, &h2039, &h0152, &h8D, &h017D, &h8F, _
+        &h90, &h2018, &h2019, &h201C, &h201D, &h2022, &h2013, &h2014, &h02DC, &h2122, &h0161, &h203A, &h0153, &h9D, &h017E, &h0178 }
+    dim as string r
+    for i as integer = 0 to len( s ) - 1
+        dim as uint32 u = s[ i ]
+        if u >= 128 andalso u < 160 then u = special( u - 128 )
+        if u < 128 then
+            r &= chr( u )
+        elseif u < &h800 then
+            r &= chr( &hC0 or ( u shr 6 ), &h80 or ( u and 63 ) )
+        else
+            r &= chr( &hE0 or ( u shr 12 ), &h80 or ( ( u shr 6 ) and 63 ), &h80 or ( u and 63 ) )
+        end if
+    next
+    return r
+end function
+
+'' "name<BS>password..." with the name converted.
+function FileFromOld( byref s as const string ) as string
+    dim as integer e = 0
+    do while e < len( s ) andalso s[ e ] <> 8 andalso s[ e ] <> 11
+        e += 1
+    loop
+    return NameFromOld( left( s, e ) ) & mid( s, e + 1 )
+end function
+
+'' A chunk of rows in the old form: each row its length, then for each value a byte with its
+'' length, or 254 for null, or 255 and the length as four bytes. In two rounds: size, then bytes.
+function RowsToOld( byref chunk as const string, byval columns as int32 ) as string
+    if columns < 1 orelse len( chunk ) = 0 then return ""
+    dim as string r
+    dim as ubyte ptr q = nullptr
+    dim as integer total = 0
+    for round as int32 = 1 to 2
+        if round = 2 then
+            r = space( total )
+            q = strptr( r )
+        end if
+        dim as const ubyte ptr p = strptr( chunk ), finish = p + len( chunk )
+        do while p < finish
+            dim as ubyte ptr rowStart = q
+            if q <> nullptr then q += 4 else total += 4
+            for c as int32 = 1 to columns
+                dim as uint64 v = 0
+                dim as int32 shift = 0
+                do
+                    v or= culngint( *p and 127 ) shl shift
+                    shift += 7
+                    p += 1
+                loop while p[ -1 ] > 127
+                dim as integer n = iif( v = 0, 0, v - 1 )
+                dim as integer head = iif( n > 253, 5, 1 )
+                if q = nullptr then
+                    total += head + n
+                else
+                    if n > 253 then
+                        dim as uint32 n32 = n
+                        q[ 0 ] = 255
+                        fb_memcopy( q[ 1 ], n32, 4 )
+                    else
+                        q[ 0 ] = iif( v = 0, 254, n )
+                    end if
+                    if n > 0 then fb_memcopy( q[ head ], *p, n )
+                    q += head + n
+                end if
+                p += n
+            next
+            if q <> nullptr then
+                dim as uint32 size = q - rowStart - 4
+                fb_memcopy( *rowStart, size, 4 )
+            end if
+        loop
+    next
+    return r
+end function
+
+'' -------------------------------------------------------------- answers
+
+function OldResult( byval number as int32 ) as string
+    return chr( number and 255, ( number shr 8 ) and 255 )
+end function
+
+function OldAnswer( byval number as int32, byval value as uint32, byref dat as const string = "" ) as string
+    return OldResult( number ) & codec.PackU32( value ) & dat
+end function
+
+function OldFrame( byref answer as const string, byval mayCompress as boolean ) as string
+    if mayCompress andalso len( answer ) >= OLD_LEAST_TO_COMPRESS then
+        dim as codec.StringResult z = codec.Compress( answer )      '' begins with the size, as the old form does
+        if z.IsOk( ) andalso len( z.Value( ) ) < len( answer ) then
+            return codec.PackU32( len( z.Value( ) ) + 5 ) & chr( 1 ) & z.Value( )
+        end if
+    end if
+    return codec.PackU32( len( answer ) + 5 ) & chr( 0 ) & answer
+end function
+
+'' A text with its length in front, out of s. False when it is not there.
+function TakeText( byref s as const string, byref at as integer, byref t as string ) as boolean
+    if at + 4 > len( s ) then return false
+    dim as int64 n = codec.UnpackU32( s, at )
+    if n > len( s ) - at - 4 then return false
+    t = mid( s, at + 5, n )
+    at += 4 + n
+    return true
+end function
+
+function OldText( byref s as const string ) as string
+    return codec.PackU32( len( s ) ) & s
+end function
+
+function BadOldRequest( ) as BoolResult
+    return Refuse( SlFailure( SL_INVALID_STRING_OR_REQUEST ) )
+end function
+
+'' -------------------------------------------------------------- requests
+
+function OldSetId( byval handle as uint32, byval setNumber as uint32 ) as int64
+    return ( cast( int64, handle ) shl 32 ) or setNumber
+end function
+
+sub LoadFrom( byref q as wire.Unpacker, byref p as const wire.Packer )
+    dim as string s = p.Bytes( )
+    q.Load( s )
+end sub
+
+function OldSelect( byval c as Conn ptr, byval handle as uint32, byval setNumber as uint32, byref dat as const string, byval withDats as boolean ) as BoolResult
+    dim as string sql, mods, dats
+    dim as integer at = 0
+    if TakeText( dat, at, sql ) = false orelse TakeText( dat, at, mods ) = false then return BadOldRequest( )
+    if withDats andalso TakeText( dat, at, dats ) = false then return BadOldRequest( )
+    dim as int64 id = OldSetId( handle, setNumber )
+    '' The old client closes a set without telling the server, and then uses its number again.
+    DropSet( c, id )
+    dim as int32 begin = -1
+    dim as int64 firstSize = 0
+    dim as integer m = instr( mods, "B" )
+    if m > 0 then begin = valint( mid( mods, m + 1 ) )
+    if m > 0 andalso begin <> 1 andalso begin <> 2 then begin = 0
+    m = instr( mods, "F" )
+    if m > 0 then firstSize = vallng( mid( mods, m + 1 ) ) * 1000
+    if firstSize <= 0 orelse firstSize > 200000000 then firstSize = cast( int64, config.ChunkKB ) * 500
+    dim as wire.Packer p, a
+    dim as wire.Unpacker q
+    p.Number( handle ) : p.Number( id ) : p.Text( sql ) : p.Text( dats ) : p.Number( begin ) : p.Number( firstSize ) : p.Number( 0 )
+    LoadFrom( q, p )
+    dim as BoolResult r = DoSelect( c, q, a )
+    if r.IsOk( ) = false then return r
+    LoadFrom( q, a )
+    discard q.Number( )
+    dim as int32 columns = q.Number( )
+    dim as string names
+    for i as int32 = 1 to columns
+        names &= iif( i > 1, chr( 0 ), "" ) & q.Text( )
+    next
+    dim as uint32 more = q.Number( )
+    c->answer = OldAnswer( 0, 0, OldText( names ) & OldText( RowsToOld( q.Text( ), columns ) ) & codec.PackU32( more ) )
+    c->mustRelease = cbool( instr( mods, "R" ) > 0 )
+    return r
+end function
+
+function OldFetch( byval c as Conn ptr, byval handle as uint32, byval setNumber as uint32 ) as BoolResult
+    dim as int64 id = OldSetId( handle, setNumber )
+    do
+        dim as RowSet ptr s = FindSet( c, id )
+        dim as int32 columns = iif( s = nullptr, 0, s->columns )
+        dim as wire.Packer p, a
+        dim as wire.Unpacker q
+        p.Number( id )
+        LoadFrom( q, p )
+        dim as BoolResult r = DoFetch( c, q, a )
+        if r.IsOk( ) = false then return r
+        LoadFrom( q, a )
+        dim as uint32 more = q.Number( )
+        dim as string rows = q.Text( )
+        '' To the old client an answer with -1 always has a row, and one with 0 is the end.
+        if len( rows ) > 0 then
+            c->answer = OldAnswer( -1, 0, OldText( RowsToOld( rows, columns ) ) & codec.PackU32( more ) )
+            return r
+        end if
+        if more = 0 then return r
+    loop
+end function
+
+function OldOpen( byval c as Conn ptr, byval flags as uint32, byref dat as const string ) as BoolResult
+    dim as string nm = Part( dat, chr( 8 ), 1 ), pw = Part( dat, chr( 8 ), 2 )
+    dim as wire.Packer p, a
+    dim as wire.Unpacker q
+    dim as boolean inherits = cbool( left( nm, 1 ) = "*" )
+    dim as BoolResult r
+    if inherits then
+        p.Number( vallng( mid( nm, 2 ) ) )
+        p.Number( -1 )
+        LoadFrom( q, p )
+        r = DoOpenHandle( c, q, a )
+    else
+        p.Text( NameFromOld( nm ) )
+        p.Text( pw )
+        '' SQLite's flags: 1 read only, 4 create.
+        p.Number( iif( ( flags and 1 ) <> 0, engine.OPEN_READ_ONLY, iif( ( flags and 4 ) <> 0, engine.OPEN_CREATE, 0 ) ) )
+        p.Number( engine.DEFAULT_BUSY_MS )
+        LoadFrom( q, p )
+        r = DoOpen( c, q, a )
+    end if
+    if r.IsOk( ) = false then return r
+    LoadFrom( q, a )
+    c->answer = OldAnswer( 0, q.Number( ), iif( inherits, chr( 1 ), "" ) )
+    return r
+end function
+
+'' The old client opens the copy first, and then asks to fill it.
+function OldCopy( byval c as Conn ptr, byval d as ServerDb ptr, byval copyHandle as uint32, byref dat as const string ) as BoolResult
+    dim as ServerDb ptr n = DbOf( c, copyHandle )
+    if n = nullptr then return Refuse( SlFailure( SL_NO_OPEN_DATABASE ) )
+    if len( dat ) < 8 orelse n = d then return BadOldRequest( )
+    dim as int32 pages = codec.UnpackU32( dat, 0 ), sleepMs = codec.UnpackU32( dat, 4 )
+    if sleepMs > 1000 then sleepMs = 1000
+    ReadAllSets( c )
+    SetRunning( c, d )
+    '' SQLite can not give a file in write-ahead mode the page size of another.
+    if n->db.JournalMode( ) = "wal" then discard n->db.Exec( "pragma journal_mode=delete" )
+    dim as engine.BoolResult r = d->db.CopyOver( n->db, mid( dat, 9 ), pages, sleepMs )
+    if r.IsOk( ) then return Done( )
+    if r.Failure( ).Number( ) = SQLITE_BUSY_CODE then return Refuse( r.Failure( ) )
+    return Refuse( SlFailure( SL_MISC_ERROR ) )
+end function
+
+function OldCount( byval n as int64 ) as int32
+    '' The old answer has room for 16 bits. 1.70 cuts off the rest, so that 65536 rows are none.
+    return iif( n > 32767, 32767, n )
+end function
+
+function DoOldRequest( byval c as Conn ptr ) as BoolResult
+    dim as int32 kind = c->request.kind
+    dim as uint32 v1 = codec.UnpackU32( c->request.body, 0 ), v2 = codec.UnpackU32( c->request.body, 4 )
+    dim as string dat = mid( c->request.body, 9 )
+    dim as ServerDb ptr d = nullptr
+    c->answer = OldResult( 0 )
+    c->mustRelease = false
+    if kind <= OLD_TYPES then
+        d = DbOf( c, v1 )
+        if d = nullptr then return Refuse( SlFailure( SL_NO_OPEN_DATABASE ) )
+    end if
+    dim as wire.Packer p, a
+    dim as wire.Unpacker q
+    select case kind
+    case OLD_SELECT, OLD_SELECT_BIND
+        return OldSelect( c, v1, v2, dat, cbool( kind = OLD_SELECT_BIND ) )
+    case OLD_EXEC
+        c->mustRelease = cbool( ( v2 and 1 ) <> 0 )
+        p.Number( v1 ) : p.Text( dat ) : p.Number( 0 )
+        LoadFrom( q, p )
+        return DoExec( c, false, q )
+    case OLD_EXEC_BIND
+        c->mustRelease = cbool( ( v2 and 1 ) <> 0 )
+        dim as string sql
+        dim as integer at = 4
+        if TakeText( dat, at, sql ) = false then return BadOldRequest( )
+        p.Number( v1 ) : p.Text( rtrim( sql, chr( 0 ) ) ) : p.Text( mid( dat, at + 1 ) )
+        p.Number( cast( int32, codec.UnpackU32( dat, 0 ) ) ) : p.Number( 0 )
+        LoadFrom( q, p )
+        return DoExec( c, true, q )
+    case OLD_FETCH
+        return OldFetch( c, v1, v2 )
+    case OLD_BUSY_MS
+        d->busyMs = cast( int32, v2 )
+    case OLD_ERROR_TEXT
+        c->answer = OldAnswer( 0, 0, iif( len( d->lastText ) > 0, d->lastText, "not an error" ) )
+    case OLD_ERROR_NUMBER
+        c->answer = OldResult( d->lastNumber )
+    case OLD_INSERT_ID
+        c->answer = OldAnswer( 0, 0, str( d->db.LastInsertId( ) ) )
+    case OLD_CHANGES
+        c->answer = OldResult( OldCount( d->db.Changes( ) ) )
+    case OLD_TOTAL_CHANGES
+        c->answer = OldResult( OldCount( d->db.TotalChanges( ) ) )
+    case OLD_ATTACH
+        dim as string file = Part( dat, chr( 11 ), 1 )
+        p.Number( v1 ) : p.Text( NameFromOld( Part( file, chr( 8 ), 1 ) ) ) : p.Text( Part( file, chr( 8 ), 2 ) ) : p.Text( Part( dat, chr( 11 ), 2 ) )
+        LoadFrom( q, p )
+        return DoAttach( c, q )
+    case OLD_CLOSE
+        dim as RowSet ptr s = c->sets
+        do while s <> nullptr
+            dim as RowSet ptr following = s->nextSet
+            if s->d = d then DropSet( c, s->id )
+            s = following
+        loop
+        SetRunning( c, nullptr )
+        DbClose( c, v1 )
+    case OLD_COPY
+        return OldCopy( c, d, v2, dat )
+    case OLD_TYPES
+        dim as string sql
+        dim as integer at = 0
+        if TakeText( dat, at, sql ) = false then return BadOldRequest( )
+        dim as BoolResult r = DoTypes( d, sql, a )
+        if r.IsOk( ) = false then return r
+        LoadFrom( q, a )
+        c->answer = OldAnswer( 0, 0, q.Text( ) )
+    case OLD_CONNECT
+        c->answer = OldAnswer( 0, cast( uint32, -1 ), str( c->number ) )
+    case OLD_OPEN
+        return OldOpen( c, v1, dat )
+    case OLD_DISCONNECT
+    case OLD_GET_FILE
+        p.Text( FileFromOld( dat ) )
+        LoadFrom( q, p )
+        dim as BoolResult r = DoGetFile( q, a )
+        if r.IsOk( ) = false then return r
+        LoadFrom( q, a )
+        c->answer = OldAnswer( 0, 0, q.Text( ) )
+    case OLD_PUT_FILE
+        dim as integer e = instr( dat, chr( 7 ) )
+        if e = 0 then return BadOldRequest( )
+        p.Text( FileFromOld( left( dat, e - 1 ) ) )
+        p.Text( mid( dat, e + 1 ) )
+        p.Number( iif( ( v1 and 2 ) <> 0, wire.PUT_CREATE, 0 ) or iif( ( v1 and 4 ) <> 0, wire.PUT_DELETE_EMPTY, 0 ) _
+            or iif( ( v1 and 8 ) <> 0, wire.PUT_CUT_OFF, 0 ) )
+        LoadFrom( q, p )
+        return DoPutFile( c, q )
+    case OLD_RUN_PROC
+        '' No Procs yet. The client takes its parameters back from the answer.
+        dim as string nm, t3, t4
+        dim as integer at = 8
+        if TakeText( dat, at, nm ) = false orelse TakeText( dat, at, t3 ) = false orelse TakeText( dat, at, t4 ) = false then return BadOldRequest( )
+        c->answer = OldAnswer( SL_INVALID_STRING_OR_REQUEST, 0, left( dat, 8 ) & OldText( t3 ) & OldText( t4 ) )
+    case OLD_STATUS
+        select case v2
+        case 1, 2 : c->answer = OldAnswer( 0, 0, StatusText( v2 ) )
+        case 4    : c->answer = OldAnswer( 0, 0, "Yes" )
+        case 6    : c->answer = OldAnswer( 0, 0, "1.70.0.0" & chr( 11 ) & engine.SqliteVersion( ) )
+        case else : return BadOldRequest( )
+        end select
+    case OLD_ADMIN
+        '' Listing is what slGetStatus does too; ending connections and reloading need a login.
+        return Refuse( SlFailure( SL_ACCESS_DENIED ) )
+    case else
+        return BadOldRequest( )
+    end select
+    return Done( )
+end function
+
+'' On the thread pool.
+function OldJob( byval c as Conn ptr ) as BoolResult
+    c->waitHelps = false
+    dim as BoolResult r = DoOldRequest( c )
+    dim as int32 kind = c->request.kind
+    if kind <= OLD_TYPES andalso kind <> OLD_ERROR_TEXT andalso kind <> OLD_ERROR_NUMBER andalso kind <> OLD_BUSY_MS then
+        '' The old client asks for the text of an error with a request of its own.
+        dim as ServerDb ptr d = DbOf( c, codec.UnpackU32( c->request.body, 0 ) )
+        if d <> nullptr then
+            d->lastNumber = 0
+            d->lastText = ""
+            if r.IsOk( ) = false andalso r.Failure( ).Number( ) > 0 then        '' only SQLite's, as in 1.70
+                d->lastNumber = r.Failure( ).Number( )
+                d->lastText = r.Failure( ).Text( )
+            end if
+        end if
+    end if
+    SetRunning( c, nullptr )
+    if r.IsOk( ) = false then
+        c->answer = OldResult( r.Failure( ).Number( ) )
+        NoteWait( c, r )
+    end if
+    c->answer = OldFrame( c->answer, c->mayCompress )
+    return r
+end function
+
+'' -------------------------------------------------------------- the connection
+
+async sub SendOld( byval c as Conn ptr, byval number as int32 )
+    await Send( c, OldFrame( OldResult( number ), false ) )
+end sub
+
+'' The first request. False: the connection ends.
+async function GreetOld( byval c as Conn ptr ) as boolean
+    if c->request.kind <> OLD_CONNECT then
+        if config.LogInvalid then LogLine( "Connection " & c->number & " from " & c->address & " (1.70) did not connect first" )
+        await SendOld( c, iif( c->request.kind = OLD_ADMIN, SL_ACCESS_DENIED, SL_SEND_OR_RECEIVE_ERROR ) )
+        return false
+    end if
+    dim as string dat = mid( c->request.body, 9 )
+    mutexlock( connMutex )              '' lists of connections are made on other threads
+    c->user = NameFromOld( Part( dat, chr( 8 ), 1 ) )
+    c->computer = NameFromOld( Part( dat, chr( 8 ), 2 ) )
+    mutexunlock( connMutex )
+    dim as int32 number = -1
+    if codec.UnpackU32( c->request.body, 0 ) <> OLD_VERSION then number = SL_VERSION_CONFLICT
+    if c->refused then number = SL_MAX_CONNECTIONS
+    if number = -1 then
+        c->greeted = true
+        c->role = ROLE_WRITER
+        c->mayCompress = cbool( c->isLocal = false )
+        Allow( c )
+        if config.LogConnections then LogLine( "Connection " & c->number & " from " & c->address & " (1.70): " & c->user & " " & c->computer )
+    end if
+    await Send( c, OldFrame( OldAnswer( 0, cast( uint32, number ), str( c->number ) ), false ) )
+    return cbool( number = -1 )
+end function
+
+'' Named locks, and perhaps a select once they are set. True when the select is still to be done,
+'' as c->request.
+async function OldLocks( byval c as Conn ptr ) as boolean
+    dim as string names, mods
+    dim as integer at = 8
+    if DbOf( c, codec.UnpackU32( c->request.body, 0 ) ) = nullptr then
+        await SendOld( c, SL_NO_OPEN_DATABASE )
+        return false
+    end if
+    SetRunning( c, nullptr )
+    if TakeText( c->request.body, at, names ) = false orelse TakeText( c->request.body, at, mods ) = false then
+        await SendOld( c, SL_INVALID_STRING_OR_REQUEST )
+        return false
+    end if
+    dim as integer t = instr( mods, "T" )
+    dim as int64 waitMs = 0
+    if t > 0 then waitMs = vallng( mid( mods, t + 1 ) )
+    dim as int32 number = await SetLocks( c, names, cbool( instr( mods, "R" ) > 0 ), waitMs )
+    dim as string rest = mid( c->request.body, at + 1 )
+    if number <> 0 orelse len( rest ) <= 8 then
+        await SendOld( c, number )
+        return false
+    end if
+    c->request.kind = OLD_SELECT
+    c->request.body = left( c->request.body, 8 ) & rest
+    return true
+end function
+
+'' Carries out one request and answers it. False: the connection ends.
+async function CarryOutOld( byval c as Conn ptr ) as boolean
+    if c->allowed = false then
+        dim as boolean good = await GreetOld( c )
+        return good
+    end if
+    if c->request.kind = OLD_LOCKS then
+        dim as boolean goOn = await OldLocks( c )
+        if goOn = false then return true
+    end if
+    dim as int32 kind = c->request.kind
+    c->at = 0
+    dim as BoolResult r = await RunJob( c, @OldJob )
+    if c->mustRelease andalso ( r.IsOk( ) orelse kind = OLD_EXEC orelse kind = OLD_EXEC_BIND ) then LocksReleaseAll( c )
+    dim as string m
+    swap m, c->answer
+    await Send( c, move( m ) )
+    return cbool( kind <> OLD_DISCONNECT )
+end function
+
+'' One message out of what has arrived. False: more bytes are needed, or bad is set.
+function TakeOldMessage( byval c as Conn ptr, byref q as Request, byref bad as boolean ) as boolean
+    if c->splitter.Waiting( ) < 4 then return false
+    dim as int64 size = codec.UnpackU32( c->splitter.Peek( 4 ), 0 )
+    bad = cbool( size < 7 orelse size > c->splitter.MaxSize )
+    if bad orelse c->splitter.Waiting( ) < size then return false
+    dim as string m = c->splitter.Take( size )
+    q.kind = m[ 5 ] or ( cast( int32, m[ 6 ] ) shl 8 )
+    if q.kind = OLD_STILL_HERE then return true
+    bad = cbool( size < OLD_HEAD orelse m[ 4 ] > 1 )
+    if bad then return false
+    q.body = mid( m, 8, 8 )
+    dim as string dat = mid( m, OLD_HEAD + 1 )
+    if m[ 4 ] = 1 then
+        bad = cbool( len( dat ) < 4 )
+        if bad = false then bad = cbool( codec.UnpackU32( dat, 0 ) > c->splitter.MaxSize )
+        if bad then return false
+        dim as codec.StringResult z = codec.Uncompress( dat )
+        if z.IsOk( ) = false then
+            bad = true
+            return false
+        end if
+        dat = z.Value( )
+    end if
+    q.body &= dat
+    return true
+end function
+
+async sub ReadAllOld( byval c as Conn ptr )
+    dim as Array( of ubyte ) b
+    b.Reserve( 65536 )
+    dim as boolean bad = false
+    do
+        b.SetCount( 0 )
+        dim as aio.BufResult r = await c->stream.Read( move( b ) )
+        if r.IsOk( ) = false then exit do
+        b = r.Value( )
+        if b.Count( ) = 0 then exit do
+        c->heardTime = timer
+        c->splitter.Add( b.Data( ), b.Count( ) )
+        do
+            dim as Request q
+            if TakeOldMessage( c, q, bad ) = false then exit do
+            if q.kind = OLD_STILL_HERE then continue do     '' does not count as using the connection
+            c->lastTime = timer
+            dim as boolean sent = await c->inbox.SendAsync( move( q ) )
+            if sent = false then exit do, do
+        loop
+        if bad then
+            if config.LogInvalid then LogLine( "Connection " & c->number & " from " & c->address & " (1.70) sent something that is not a message" )
+            exit do
+        end if
+    loop
+    c->isReading = false
+    c->gone = true
+    InterruptJob( c )
+    CloseInbox( c )
+end sub

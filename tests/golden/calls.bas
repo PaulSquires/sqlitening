@@ -1,6 +1,7 @@
 ' Runs calls.txt with the original SQLitening 1.70 and writes calls.out, one line for each call:
 '     result [error number error text]
 ' Build with PowerBASIC for Windows beside SQLitening.inc and the 1.70 DLLs, then run in an empty folder.
+' With a port as argument it does so through the server there, whose data folder must be this folder too.
 #COMPILE EXE
 #DIM ALL
 #INCLUDE "SQLitening.inc"
@@ -112,6 +113,7 @@ FUNCTION PBMAIN() AS LONG
   LOCAL s, r AS STRING
   gHome = CURDIR$ & "\"
   OPEN "calls.txt" FOR INPUT AS #1
+  IF LEN(COMMAND$) THEN slConnect "127.0.0.1", VAL(COMMAND$)
   OPEN "calls.out" FOR OUTPUT AS #2
   WHILE ISFALSE EOF(1)
     LINE INPUT #1, s

@@ -6,6 +6,7 @@
 #import "std/tls"
 #import "std/tasks"
 #import "std/outcome"
+#import "sqlitening/codec"
 #import "sqlitening/engine"
 #import "sqlitening/slerror"
 #import "sqlitening/wire"
@@ -34,6 +35,9 @@ type Conn
     as Conn ptr nextOfAll
     as string address, user, computer, since
     as boolean isLocal, isTls, greeted, mayCompress, refused
+    as boolean isLegacy                 '' speaks the protocol of 1.70: legacy.tiko
+    as float64 heardTime                '' of its last sign of life, for one of those
+    as boolean mustRelease              '' its named locks, after this request
     as boolean allowed                  '' logged in, or need not
     as AccountRole role
     as string account, accountHash      '' "" without a login
@@ -86,6 +90,7 @@ sub ConnRegister( byval c as Conn ptr )
     c->since = date( ) & " " & time( )
     c->lastTime = timer
     c->startTime = c->lastTime
+    c->heardTime = c->lastTime
     c->runMutex = mutexcreate( )
     c->inbox = tasks.Channel( of Request )( 4 )
 end sub
@@ -149,6 +154,9 @@ sub Sweep( byval c as Conn ptr )
             if c->isWorking = false andalso timer - c->startTime > HELLO_SECONDS then ConnDrop( c )
         elseif c->isWorking = false andalso config.IdleMinutes >= 0 andalso quiet > config.IdleMinutes * 60.0 then
             LogLine( "Connection " & c->number & " was idle for too long" )
+            ConnDrop( c )
+        elseif c->isLegacy andalso c->isWorking = false andalso quiet > OLD_SILENT_SECONDS andalso timer - c->heardTime > OLD_SILENT_SECONDS then
+            LogLine( "Connection " & c->number & " went away" )
             ConnDrop( c )
         end if
         c = c->nextConn
@@ -215,7 +223,8 @@ function StatusText( byval what as int64 ) as string
             e = e->nextEntry
         loop
         mutexunlock( lockMutex )
-        r = "address" & b & listenText & chr( 11 ) & "data" & b & dataRoot & chr( 11 ) _
+        r = "address" & b & listenText & chr( 11 ) & legacyText _
+            & "data" & b & dataRoot & chr( 11 ) _
             & "started" & b & startedAt & chr( 11 ) & "connections" & b & ConnCount( ) & chr( 11 ) & "locks" & b & locks & chr( 11 ) _
             & "sqlite" & b & engine.SqliteVersion( )
     case 6
@@ -324,15 +333,22 @@ function RequestJob( byval c as Conn ptr ) as BoolResult
         '' Here and not on the loop, because compressing takes time.
         c->answer = wire.Frame( wire.MSG_DONE, c->request.id, c->answer, c->mayCompress )
         c->isFramed = true
-    elseif r.Failure( ).Number( ) = SQLITE_BUSY_CODE then
-        dim as ServerDb ptr d = c->dbs
-        do while d <> nullptr
-            if d->db.WaitHelps( ) then c->waitHelps = true
-            d = d->nextOfConn
-        loop
+    else
+        NoteWait( c, r )
     end if
     return r
 end function
+
+'' After a job that failed: can waiting for a lock help?
+sub NoteWait( byval c as Conn ptr, byref r as BoolResult )
+    if r.IsOk( ) then exit sub
+    if r.Failure( ).Number( ) <> SQLITE_BUSY_CODE then exit sub
+    dim as ServerDb ptr d = c->dbs
+    do while d <> nullptr
+        if d->db.WaitHelps( ) then c->waitHelps = true
+        d = d->nextOfConn
+    loop
+end sub
 
 function ReadAheadJob( byval c as Conn ptr ) as boolean
     dim as RowSet ptr s = SetToRead( c )
@@ -355,6 +371,11 @@ end function
 
 '' How long the request may wait for a lock on its database.
 function PatienceOf( byval c as Conn ptr ) as int32
+    if c->isLegacy then
+        dim as ServerDb ptr old = DbOf( c, codec.UnpackU32( c->request.body, 0 ) )
+        SetRunning( c, nullptr )
+        return iif( old = nullptr, engine.DEFAULT_BUSY_MS, old->busyMs )
+    end if
     dim as wire.Unpacker q
     dim as string body = c->request.body
     q.Load( body )
@@ -492,6 +513,11 @@ async function DoLocks( byval c as Conn ptr ) as int32
     dim as boolean releaseFirst = cbool( u.Number( ) = 1 )
     dim as int64 waitMs = u.Number( )
     if u.IsWhole( ) = false then return SL_INVALID_STRING_OR_REQUEST
+    dim as int32 number = await SetLocks( c, names, releaseFirst, waitMs )
+    return number
+end function
+
+async function SetLocks( byval c as Conn ptr, byval names as string, byval releaseFirst as boolean, byval waitMs as int64 ) as int32
     dim as LockWait w
     w.got = tasks.Channel( of int32 )( 1 )
     dim as int64 request
@@ -511,6 +537,22 @@ async function DoLocks( byval c as Conn ptr ) as int32
         waitMs -= stretch
     loop
     return iif( LocksEnd( c, names, @w, request ), 0, SL_LOCK_TIMEOUT )
+end function
+
+'' Runs a job on the thread pool, again and again while its database is locked by another.
+async function RunJob( byval c as Conn ptr, byval job as function( byval c as Conn ptr ) as BoolResult ) as BoolResult
+    dim as float64 started = timer
+    dim as int32 pause = 1, patience = -1
+    dim as BoolResult r = Done( )
+    do
+        r = await async.Offload( of BoolResult, Conn ptr )( job, c )
+        if r.IsOk( ) orelse r.Failure( ).Number( ) <> SQLITE_BUSY_CODE orelse c->waitHelps = false orelse c->gone then exit do
+        if patience < 0 then patience = PatienceOf( c )
+        if ( timer - started ) * 1000 >= patience then exit do
+        await async.Delay( pause )
+        pause = iif( pause < 25, pause * 2, 50 )
+    loop
+    return r
 end function
 
 '' Carries out one request and answers it.
@@ -541,16 +583,7 @@ async sub CarryOut( byval c as Conn ptr )
             r = Refuse( SlFailure( SL_INVALID_KEY_OR_NOT_FOUND ) )
         end if
     case else
-        dim as float64 started = timer
-        dim as int32 pause = 1, patience = -1
-        do
-            r = await async.Offload( of BoolResult, Conn ptr )( @RequestJob, c )
-            if r.IsOk( ) orelse r.Failure( ).Number( ) <> SQLITE_BUSY_CODE orelse c->waitHelps = false orelse c->gone then exit do
-            if patience < 0 then patience = PatienceOf( c )
-            if ( timer - started ) * 1000 >= patience then exit do
-            await async.Delay( pause )
-            pause = iif( pause < 25, pause * 2, 50 )
-        loop
+        r = await RunJob( c, @RequestJob )
         if kind = wire.MSG_EXEC orelse kind = wire.MSG_EXEC_BIND orelse kind = wire.MSG_SELECT then
             if c->hasLocks andalso WantsRelease( c->request.body ) then LocksReleaseAll( c )
         end if
@@ -578,7 +611,7 @@ async sub Serve( byval c as Conn ptr )
     if StateNow( ) = 3 then ConnDrop( c )
     if c->gone = false then
         c->isReading = true
-        c->reader = async.StartSub( ReadAll( c ) )
+        if c->isLegacy then c->reader = async.StartSub( ReadAllOld( c ) ) else c->reader = async.StartSub( ReadAll( c ) )
     end if
     do
         if c->inbox.TryReceive( c->request ) = false then
@@ -595,6 +628,8 @@ async sub Serve( byval c as Conn ptr )
         dim as boolean goOn = true
         if c->gone then
             goOn = false
+        elseif c->isLegacy then
+            goOn = await CarryOutOld( c )
         elseif c->allowed andalso c->request.kind <> wire.MSG_LOGIN then
             await CarryOut( c )
         elseif c->greeted then

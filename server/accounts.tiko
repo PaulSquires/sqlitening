@@ -24,6 +24,15 @@ function CheckSettings( byref s as const Settings, byref tlsReady as tls.TlsConf
         dim as tls.TlsResultBool r = tlsReady.SetIdentityPem( s.CertPem, s.KeyPem )
         if r.IsOk( ) = false then return Refuse( SlFailure( SL_MISC_ERROR, "The certificate or its key can not be used: " & r.Failure( ).Message( ) ) )
     end if
+    if s.LegacyEnabled then
+        dim as net.NetResultIp old = net.ParseIp( s.LegacyAddress )
+        if old.IsOk( ) = false then return Refuse( SlFailure( SL_CAN_NOT_CONNECT, "Not an IP address: " & s.LegacyAddress ) )
+        dim as string wrong = BadRange( s.LegacyAllow )
+        if len( wrong ) > 0 then return Refuse( SlFailure( SL_INVALID_STRING_OR_REQUEST, wrong & " in the list of allowed addresses is not like 192.168.1.7 or 192.168.1.0/24" ) )
+        if old.Value( ).IsLoopback( ) = false andalso len( s.LegacyAllow ) = 0 then
+            return Refuse( SlFailure( SL_ACCESS_DENIED, "To take clients of 1.70 on the network address " & s.LegacyAddress & " the server needs a list of the addresses that are allowed" ) )
+        end if
+    end if
     if ip.Value( ).IsLoopback( ) orelse s.Insecure then return Done( )
     dim as string missing
     if tlsReady.HasIdentity( ) = false then missing = "a certificate (sqlitening cert create)"
@@ -233,7 +242,11 @@ function ReloadJob( ) as BoolResult
     dim as Settings n
     dim as BoolResult r = config.Reload( n )
     if r.IsOk( ) = false then return r
-    dim as boolean moved = cbool( n.Address <> config.Address orelse n.Port <> config.Port orelse n.DataFolder <> config.DataFolder )
+    dim as boolean moved = cbool( n.Address <> config.Address orelse n.Port <> config.Port orelse n.DataFolder <> config.DataFolder _
+        orelse n.LegacyEnabled <> config.LegacyEnabled orelse n.LegacyAddress <> config.LegacyAddress orelse n.LegacyPort <> config.LegacyPort )
+    n.LegacyEnabled = config.LegacyEnabled
+    n.LegacyAddress = config.LegacyAddress
+    n.LegacyPort = config.LegacyPort
     n.Address = config.Address
     n.Port = config.Port
     n.DataFolder = config.DataFolder
@@ -248,7 +261,7 @@ function ReloadJob( ) as BoolResult
     config = n
     identity = ready
     mutexunlock( rulesMutex )
-    LogLine( "Settings read again" & iif( moved, ". Address, port and data folder change at the next start", "" ) )
+    LogLine( "Settings read again" & iif( moved, ". Addresses, ports and the data folder change at the next start", "" ) )
     '' Whose account is gone or different must log in again.
     dim as int64 gone( any )
     dim as int32 count = 0

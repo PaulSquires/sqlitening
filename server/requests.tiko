@@ -21,6 +21,9 @@ type ServerDb
     as int32 users                      '' the connection, its sets, and those that use it by its id
     as int32 busyMs
     as boolean readOnly
+    as boolean isLegacy
+    as int32 lastNumber                 '' of the last failure, for a client of 1.70 to ask for
+    as string lastText
     as ServerDb ptr nextDb              '' in the common list
     as ServerDb ptr nextOfConn
 end type
@@ -78,8 +81,27 @@ sub DbClose( byval c as Conn ptr, byval id as int64 )
     loop
 end sub
 
+function NewOldHandle( ) as int64
+    mutexlock( dbMutex )
+    defer mutexunlock( dbMutex )
+    do
+        dim as int64 id = engine.RandomId( ) and &h7FFFFFFF
+        dim as ServerDb ptr d = firstDb
+        do while d <> nullptr andalso d->id <> id
+            d = d->nextDb
+        loop
+        if id <> 0 andalso d = nullptr then return id
+    loop
+end function
+
 sub DbAdd( byval c as Conn ptr, byval d as ServerDb ptr )
-    d->id = engine.RandomId( )
+    d->isLegacy = c->isLegacy
+    if c->isLegacy then
+        '' The old protocol has only 32 bits for it, so these are for its own clients alone.
+        if d->owner <> nullptr then d->id = d->owner->id else d->id = NewOldHandle( )
+    else
+        d->id = engine.RandomId( )
+    end if
     d->users = 1
     DbList( d )
     d->nextOfConn = c->dbs
@@ -136,7 +158,7 @@ function DoOpenHandle( byval c as Conn ptr, byref q as wire.Unpacker, byref a as
     if q.IsWhole( ) = false then return Refuse( SlFailure( SL_INVALID_STRING_OR_REQUEST ) )
     mutexlock( dbMutex )
     dim as ServerDb ptr owner = firstDb
-    do while owner <> nullptr andalso ( owner->id <> id orelse owner->owner <> nullptr )
+    do while owner <> nullptr andalso ( owner->id <> id orelse owner->owner <> nullptr orelse owner->isLegacy <> c->isLegacy )
         owner = owner->nextDb
     loop
     dim as boolean mayUse = cbool( owner = nullptr orelse c->role <> ROLE_READER orelse owner->readOnly )
@@ -219,7 +241,8 @@ function ReadFirst( byval s as RowSet ptr, byval size as integer, byref a as wir
     if r.IsOk( ) = false andalso s->writer.RowCount( ) = 0 then return Refuse( r.Failure( ) )
     a.Number( iif( isEmpty, 0, 1 ) )
     a.Number( s->st.ColumnCount( ) )
-    for i as int32 = 0 to s->st.ColumnCount( ) - 1
+    s->columns = s->st.ColumnCount( )
+    for i as int32 = 0 to s->columns - 1
         a.Text( s->st.ColumnName( i ) )
     next
     if r.IsOk( ) = false then s->failure = r.Failure( )

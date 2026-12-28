@@ -1,0 +1,373 @@
+#import "std/testing"
+#import "std/fs"
+#import "std/net"
+#import "sqlitening/sqlitening"
+#import "sqlitening/server"
+#import "sqlitening/codec"
+using sqlitening
+'' Clients of 1.70, with messages as its DLLs send them. How the original DLLs themselves get on
+'' with this server is in golden/legacy.diff.
+
+dim shared as server.Settings settings
+dim shared as string folder, failure, logText
+dim shared as any ptr serving, logMutex
+logMutex = mutexcreate( )
+
+private sub KeepLog( byref t as const string )
+    mutexlock( logMutex )
+    logText &= t & chr( 10 )
+    mutexunlock( logMutex )
+end sub
+
+private sub RunIt( byval unused as any ptr )
+    dim as server.BoolResult r = server.Run( settings )
+    if r.IsOk( ) = false then failure = r.Failure( ).Text( )
+end sub
+
+private sub StartServer( )
+    folder = fs.CanonicalPath( fs.CreateTempDir( "sllegacy" ).Value( ) ).Value( )
+    settings.DataFolder = folder & "/data"
+    settings.Port = 0
+    settings.LegacyEnabled = true
+    settings.LegacyPort = 0
+    settings.Log = @KeepLog
+    settings.LogInvalid = true
+    settings.CreateDatabases = true
+    failure = "" : logText = ""
+    serving = threadcreate( @RunIt, nullptr, 1000000 )
+    testing.Require( server.WaitUntilReady( ) )
+    slSetProcessMods( "E0" )
+end sub
+
+private sub StopServer( )
+    slDisconnect( )
+    server.Stop( )
+    threadwait( serving )
+    testing.ExpectEq( failure, "" )
+    testing.Expect( fs.RemoveDirAll( folder ).IsOk( ) )
+    slSetProcessMods( "e" )
+    dim as server.Settings fresh
+    settings = fresh
+end sub
+
+type OldClient
+    as net.TcpStream s
+    as uint32 db
+    as int32 number                         '' of the last answer
+    as uint32 value
+    as string dat
+    as boolean ended
+    declare function Connect( byval version as uint32 = 17000 ) as boolean
+    declare sub Send( byval code as int32, byval v1 as uint32, byval v2 as uint32, byref d as const string = "", byval squeeze as boolean = false )
+    declare sub Receive( )
+    declare function Ask( byval code as int32, byval v1 as uint32, byval v2 as uint32 = 0, byref d as const string = "" ) as int32
+    declare function Exec( byref sql as const string ) as int32
+    declare function Sel( byref sql as const string, byval setNumber as uint32 = 0, byref mods as const string = "" ) as int32
+    declare function Rows( byval columns as int32, byval at as integer ) as string
+    declare function AllRows( byval columns as int32, byval setNumber as uint32 = 0 ) as string
+end type
+
+private function T4( byref s as const string ) as string
+    return codec.PackU32( len( s ) ) & s
+end function
+
+sub OldClient.Send( byval code as int32, byval v1 as uint32, byval v2 as uint32, byref d as const string, byval squeeze as boolean )
+    dim as string z = d
+    if squeeze then z = codec.Compress( d ).Value( )
+    dim as string m = codec.PackU32( len( z ) + 15 ) & chr( iif( squeeze, 1, 0 ), code, 0 ) & codec.PackU32( v1 ) & codec.PackU32( v2 ) & z
+    discard this.s.Write( strptr( m ), len( m ) )
+end sub
+
+sub OldClient.Receive( )
+    dim as string m
+    dim as ubyte b( 0 to 65535 )
+    dim as int64 size = 4
+    this.number = -999 : this.dat = ""
+    do while len( m ) < size
+        dim as int64 n = this.s.Read( @b( 0 ), iif( size - len( m ) > 65536, 65536, size - len( m ) ) ).ValueOr( 0 )
+        if n < 1 then
+            this.ended = true
+            exit sub
+        end if
+        dim as string part = space( n )
+        for i as integer = 0 to n - 1 : part[ i ] = b( i ) : next
+        m &= part
+        if len( m ) = 4 then size = codec.UnpackU32( m, 0 )
+    loop
+    dim as string a = mid( m, 6 )
+    if m[ 4 ] = 1 then a = codec.Uncompress( a ).Value( )
+    this.number = a[ 0 ] or ( cast( int32, a[ 1 ] ) shl 8 )
+    if this.number > 32767 then this.number -= 65536
+    this.value = iif( len( a ) > 2, codec.UnpackU32( a & string( 4, 0 ), 2 ), 0 )
+    this.dat = mid( a, 7 )
+end sub
+
+function OldClient.Ask( byval code as int32, byval v1 as uint32, byval v2 as uint32, byref d as const string ) as int32
+    this.Send( code, v1, v2, d )
+    this.Receive( )
+    return this.number
+end function
+
+function OldClient.Connect( byval version as uint32 ) as boolean
+    if this.s.ConnectHost( "127.0.0.1", server.LegacyPortInUse( ), 2000 ).IsOk( ) = false then return false
+    discard this.s.SetReadTimeout( 5000 )
+    discard this.Ask( 16, version, 0, "ann" & chr( 8 ) & "pc7" & chr( 8 ) & "10.0.0.9" )
+    if this.value <> &hFFFFFFFFu then return false
+    if this.Ask( 17, 6, 0, "a.db3" & chr( 8 ) ) <> 0 then return false
+    this.db = this.value
+    return true
+end function
+
+function OldClient.Exec( byref sql as const string ) as int32
+    return this.Ask( 1, this.db, 0, sql & chr( 0 ) )
+end function
+
+function OldClient.Sel( byref sql as const string, byval setNumber as uint32, byref mods as const string ) as int32
+    return this.Ask( 0, this.db, setNumber, T4( sql ) & T4( mods ) )
+end function
+
+'' "a|b;c|d" out of the chunk at this place in dat.
+function OldClient.Rows( byval columns as int32, byval at as integer ) as string
+    dim as string r
+    dim as integer finish = at + 4 + codec.UnpackU32( this.dat, at )
+    at += 4
+    do while at < finish
+        at += 4
+        for c as int32 = 1 to columns
+            dim as integer n = this.dat[ at ]
+            at += 1
+            if n = 254 then
+                n = 0 : r &= "null"
+            elseif n = 255 then
+                n = codec.UnpackU32( this.dat, at ) : at += 4
+            end if
+            r &= mid( this.dat, at + 1, n ) & iif( c < columns, "|", ";" )
+            at += n
+        next
+    loop
+    return r
+end function
+
+'' After Sel: its rows, and those of the chunks that follow.
+function OldClient.AllRows( byval columns as int32, byval setNumber as uint32 ) as string
+    dim as string r = this.Rows( columns, 4 + codec.UnpackU32( this.dat, 0 ) )
+    do
+        dim as uint32 more = codec.UnpackU32( this.dat, len( this.dat ) - 4 )
+        if more = 0 then exit do
+        if this.Ask( 3, this.db, setNumber, codec.PackU32( more ) ) <> -1 then exit do
+        r &= this.Rows( columns, 0 )
+    loop
+    return r
+end function
+
+test "1.70: open, change, select, errors, close"
+    StartServer( )
+    dim as OldClient c
+    testing.Require( c.Connect( ) )
+    testing.ExpectEq( c.Exec( "create table T(id integer primary key, name)" ), 0 )
+    '' Two rows of two values each.
+    dim as string dats = codec.PackU32( 2 ) & "i1" & codec.PackU32( 4 ) & "Tone" & codec.PackU32( 2 ) & "i2" & codec.PackU32( 1 ) & "Z"
+    dim as string sql = "insert into T values(?,?)"
+    testing.ExpectEq( c.Ask( 2, c.db, 0, codec.PackU32( 2 ) & T4( sql & chr( 0 ) ) & dats ), 0 )
+    testing.ExpectEq( c.Ask( 9, c.db ), 1 )
+    testing.ExpectEq( c.Ask( 10, c.db ), 2 )
+    testing.ExpectEq( c.Ask( 8, c.db ), 0 )
+    testing.ExpectEq( c.dat, "2" )
+    testing.ExpectEq( c.Sel( "select * from T" ), 0 )
+    testing.ExpectEq( mid( c.dat, 5, 7 ), "id" & chr( 0 ) & "name" )
+    testing.ExpectEq( c.AllRows( 2 ), "1|one;2|null;" )
+    testing.ExpectEq( c.Ask( 14, c.db, 0, T4( "select name from T where id=?" ) & T4( "" ) & codec.PackU32( 6 ) & codec.PackU32( 2 ) & "i1" ), 0 )
+    testing.ExpectEq( c.AllRows( 1 ), "one;" )
+    testing.ExpectEq( c.Ask( 15, c.db, 0, T4( "select 1, 'a' union all select null, 1.5" ) ), 0 )
+    testing.ExpectEq( c.dat, "13,52" )
+
+    testing.ExpectEq( c.Exec( "insert into T values(1,1)" ), 19 )
+    testing.ExpectEq( c.Ask( 7, c.db ), 19 )
+    testing.ExpectEq( c.Ask( 6, c.db ), 0 )
+    testing.ExpectEq( c.dat, "UNIQUE constraint failed: T.id" )
+    testing.ExpectEq( c.Exec( "select 1" ), 0 )
+    testing.ExpectEq( c.Ask( 6, c.db ), 0 )
+    testing.ExpectEq( c.dat, "not an error" )
+    testing.ExpectEq( c.Exec( "attach 'b.db3' as b" ), -15 )
+
+    '' A sign of life has seven bytes and no answer.
+    dim as string alive = codec.PackU32( 7 ) & chr( 0, 24, 0 )
+    discard c.s.Write( strptr( alive ), 7 )
+    '' A request may be compressed.
+    c.Send( 1, c.db, 0, "insert into T values(3,'" & string( 5000, "x" ) & "')" & chr( 0 ), true )
+    c.Receive( )
+    testing.ExpectEq( c.number, 0 )
+    testing.ExpectEq( c.Sel( "select length(name) from T where id=3" ), 0 )
+    testing.ExpectEq( c.AllRows( 1 ), "5000;" )
+
+    testing.ExpectEq( c.Ask( 17, 6, 0, "*" & c.db ), 0 )
+    testing.ExpectEq( c.value, c.db )
+    testing.ExpectEq( c.Ask( 12, c.db ), 0 )
+    testing.ExpectEq( c.Ask( 18, 0 ), 0 )
+    c.Receive( )
+    testing.Expect( c.ended )
+    StopServer( )
+end test
+
+test "1.70: a large set in pieces, and sets that are given up"
+    StartServer( )
+    dim as OldClient c
+    testing.Require( c.Connect( ) )
+    dim as string many = "with recursive c(x) as (select 1 union all select x+1 from c where x<100000) "
+    testing.ExpectEq( c.Exec( "create table T(a,b); insert into T " & many & "select x, 'text of row ' || x from c" ), 0 )
+    testing.ExpectEq( c.Ask( 10, c.db ), 32767 )                        '' all that fits
+    testing.ExpectEq( c.Sel( "select b from T", 7 ), 0 )
+    dim as string r = c.AllRows( 1, 7 )
+    testing.ExpectEq( len( r ), 100000 * 13 + 488895 )
+    testing.ExpectEq( right( r, 19 ), "text of row 100000;" )
+    testing.ExpectEq( c.Ask( 3, c.db, 7, codec.PackU32( 1 ) ), -14 )
+    '' Select after select on the same number, never read to the end: as programs do with slCloseSet.
+    for i as integer = 1 to 200
+        testing.RequireEq( c.Sel( "select a from T where a>=" & i, 7 ), 0 )
+    next
+    testing.ExpectEq( left( c.AllRows( 1, 7 ), 8 ), "200;201;" )
+    '' "F" gives the size of the first piece.
+    testing.ExpectEq( c.Sel( "select b from T", 7, "F10" ), 0 )
+    testing.Expect( cbool( len( c.dat ) > 10000 andalso len( c.dat ) < 14000 ) )
+    '' The sets are gone with their database.
+    testing.ExpectEq( c.Ask( 12, c.db ), 0 )
+    testing.ExpectEq( c.Ask( 3, c.db, 7, codec.PackU32( 1 ) ), -7 )
+    StopServer( )
+end test
+
+test "1.70: named locks, with a select in the same message"
+    StartServer( )
+    dim as OldClient a, b
+    testing.Require( cbool( a.Connect( ) andalso b.Connect( ) ) )
+    testing.ExpectEq( a.Ask( 4, a.db, 0, T4( "+one" ) & T4( "" ) & T4( "" ) & T4( "" ) ), 0 )
+    testing.ExpectEq( b.Ask( 4, b.db, 0, T4( "+one" ) & T4( "T100" ) & T4( "select 5" ) & T4( "" ) ), -11 )
+    testing.ExpectEq( a.Ask( 1, a.db, 1, "select 1" & chr( 0 ) ), 0 )  '' and releases them
+    testing.ExpectEq( b.Ask( 4, b.db, 0, T4( "+one" ) & T4( "T100" ) & T4( "select 5" ) & T4( "" ) ), 0 )
+    testing.ExpectEq( b.AllRows( 1 ), "5;" )
+    testing.ExpectEq( b.Sel( "nonsense", 0, "R" ), 1 )                  '' failed, so the lock stays
+    testing.ExpectEq( a.Ask( 4, a.db, 0, T4( "+one" ) & T4( "" ) & T4( "" ) & T4( "" ) ), -11 )
+    testing.ExpectEq( b.Sel( "select 1", 0, "R" ), 0 )
+    testing.ExpectEq( a.Ask( 4, a.db, 0, T4( "+one" ) & T4( "" ) & T4( "" ) & T4( "" ) ), 0 )
+    StopServer( )
+end test
+
+test "1.70: a busy database is waited for, as long as the client wants"
+    StartServer( )
+    dim as OldClient a, b
+    testing.Require( cbool( a.Connect( ) andalso b.Connect( ) ) )
+    testing.ExpectEq( a.Exec( "create table T(x); begin immediate" ), 0 )
+    testing.ExpectEq( b.Ask( 5, b.db, 200 ), 0 )
+    dim as float64 t = timer
+    testing.ExpectEq( b.Exec( "insert into T values(1)" ), 5 )
+    testing.Expect( cbool( timer - t > 0.15 andalso timer - t < 2 ) )
+    b.Send( 1, b.db, 0, "insert into T values(2)" & chr( 0 ) )
+    testing.ExpectEq( a.Exec( "commit" ), 0 )
+    b.Receive( )
+    testing.ExpectEq( b.number, 0 )
+    StopServer( )
+end test
+
+test "1.70: copies, files, status, and what it may not do"
+    redim settings.Files( 0 to 1 )
+    settings.Files( 0 ).Name = "n.txt" : settings.Files( 0 ).Passwords = "pw"
+    settings.Files( 1 ).Name = "Gr" & chr( &hC3, &hB6 ) & "n.txt" : settings.Files( 1 ).Passwords = "*"
+    StartServer( )
+    dim as OldClient c
+    testing.Require( c.Connect( ) )
+    testing.ExpectEq( c.Exec( "create table T(x); insert into T values(7)" ), 0 )
+    testing.ExpectEq( c.Ask( 17, 6, 0, "copy.db3" & chr( 8 ) ), 0 )
+    dim as uint32 copy = c.value
+    testing.ExpectEq( c.Ask( 13, c.db, copy, codec.PackU32( 100 ) & codec.PackU32( 25 ) & "main" ), 0 )
+    dim as uint32 original = c.db
+    c.db = copy
+    testing.ExpectEq( c.Sel( "select x from T" ), 0 )
+    testing.ExpectEq( c.AllRows( 1 ), "7;" )
+    c.db = original
+    testing.ExpectEq( c.Ask( 13, c.db, 12345, codec.PackU32( 100 ) & codec.PackU32( 25 ) & "main" ), -7 )
+    testing.ExpectEq( c.Ask( 11, c.db, 0, "copy.db3" & chr( 8, 11 ) & "K" ), 0 )
+    testing.ExpectEq( c.Sel( "select x from K.T" ), 0 )
+
+    testing.ExpectEq( c.Ask( 20, 2, 0, "n.txt" & chr( 8 ) & "pw" & chr( 7 ) & "0123456789" ), 0 )
+    testing.ExpectEq( c.Ask( 19, 0, 0, "n.txt" & chr( 8 ) & "pw" & chr( 8 ) & "3,4" ), 0 )
+    testing.ExpectEq( c.dat, "2345" )
+    testing.ExpectEq( c.Ask( 19, 0, 0, "n.txt" & chr( 8 ) & "no" ), -8 )
+    testing.ExpectEq( c.Ask( 20, 2, 0, "Gr" & chr( &hF6 ) & "n.txt" & chr( 7 ) & "x" ), 0 )
+    testing.Expect( fs.Exists( settings.DataFolder & "/Gr" & chr( &hC3, &hB6 ) & "n.txt" ) )
+    testing.ExpectEq( c.Ask( 17, 6, 0, "../out.db3" & chr( 8 ) ), -8 )
+
+    testing.ExpectEq( c.Ask( 22, 0, 4 ), 0 )
+    testing.ExpectEq( c.dat, "Yes" )
+    testing.ExpectEq( c.Ask( 22, 0, 2 ), 0 )
+    testing.Expect( cbool( instr( c.dat, "ann" & chr( 8 ) & "pc7" ) > 0 ) )
+    testing.ExpectEq( c.Ask( 22, 0, 6 ), 0 )
+    testing.ExpectEq( left( c.dat, 9 ), "1.70.0.0" & chr( 11 ) )
+    testing.ExpectEq( c.Ask( 23, 3, 0, codec.PackU32( 1 ) ), -8 )
+    testing.ExpectEq( c.Ask( 21, 0, 0, codec.PackU32( 3 ) & codec.PackU32( 4 ) & T4( "P" ) & T4( "a" ) & T4( "b" ) ), -19 )
+    testing.ExpectEq( c.dat, codec.PackU32( 3 ) & codec.PackU32( 4 ) & T4( "a" ) & T4( "b" ) )
+
+    '' Databases of the two protocols are apart.
+    testing.ExpectEq( slConnect( "localhost", server.Port( ) ), 0 )
+    testing.ExpectEq( slOpen( str( c.db ) ), -21 )
+    StopServer( )
+end test
+
+test "1.70: junk and wrong versions end their own connection only"
+    StartServer( )
+    dim as OldClient good
+    testing.Require( good.Connect( ) )
+    dim as OldClient v
+    testing.ExpectFalse( v.Connect( 16000 ) )
+    testing.ExpectEq( cast( int32, v.value ), -23 )
+    dim as OldClient early
+    testing.Require( early.s.ConnectHost( "127.0.0.1", server.LegacyPortInUse( ), 2000 ).IsOk( ) )
+    testing.ExpectEq( early.Ask( 1, 1, 0, "select 1" ), -18 )
+    early.Receive( )
+    testing.Expect( early.ended )
+    dim as uint32 sizes( 0 to 3 ) = { 0, 5, 4000000000u, 14 }
+    randomize 11
+    for round as integer = 1 to 60
+        dim as OldClient c
+        testing.Require( c.Connect( ) )
+        for code as integer = 0 to 26
+            dim as string d
+            for k as integer = 1 to int( rnd * 40 )
+                d &= chr( iif( rnd < 0.6, int( rnd * 12 ), int( rnd * 256 ) ) )
+            next
+            dim as uint32 v1 = c.db, v2 = cuint( int( rnd * 4 ) )
+            if rnd < 0.3 then v1 = cuint( int( rnd * 10 ) )
+            if code <> 18 then c.Send( code, v1, v2, d )
+        next
+        dim as string m = codec.PackU32( sizes( round mod 4 ) ) & string( 40, 1 )
+        discard c.s.Write( strptr( m ), len( m ) )
+        if round mod 2 = 0 then
+            do until c.ended
+                c.Receive( )
+            loop
+        end if
+    next
+    testing.ExpectEq( good.Sel( "select 42" ), 0 )
+    testing.ExpectEq( good.AllRows( 1 ), "42;" )
+    StopServer( )
+end test
+
+test "1.70: off unless asked for, and on the network only with a list"
+    folder = fs.CanonicalPath( fs.CreateTempDir( "sllegacy" ).Value( ) ).Value( )
+    settings.DataFolder = folder
+    settings.Port = 0 : settings.LegacyPort = 0
+    settings.LegacyEnabled = true
+    settings.LegacyAddress = "0.0.0.0"
+    failure = ""
+    RunIt( nullptr )
+    testing.Expect( cbool( instr( failure, "addresses that are allowed" ) > 0 ) )
+    settings.LegacyAllow = "10.0.0.0/99"
+    RunIt( nullptr )
+    testing.Expect( cbool( instr( failure, "10.0.0.0/99" ) > 0 ) )
+    discard fs.RemoveDirAll( folder )
+    dim as server.Settings fresh
+    settings = fresh
+    StartServer( )
+    testing.ExpectEq( slConnect( "localhost", server.Port( ) ), 0 )
+    testing.Expect( cbool( instr( logText, "clients of 1.70 on 127.0.0.1:" & server.LegacyPortInUse( ) ) > 0 ) )
+    testing.Expect( cbool( server.LegacyPortInUse( ) > 0 andalso server.LegacyPortInUse( ) <> server.Port( ) ) )
+    StopServer( )
+end test

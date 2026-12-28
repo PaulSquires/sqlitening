@@ -112,15 +112,15 @@ sub Reader.NoOthers( )
     next
 end sub
 
-'' "a, b" out of [ "a", "b" ].
-function PasswordList( byref r as Reader, byref file as const ustring, byref v as config.TomlValue, byref into as string ) as boolean
+'' "a,b" out of [ "a", "b" ].
+function TextList( byref v as config.TomlValue, byref into as string ) as boolean
     if v.Kind( ) <> config.TOML_ARRAY then return false
     for i as int32 = 0 to v.Count( ) - 1
         dim as config.TomlValue one = v.Item( i )
         if one.AsString( ).HasValue( ) = false then return false
-        dim as string pw = one.AsString( ).ValueOr( "" )
-        if instr( pw, "," ) > 0 then return false
-        into &= iif( i > 0, ",", "" ) & pw
+        dim as string t = one.AsString( ).ValueOr( "" )
+        if instr( t, "," ) > 0 then return false
+        into &= iif( i > 0, ",", "" ) & t
     next
     return true
 end function
@@ -140,9 +140,9 @@ sub ReadFiles( byref r as Reader, byref s as server.Settings )
                 select case v.KeyAt( k )
                 case "passwords"
                     if list.Count( ) > 0 then any_ = true
-                    good = cbool( good andalso PasswordList( r, nm, list, s.Files( i ).Passwords ) )
+                    good = cbool( good andalso TextList( list, s.Files( i ).Passwords ) )
                 case "readOnly"
-                    good = cbool( good andalso PasswordList( r, nm, list, s.Files( i ).ReadOnly ) )
+                    good = cbool( good andalso TextList( list, s.Files( i ).ReadOnly ) )
                 case else
                     good = false
                 end select
@@ -215,7 +215,7 @@ public function Load( byref path as const ustring, byval secrets as boolean = tr
             wrong = r.section & " stands before the first section"
             exit for
         end if
-        dim as ustring address = all.Server.Address, dataFolder = all.Server.DataFolder
+        dim as ustring address = all.Server.Address, dataFolder = all.Server.DataFolder, legacyAddress = all.Server.LegacyAddress
         select case r.section
         case "server"
             r.Text( "address", address )
@@ -244,10 +244,21 @@ public function Load( byref path as const ustring, byval secrets as boolean = tr
             r.YesNo( "connections", all.Server.LogConnections )
             r.YesNo( "invalidMessages", all.Server.LogInvalid )
             r.NoOthers( )
+        case "legacy"
+            r.YesNo( "enabled", all.Server.LegacyEnabled )
+            r.Text( "address", legacyAddress )
+            r.Number( "port", all.Server.LegacyPort, 0, 65535 )
+            dim as config.TomlValue list
+            if r.Find( "allow", list ) then
+                all.Server.LegacyAllow = ""
+                if TextList( list, all.Server.LegacyAllow ) = false then r.Bad( "allow", "must look like [ ""192.168.1.7"", ""10.0.0.0/24"" ]" )
+            end if
+            r.NoOthers( )
+            all.Server.LegacyAddress = legacyAddress
         case "files"
             ReadFiles( r, all.Server )
         case else
-            r.wrong = "[" & r.section & "] is not a section. There are: server tls log files"
+            r.wrong = "[" & r.section & "] is not a section. There are: server tls log legacy files"
         end select
         if len( r.wrong ) > 0 then
             wrong = r.wrong
@@ -301,8 +312,8 @@ end function
 public function ToText( byref all as const Loaded ) as ustring
     dim as ustring n = chr( 10 ), t
     t &= "# Settings of the SQLitening server. Names of files are relative to this file's folder." & n
-    t &= "# 'sqlitening reload' makes a running server read this again; address, port and data" & n
-    t &= "# need a new start." & n & n
+    t &= "# 'sqlitening reload' makes a running server read this again; addresses, ports and" & n
+    t &= "# the data folder need a new start." & n & n
     t &= "[server]" & n
     t &= "address = " & Quoted( all.Server.Address ) & "       # 127.0.0.1: programs on this computer only. 0.0.0.0: the network too," & n
     t &= "                            # which needs a certificate and at least one user" & n
@@ -324,6 +335,15 @@ public function ToText( byref all as const Loaded ) as ustring
     t &= "#[tls]" & n
     t &= "#certificate = ""other.pem""" & n
     t &= "#key = ""other.key""" & n & n
+    t &= "# For programs that still use the DLLs of SQLitening 1.70. They are not encrypted and do not log in," & n
+    t &= "# so over the network only the addresses in 'allow' may connect. This computer always may." & n
+    t &= "[legacy]" & n
+    t &= "enabled = " & TrueFalse( all.Server.LegacyEnabled ) & n
+    t &= "address = " & Quoted( all.Server.LegacyAddress ) & "       # 0.0.0.0: the network too" & n
+    t &= "port = " & all.Server.LegacyPort & n
+    dim as ustring allow = "[ ]"
+    if len( all.Server.LegacyAllow ) > 0 then allow = QuotedList( all.Server.LegacyAllow )
+    t &= "allow = " & allow & "                   # such as [ ""192.168.1.7"", ""10.0.0.0/24"" ]" & n & n
     t &= "# Rules for single files. ""*"" is any password, """" none, ""!"" refuses everybody. A file without" & n
     t &= "# a rule can be opened, but slPutFile needs one." & n
     t &= "[files]" & n

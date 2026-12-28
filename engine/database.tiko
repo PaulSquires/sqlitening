@@ -47,6 +47,10 @@ public type Database nomove
     declare function CopyInto( byref dst as Database, byref path as const string, byref dbName as const string = "main", _
         byval pages as int32 = 100, byval sleepMs as int32 = 25, byval flags as int32 = OPEN_CREATE ) as BoolResult
 
+    '' As CopyInto, to a database that is open already. What was in it is lost.
+    declare function CopyOver( byref dst as Database, byref dbName as const string = "main", byval pages as int32 = 100, _
+        byval sleepMs as int32 = 25 ) as BoolResult
+
     declare function Changes( ) as int64               '' rows changed by the last statement
     declare function TotalChanges( ) as int64
     declare function LastInsertId( ) as int64
@@ -294,6 +298,12 @@ function Database.CopyInto( byref dst as Database, byref path as const string, b
     if pages = 0 then return Refuse( SL_INVALID_STRING_OR_REQUEST )
     dim as BoolResult r = dst.Open( path, flags )
     if r.IsOk( ) = false then return r
+    return this.CopyOver( dst, dbName, pages, sleepMs )
+end function
+
+function Database.CopyOver( byref dst as Database, byref dbName as const string, byval pages as int32, byval sleepMs as int32 ) as BoolResult
+    if this.m_conn = nullptr orelse dst.m_conn = nullptr then return Refuse( SL_NO_OPEN_DATABASE )
+    if pages = 0 then return Refuse( SL_INVALID_STRING_OR_REQUEST )
     dim as string nm = dbName & chr( 0 )
     dim as sqlite3_backup ptr b = sqlite3_backup_init( dst.m_conn->db, "main", this.m_conn->db, strptr( nm ) )
     if b = nullptr then return ConnRefuse( *dst.m_conn, sqlite3_errcode( dst.m_conn->db ) )

@@ -108,7 +108,7 @@ Windows made for the service's account, in `C:\Windows\ServiceProfiles`.
 | `sqlitening status` | Address, start time, number of connections and locks |
 | `sqlitening connections`, `locks` | Who is connected, and who holds a named lock |
 | `sqlitening kill 17` | End connection 17 |
-| `sqlitening reload` | Read the settings, users and certificate again. Address, port and data folder need a new start |
+| `sqlitening reload` | Read the settings, users and certificate again. Addresses, ports and the data folder need a new start |
 | `sqlitening user list`, `add --replace`, `remove` | Change users; then `reload`. Users who changed are disconnected |
 
 - `--json` gives `status`, `connections` and `locks` in a form for scripts.
@@ -126,7 +126,31 @@ sqlitening import-config C:\old\SQLiteningServer.cfg
 
 This writes a `sqlitening.toml` with the old settings and file passwords, and says what is left to do.
 
-- The new server uses port 51235. The old programs' protocol, on port 51234, is not supported yet, so
-  programs must be ported first.
+- Programs written for the new version use port 51235.
 - Procs are not supported yet.
 - FTS3 and R-Tree tables do not work.
+
+### Programs that stay as they are
+
+PowerBASIC programs can use the new server with their old DLLs, without being compiled again.
+
+1. In `sqlitening.toml`, under `[legacy]`, set `enabled = true`.
+2. If they run on other computers, set `address = "0.0.0.0"` there too, and list those computers in `allow`,
+   for example `allow = [ "192.168.1.7", "192.168.2.0/24" ]`. Open port 51234 (TCP) in the firewall.
+3. Stop the old service, because both use port 51234, and start the new one.
+
+**This traffic is not encrypted and has no login**, because the old DLLs know neither. Whoever is on the
+list can read and change every database without a password of its own. Use it only on a network you trust.
+Programs that use port 51235 are not affected.
+
+What is different for these programs:
+
+- They can not end connections or reload settings: `slKill` and the old administration program get -8.
+  Use `sqlitening kill` and `sqlitening reload`.
+- SQL can not `ATTACH` files (use `slAttach`) or load extensions.
+- A row that fails in a `slExeBind` of several rows is reported, and ends the call. The old server said
+  nothing and went on.
+- Change counts above 32767 are reported as 32767. The old server gave wrong numbers.
+- SQLite is newer. Some error texts have other words, and a column that a `Group By` leaves open may come
+  from another row than before.
+- They are not faster for single requests: the old DLL itself waits about 15 ms for each.

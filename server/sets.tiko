@@ -30,6 +30,7 @@ type RowSet
     as SlFailure failure                '' its number is 0 when nothing went wrong
     as Chunk ptr first, last
     as int32 waiting                    '' chunks
+    as int32 columns
     as fs.File file
     as ustring fileName                 '' "" when there is none
     as int64 fileSize

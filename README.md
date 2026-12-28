@@ -5,7 +5,8 @@ database and on a server shared by many users. This is a new implementation, wri
 [tiko](https://tiko-lang.net), of the original SQLitening for PowerBASIC by Fred Meier.
 
 **Status: in development.** The `sl*` calls work on local databases and through the new server, on
-Windows and on Linux x86-64. Connections over a network are encrypted and need a login. The
+Windows and on Linux x86-64. Connections over a network are encrypted and need a login.
+Unmodified PowerBASIC programs can use the server with their old DLLs, if it is told to allow them. The
 server runs as a Windows service; the Linux service has not been tested yet. The design and the plan are in
 [docs/DESIGN.md](docs/DESIGN.md).
 
