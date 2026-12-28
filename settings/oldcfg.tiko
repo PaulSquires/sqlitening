@@ -1,0 +1,99 @@
+#module "settings"
+#import "std/fs"
+#import "std/net"
+#import "std/containers"
+#import "std/outcome"
+#import "sqlitening/server"
+#import "sqlitening/slerror"
+using containers
+using outcome
+using slerror
+'' SQLiteningServer.cfg of 1.70.
+
+function IsYes( byref v as const ustring ) as boolean
+    return cbool( lcase( left( v, 1 ) ) = "y" )
+end function
+
+'' Adds a file's rule. In 1.70 a password with a % in it only reads; here it has a list of its own.
+sub AddOldRule( byref s as server.Settings, byref nm as const ustring, byref list as const ustring )
+    dim as int32 n = ubound( s.Files ) + 1
+    redim preserve s.Files( 0 to n )
+    s.Files( n ).Name = nm
+    dim as string rest = list & ",", full, reads
+    dim as int32 fulls = 0
+    do while len( rest ) > 0
+        dim as integer e = instr( rest, "," )
+        dim as string one = trim( left( rest, e - 1 ) )
+        rest = mid( rest, e + 1 )
+        if instr( one, "%" ) > 0 then
+            reads &= iif( len( reads ) > 0, ",", "" ) & one
+        else
+            full &= iif( fulls > 0, ",", "" ) & one
+            fulls += 1
+        end if
+    loop
+    s.Files( n ).Passwords = iif( fulls = 0, "!", full )
+    if fulls = 0 andalso len( reads ) > 0 then s.Files( n ).Passwords = NO_PASSWORD
+    s.Files( n ).ReadOnly = reads
+end sub
+
+'' notes: what the person has to know, or do. Not converted are the rules for Procs and ServiceNameSuffix.
+public function FromOld( byref text as const ustring, byref notes as Array( of ustring ) ) as Loaded
+    dim as Loaded all = Defaults( "" )
+    all.Server.LogConnections = false
+    dim as ustring section, rest = text & chr( 10 )
+    dim as int32 procs = 0
+    do while len( rest ) > 0
+        dim as integer e = instr( rest, chr( 10 ) )
+        dim as ustring one = trim( left( rest, e - 1 ), any " " & chr( 9, 13 ) )
+        rest = mid( rest, e + 1 )
+        if left( one, 1 ) = "[" then
+            section = lcase( trim( mid( one, 2, instr( one & "]", "]" ) - 2 ) ) )
+            continue do
+        end if
+        dim as integer q = instr( one, "=" )
+        if q < 2 orelse left( one, 1 ) = ";" then continue do
+        dim as ustring key = trim( left( one, q - 1 ) ), v = trim( mid( one, q + 1 ) )
+        if section = "fact" then
+            if left( key, 1 ) = ">" then procs += 1 else AddOldRule( all.Server, key, v )
+            continue do
+        end if
+        if section <> "general" orelse len( v ) = 0 then continue do
+        select case lcase( key )
+        case "servicenamesuffix"
+            notes.Push( "The service name had the suffix """ & v & """: use 'sqlitening service install --name' for it." )
+        case "port"
+            if lcase( v ) <> "default" andalso valint( v ) <> 51234 then
+                notes.Push( "The old port was " & v & ". The new one is " & all.Server.Port & ", because the two protocols differ." )
+            end if
+        case "hosts"
+            dim as boolean network = false
+            dim as ustring list = v & ","
+            do while len( list ) > 0
+                dim as integer c = instr( list, "," )
+                dim as ustring host = lcase( trim( left( list, c - 1 ) ) )
+                list = mid( list, c + 1 )
+                if len( host ) > 0 andalso host <> "localhost" andalso left( host, 4 ) <> "127." then network = true
+            loop
+            if network then
+                all.Server.Address = "0.0.0.0"
+                notes.Push( "The old server listened on " & v & ", so the new one listens on the network too. That needs 'sqlitening cert create' and 'sqlitening user add'." )
+            end if
+        case "logconndcon"          : all.Server.LogConnections = IsYes( v )
+        case "loginvalidinmessage"  : all.Server.LogInvalid = IsYes( v )
+        case "createdatabaseallowed": all.Server.CreateDatabases = IsYes( v )
+        case "maxchunksize"         : if valint( v ) > 0 andalso valint( v ) <= 65535 then all.Server.ChunkKB = valint( v )
+        case "maxconnections"       : if valint( v ) > 0 then all.Server.MaxConnections = valint( v )
+        case "connectiontimeout"    : if valint( v ) <> 0 then all.Server.IdleMinutes = iif( valint( v ) < 0, -1, valint( v ) )
+        end select
+    loop
+    if procs > 0 then notes.Push( "Rules for " & procs & " Procs were left out: this version has no Procs yet." )
+    return all
+end function
+
+'' Reads an old settings file, whatever its encoding.
+public function ReadOld( byref path as const ustring ) as fs.FsResultUStr
+    dim as fs.FsResultUStr r = fs.ReadAllText( path )
+    if r.IsOk( ) andalso instr( r.Value( ), wchr( &hFFFD ) ) > 0 then return fs.ReadAllText( path, fs.CodePage( 1252 ), fs.TEXT_REPLACE )
+    return r
+end function

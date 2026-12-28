@@ -1,6 +1,7 @@
 #module "client"
 #import "std/outcome"
 #import "std/net"
+#import "std/tls"
 #import "std/fs"
 #import "std/os"
 #import "sqlitening/wire"
@@ -10,7 +11,9 @@ using slerror
 '' client -- one connection to a server: requests and their answers
 ''
 ''     dim as client.Link c
-''     c.Connect( "dbserver", 0 )?
+''     dim as client.Options o
+''     o.Server = "dbserver" : o.User = "ann" : o.Password = pw : o.CertificateFile = "dbserver.pem"
+''     c.Connect( o )?
 ''     dim as wire.Packer p
 ''     dim as wire.Unpacker answer
 ''     p.Number( db ) : p.Text( "delete from T" ) : p.Number( 0 )
@@ -24,10 +27,21 @@ public type BoolResult as Result( of boolean, SlFailure )
 
 public const DEFAULT_WAIT_MS = 30000            '' as in 1.70
 
+public type Options
+    as string Server                            '' "" is this computer
+    as int32 Port                               '' 0 is the default one
+    as int32 WaitMs = DEFAULT_WAIT_MS           '' for an answer
+    as boolean SendUser = true, SendComputer = true
+    as string User, Password                    '' "" without a login
+    '' PEM file with a private certificate to trust; "" trusts what the system trusts.
+    as string CertificateFile
+    '' A connection to another computer is encrypted, or fails; one to this computer is not.
+    as boolean Plain                            '' do not encrypt, for a server that runs 'insecure'
+    as boolean Encrypt                          '' encrypt to this computer too, as when a container or a tunnel listens here
+end type
+
 public type Link nomove
-    '' port 0 is the default one. waitMs: how long to wait for an answer.
-    declare function Connect( byref server as const string, byval port as int32 = 0, byval waitMs as int32 = DEFAULT_WAIT_MS, _
-        byval sendUser as boolean = true, byval sendComputer as boolean = true ) as BoolResult
+    declare function Connect( byref o as const Options ) as BoolResult
     declare sub Close( )
     declare const function IsOpen( ) as boolean
     declare const function Number( ) as int64               '' the server's number for this connection
@@ -41,8 +55,10 @@ public type Link nomove
 private:
     declare function Send( byref message as const string ) as boolean
     declare function Lost( ) as BoolResult
+    declare function StartTls( byref o as const Options, byref host as const ustring ) as BoolResult
     as net.TcpStream m_tcp
-    as boolean m_open, m_compress
+    as tls.TlsStream m_tls                                  '' over m_tcp
+    as boolean m_open, m_compress, m_isTls
     as wire.Splitter m_in
     as uint32 m_id
     as int64 m_number
@@ -58,10 +74,38 @@ function Refuse( byval f as SlFailure ) as BoolResult
     return Fail( of boolean, SlFailure )( f )
 end function
 
-function Link.Connect( byref server as const string, byval port as int32, byval waitMs as int32, byval sendUser as boolean, _
-                       byval sendComputer as boolean ) as BoolResult
+function CanNot( byref why as const string ) as BoolResult
+    return Refuse( SlFailure( SL_CAN_NOT_CONNECT, "Can not connect -- " & why ) )
+end function
+
+function Link.StartTls( byref o as const Options, byref host as const ustring ) as BoolResult
+    dim as tls.TlsConfig cfg
+    if len( o.CertificateFile ) > 0 then
+        dim as tls.TlsResultBool root = cfg.AddRootFile( o.CertificateFile )
+        if root.IsOk( ) = false then return CanNot( "The certificate file can not be used: " & root.Failure( ).Message( ) )
+    end if
+    dim as tls.TlsResultBool r = this.m_tls.Connect( this.m_tcp, host, cfg )
+    if r.IsOk( ) then
+        this.m_isTls = true
+        return Done( )
+    end if
+    dim as string why = r.Failure( ).Message( )
+    select case r.Failure( ).Code( )
+    case tls.TLS_CERT_UNTRUSTED
+        why &= ". " & iif( len( o.CertificateFile ) > 0, "The server has another certificate than this file.", _
+            "Give a copy of the server's certificate file to slSetCredentials." )
+    case tls.TLS_CERT_NAME_MISMATCH
+        why &= ". Connect with a name that the certificate has, or make one with this name (sqlitening cert create --name)."
+    case tls.TLS_TRANSPORT, tls.TLS_HANDSHAKE_FAILED
+        why &= ". Does the server have a certificate? One that runs insecure needs ModChar I."
+    end select
+    return CanNot( why )
+end function
+
+function Link.Connect( byref o as const Options ) as BoolResult
     this.Close( )
-    if port = 0 then port = wire.DEFAULT_PORT
+    dim as string server = o.Server
+    dim as int32 port = iif( o.Port = 0, wire.DEFAULT_PORT, o.Port ), waitMs = o.WaitMs
     '' "localhost" is also ::1, where the server does not listen, and Windows takes two seconds to say so.
     dim as ustring host = trim( server )
     if len( host ) = 0 orelse lcase( host ) = "localhost" then host = "127.0.0.1"
@@ -69,14 +113,16 @@ function Link.Connect( byref server as const string, byval port as int32, byval 
     '' system itself says so when nobody listens.
     dim as net.NetResultIp ip = net.ParseIp( host )
     dim as net.NetResultBool r
-    if ip.IsOk( ) andalso ip.Value( ).IsLoopback( ) then
+    dim as boolean isHere = false
+    if ip.IsOk( ) then isHere = ip.Value( ).IsLoopback( )
+    if ip.IsOk( ) andalso isHere then
         r = this.m_tcp.Connect( net.SocketAddress( ip.Value( ), port ) )
     else
         r = this.m_tcp.ConnectHost( host, port, waitMs )
     end if
     if r.IsOk( ) = false then
         dim as string hint = iif( port = 51234, " Port 51234 is for SQLitening 1.70 programs; this one needs " & wire.DEFAULT_PORT & ".", "" )
-        return Refuse( SlFailure( SL_CAN_NOT_CONNECT, "Can not connect -- " & r.Failure( ).Message( ) & hint ) )
+        return CanNot( r.Failure( ).Message( ) & hint )
     end if
     this.m_open = true
     this.m_waitMs = waitMs
@@ -87,6 +133,13 @@ function Link.Connect( byref server as const string, byval port as int32, byval 
     discard this.m_tcp.SetKeepAlive( true )
     discard this.m_tcp.SetReadTimeout( waitMs )
     discard this.m_tcp.SetWriteTimeout( waitMs )
+    if o.Plain = false andalso ( isHere = false orelse o.Encrypt ) then
+        dim as BoolResult t = this.StartTls( o, host )
+        if t.IsOk( ) = false then
+            this.Close( )
+            return t
+        end if
+    end if
     dim as net.NetResultAddr peer = this.m_tcp.PeerAddress( )
     this.m_compress = true
     if peer.IsOk( ) then this.m_compress = cbool( peer.Value( ).Ip.IsLoopback( ) = false )
@@ -95,27 +148,40 @@ function Link.Connect( byref server as const string, byval port as int32, byval 
     p.Text( wire.MAGIC )
     p.Number( wire.PROTOCOL_VERSION ) : p.Number( wire.PROTOCOL_VERSION )
     dim as string user, computer
-    if sendUser then user = os.UserName( ).ValueOr( "" )
-    if sendComputer then computer = os.Hostname( ).ValueOr( "" )
+    if o.SendUser then user = os.UserName( ).ValueOr( "" )
+    if o.SendComputer then computer = os.Hostname( ).ValueOr( "" )
     p.Text( user ) : p.Text( computer )
     p.Number( iif( this.m_compress, 1, 0 ) )
     dim as BoolResult hello = this.Request( wire.MSG_HELLO, p, a )
     if hello.IsOk( ) = false then
         this.Close( )
         if hello.Failure( ).Number( ) = SL_SEND_OR_RECEIVE_ERROR then
-            return Refuse( SlFailure( SL_CAN_NOT_CONNECT, "Can not connect -- the server did not answer as SQLitening does." ) )
+            return CanNot( "the server did not answer as SQLitening does." )
         end if
         return hello
     end if
     discard a.Number( )                                     '' the version: there is only one so far
     this.m_number = a.Number( )
+    dim as boolean mustLogin = cbool( a.Number( ) = 1 )
     if a.IsWhole( ) = false then return this.Lost( )
-    return Done( )
+    if len( o.User ) = 0 andalso mustLogin = false then return Done( )
+    dim as BoolResult login
+    if len( o.User ) = 0 then
+        login = Refuse( SlFailure( SL_ACCESS_DENIED, "Access denied. This server needs a login: call slSetCredentials first." ) )
+    else
+        dim as wire.Packer q
+        q.Text( o.User ) : q.Text( o.Password )
+        login = this.Request( wire.MSG_LOGIN, q, a )
+    end if
+    if login.IsOk( ) = false then this.Close( )
+    return login
 end function
 
 sub Link.Close( )
     if this.m_open = false then exit sub
     this.m_open = false
+    if this.m_isTls then discard this.m_tls.Close( )
+    this.m_isTls = false
     discard this.m_tcp.Close( )
 end sub
 
@@ -139,7 +205,8 @@ end function
 function Link.Send( byref message as const string ) as boolean
     dim as integer at = 0
     do while at < len( message )
-        dim as fs.FsResultI64 w = this.m_tcp.Write( cast( const ubyte ptr, strptr( message ) ) + at, len( message ) - at )
+        dim as const ubyte ptr p = cast( const ubyte ptr, strptr( message ) ) + at
+        dim as fs.FsResultI64 w = iif( this.m_isTls, this.m_tls.Write( p, len( message ) - at ), this.m_tcp.Write( p, len( message ) - at ) )
         if w.IsOk( ) = false orelse w.Value( ) <= 0 then return false
         at += w.Value( )
     loop
@@ -170,7 +237,7 @@ function Link.Request( byval kind as wire.MessageKind, byref p as const wire.Pac
     dim as ubyte buf( 0 to 65535 )
     do until this.m_in.TakeMessage( h, body )
         if this.m_in.IsBad( ) then return this.Lost( )
-        dim as fs.FsResultI64 r = this.m_tcp.Read( @buf( 0 ), 65536 )
+        dim as fs.FsResultI64 r = iif( this.m_isTls, this.m_tls.Read( @buf( 0 ), 65536 ), this.m_tcp.Read( @buf( 0 ), 65536 ) )
         if r.IsOk( ) = false orelse r.Value( ) <= 0 then return this.Lost( )
         this.m_in.Add( @buf( 0 ), r.Value( ) )
     loop

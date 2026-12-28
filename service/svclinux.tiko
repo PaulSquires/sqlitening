@@ -1,0 +1,126 @@
+#module "service"
+#import "std/fs"
+#import "std/process"
+#import "std/outcome"
+#import "sqlitening/slerror"
+using outcome
+using slerror
+#ifndef TIKO_OS_WINDOWS
+extern "c"
+    declare function OsUserId alias "geteuid" ( ) as uint32
+end extern
+
+const OWN_ACCOUNT = "sqlitening"
+
+function UnitName( byref nm as const ustring ) as ustring
+    return lcase( nm ) & ".service"
+end function
+
+function UnitFile( byref nm as const ustring ) as ustring
+    return "/etc/systemd/system/" & UnitName( nm )
+end function
+
+'' In quotes, with what systemd would replace written twice. isCommand: in ExecStart also the $.
+function UnitQuoted( byref s as const ustring, byval isCommand as boolean = false ) as ustring
+    dim as ustring r
+    for i as int32 = 1 to len( s )
+        dim as ustring c = mid( s, i, 1 )
+        if c = """" orelse c = "\" then r &= "\"
+        if c = "%" orelse ( isCommand andalso c = "$" ) then r &= c
+        r &= c
+    next
+    return """" & r & """"
+end function
+
+public function UnitText( byref p as Plan ) as ustring
+    dim as ustring n = chr( 10 ), t
+    dim as ustring account = OWN_ACCOUNT
+    if len( p.Account ) > 0 then account = p.Account
+    t &= "[Unit]" & n & "Description=SQLitening server" & n
+    t &= "Wants=network-online.target" & n & "After=network-online.target" & n & n
+    t &= "[Service]" & n
+    t &= "ExecStart=" & UnitQuoted( p.Program, true ) & " serve --config " & UnitQuoted( p.SettingsFile, true ) & n
+    t &= "User=" & account & n
+    t &= "Restart=on-failure" & n & "RestartSec=5" & n
+    t &= "LimitNOFILE=65536" & n
+    t &= "NoNewPrivileges=yes" & n & "PrivateTmp=yes" & n & "ProtectSystem=strict" & n
+    for i as int32 = 0 to p.WriteFolders.Count( ) - 1
+        t &= "ReadWritePaths=" & UnitQuoted( p.WriteFolders[ i ] ) & n
+    next
+    t &= n & "[Install]" & n & "WantedBy=multi-user.target" & n
+    return t
+end function
+
+function Tool( byref line_ as const ustring, byref path as const ustring = "" ) as BoolResult
+    dim as ustring rest = line_ & " "
+    dim as integer e = instr( rest, " " )
+    dim as process.Command c = process.Command( left( rest, e - 1 ) )
+    rest = mid( rest, e + 1 )
+    do while len( rest ) > 0
+        e = instr( rest, " " )
+        c.Arg( left( rest, e - 1 ) )
+        rest = mid( rest, e + 1 )
+    loop
+    if len( path ) > 0 then c.Arg( path )
+    return RunTool( c )
+end function
+
+function NeedsRoot( byref nm as const ustring ) as BoolResult
+    if IsGoodName( nm ) = false then return Refuse( "A service name has only letters, digits, - _ and ." )
+    if OsUserId( ) <> 0 then return Refuse( "This needs the rights of root: use sudo." )
+    return Done( )
+end function
+
+public function Install( byref p as Plan ) as BoolResult
+    dim as BoolResult r = NeedsRoot( p.Name )
+    if r.IsOk( ) = false then return r
+    dim as ustring account = OWN_ACCOUNT
+    if len( p.Account ) > 0 then account = p.Account
+    if Tool( "id -u " & account ).IsOk( ) = false then
+        r = Tool( "useradd --system --user-group --no-create-home --shell /usr/sbin/nologin " & account )
+        if r.IsOk( ) = false then return r
+    end if
+    r = MakeFolders( p )
+    for i as int32 = 0 to p.WriteFolders.Count( ) - 1
+        if r.IsOk( ) then r = Tool( "chown -R " & account & ": --", p.WriteFolders[ i ] )
+    next
+    '' Root keeps the secrets; the server's group may read them.
+    for i as int32 = 0 to p.ReadFiles.Count( ) - 1
+        if r.IsOk( ) then r = Tool( "chown root:" & account & " --", p.ReadFiles[ i ] )
+        if r.IsOk( ) then r = Tool( "chmod 640 --", p.ReadFiles[ i ] )
+    next
+    if r.IsOk( ) = false then return r
+    dim as fs.FsResultBool w = fs.WriteAllText( UnitFile( p.Name ), UnitText( p ) )
+    if w.IsOk( ) = false then return Refuse( UnitFile( p.Name ) & ": " & w.Failure( ).Message( ) )
+    r = Tool( "systemctl daemon-reload" )
+    if r.IsOk( ) then r = Tool( "systemctl enable " & UnitName( p.Name ) )
+    return r
+end function
+
+public function Start( byref nm as const ustring ) as BoolResult
+    dim as BoolResult r = NeedsRoot( nm )
+    if r.IsOk( ) then r = Tool( "systemctl start " & UnitName( nm ) )
+    if r.IsOk( ) = false then return r
+    sleep 1000, 1                                   '' systemd does not wait to see whether it goes on running
+    r = Tool( "systemctl is-active " & UnitName( nm ) )
+    if r.IsOk( ) = false then return Refuse( "The service did not start. The reason: journalctl -u " & UnitName( nm ) )
+    return Done( )
+end function
+
+public function Stop( byref nm as const ustring ) as BoolResult
+    dim as BoolResult r = NeedsRoot( nm )
+    if r.IsOk( ) then r = Tool( "systemctl stop " & UnitName( nm ) )
+    return r
+end function
+
+public function Remove( byref nm as const ustring ) as BoolResult
+    dim as BoolResult r = NeedsRoot( nm )
+    if r.IsOk( ) = false then return r
+    if fs.Exists( UnitFile( nm ) ) = false then return Refuse( "There is no service with this name." )
+    r = Tool( "systemctl disable --now " & UnitName( nm ) )
+    if r.IsOk( ) = false then return r
+    dim as fs.FsResultBool d = fs.RemoveFile( UnitFile( nm ) )
+    if d.IsOk( ) = false then return Refuse( UnitFile( nm ) & ": " & d.Failure( ).Message( ) )
+    return Tool( "systemctl daemon-reload" )
+end function
+#endif

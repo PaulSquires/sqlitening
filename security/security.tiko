@@ -1,0 +1,194 @@
+#module "security"
+#import "std/chrono"
+#import "std/containers"
+#import "std/hash"
+#import "std/net"
+#import "std/numeric"
+#import "std/outcome"
+#import "sqlitening/slerror"
+using outcome
+using slerror
+'' security -- passwords as they are stored, and private certificates
+''
+''     dim as string stored = security.HashPassword( pw )?         '' pbkdf2-sha256$600000$salt$hash
+''     if security.CheckPassword( pw, stored ) then ...
+''     dim as security.Certificate c = security.MakeCertificate( names, 3650 )?
+''
+'' The hard parts are the system's: Windows CNG, or OpenSSL 3 (oswin.tiko, osunix.tiko). Only the
+'' certificate's outer form, X.509 in DER, is made here, because no system library does it.
+
+public type StringResult as Result( of string, SlFailure )
+public type CertificateResult as Result( of Certificate, SlFailure )
+
+'' Both parts are PEM text. A client needs the first to trust the server; the key is secret.
+public type Certificate
+    as string CertPem
+    as string KeyPem
+    as string LastDay                       '' 2036-12-28
+end type
+
+const ROUNDS = 600000                       '' takes about 90 ms, which is the purpose
+const SALT_SIZE = 16
+const NO_LIBRARY = "The system's cryptographic library is missing (on Linux: OpenSSL 3, libcrypto.so.3)"
+
+function NoString( byref why as const string ) as StringResult
+    return Fail( of string, SlFailure )( SlFailure( SL_MISC_ERROR, why ) )
+end function
+
+public function RandomBytes( byval n as int32 ) as string
+    dim as string s = string( n, 0 )
+    '' Without random numbers nothing here is safe, so there is no going on.
+    if numeric.CryptoBytes( strptr( s ), n ) = false then error 1
+    return s
+end function
+
+function Hex2( byref s as const string ) as string
+    dim as string r
+    for i as integer = 0 to len( s ) - 1
+        r &= lcase( hex( s[ i ], 2 ) )
+    next
+    return r
+end function
+
+function FromHex2( byref s as const string ) as string
+    dim as string r
+    for i as integer = 1 to len( s ) - 1 step 2
+        r &= chr( valint( "&h" & mid( s, i, 2 ) ) )
+    next
+    return r
+end function
+
+public function Sha256( byref s as const string ) as string
+    return FromHex2( hash.DigestHex( hash.HASH_SHA256, s ) )
+end function
+
+'' Takes equally long wherever the difference is.
+public function SameBytes( byref a as const string, byref b as const string ) as boolean
+    if len( a ) <> len( b ) then return false
+    dim as uint32 different = 0
+    for i as integer = 0 to len( a ) - 1
+        different or= a[ i ] xor b[ i ]
+    next
+    return cbool( different = 0 )
+end function
+
+public function HashPassword( byref pw as const string ) as StringResult
+    dim as string salt = RandomBytes( SALT_SIZE ), key
+    if OsPbkdf2( pw, salt, ROUNDS, key ) = false then return NoString( NO_LIBRARY )
+    return Ok( of string, SlFailure )( "pbkdf2-sha256$" & ROUNDS & "$" & Hex2( salt ) & "$" & Hex2( key ) )
+end function
+
+'' False too when 'stored' is not from HashPassword.
+public function CheckPassword( byref pw as const string, byref stored as const string ) as boolean
+    dim as string part( 0 to 3 )
+    dim as string rest = stored
+    for i as integer = 0 to 3
+        dim as integer e = instr( rest & "$", "$" )
+        part( i ) = left( rest, e - 1 )
+        rest = mid( rest, e + 1 )
+    next
+    dim as int64 n = vallng( part( 1 ) )
+    if part( 0 ) <> "pbkdf2-sha256" orelse n < 1 orelse n > 100000000 orelse len( part( 3 ) ) <> 64 then return false
+    dim as string key
+    if OsPbkdf2( pw, FromHex2( part( 2 ) ), n, key ) = false then return false
+    return SameBytes( Hex2( key ), lcase( part( 3 ) ) )
+end function
+
+'' -------------------------------------------------------------- X.509
+
+'' One value in DER: its tag, its length, its bytes.
+function Tlv( byval tag as ubyte, byref b as const string ) as string
+    dim as integer n = len( b )
+    if n < 128 then return chr( tag ) & chr( n ) & b
+    if n < 256 then return chr( tag ) & chr( &h81 ) & chr( n ) & b
+    return chr( tag ) & chr( &h82 ) & chr( n shr 8 ) & chr( n and 255 ) & b
+end function
+
+const DER_INTEGER = 2
+const DER_BITS = 3
+const DER_OCTETS = 4
+const DER_OID = 6
+const DER_UTF8 = 12
+const DER_UTC_TIME = &h17
+const DER_SEQUENCE = &h30
+const DER_SET = &h31
+
+function DerNumber( byref b as const string ) as string
+    dim as string x = b
+    do while len( x ) > 1 andalso x[ 0 ] = 0
+        x = mid( x, 2 )
+    loop
+    if x[ 0 ] >= 128 then x = chr( 0 ) & x                  '' else it would be a negative number
+    return Tlv( DER_INTEGER, x )
+end function
+
+function Oid( byref h as const string ) as string
+    return Tlv( DER_OID, FromHex2( h ) )
+end function
+
+function Seq( byref b as const string ) as string
+    return Tlv( DER_SEQUENCE, b )
+end function
+
+function Pem( byref kind as const string, byref der as const string ) as string
+    dim as string digits = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    dim as string o
+    for i as integer = 0 to len( der ) - 1 step 3
+        dim as integer have = len( der ) - i
+        dim as uint32 v = der[ i ] shl 16
+        if have > 1 then v or= der[ i + 1 ] shl 8
+        if have > 2 then v or= der[ i + 2 ]
+        o &= chr( digits[ v shr 18 ] ) & chr( digits[ ( v shr 12 ) and 63 ] )
+        o &= iif( have > 1, chr( digits[ ( v shr 6 ) and 63 ] ), "=" )
+        o &= iif( have > 2, chr( digits[ v and 63 ] ), "=" )
+        if ( i \ 3 ) mod 16 = 15 then o &= chr( 10 )
+    next
+    if right( o, 1 ) <> chr( 10 ) then o &= chr( 10 )
+    return "-----BEGIN " & kind & "-----" & chr( 10 ) & o & "-----END " & kind & "-----" & chr( 10 )
+end function
+
+'' A certificate that signs itself, for a TLS server with these names (host names or IP addresses).
+'' Whoever has CertPem can trust it, and only it: it can not sign others.
+public function MakeCertificate( byref names as const containers.Array( of string ), byval days as int32 ) as CertificateResult
+    dim as string pub, priv, sig
+    dim as any ptr key
+    if OsNewKey( key, pub, priv ) = false then return Fail( of Certificate, SlFailure )( SlFailure( SL_MISC_ERROR, NO_LIBRARY ) )
+    defer OsFreeKey( key )
+    dim as string serial = RandomBytes( 16 )
+    serial[ 0 ] = ( serial[ 0 ] and 127 ) or 64
+    dim as string ecdsaSha256 = Seq( Oid( "2A8648CE3D040302" ) )
+    dim as string p256 = Seq( Oid( "2A8648CE3D0201" ) & Oid( "2A8648CE3D030107" ) )
+    dim as string spot = Tlv( DER_BITS, chr( 0 ) & chr( 4 ) & pub )
+    dim as string first, alt
+    for i as integer = 0 to names.Count( ) - 1
+        dim as string one = names.Item( i )
+        if i = 0 then first = one
+        dim as net.NetResultIp ip = net.ParseIp( one )
+        if ip.IsOk( ) then
+            dim as containers.Array( of ubyte ) b = ip.Value( ).Bytes( )
+            dim as string raw
+            for k as integer = 0 to b.Count( ) - 1
+                raw &= chr( b[ k ] )
+            next
+            alt &= Tlv( &h87, raw )
+        else
+            alt &= Tlv( &h82, one )
+        end if
+    next
+    dim as string subject = Seq( Tlv( DER_SET, Seq( Oid( "550403" ) & Tlv( DER_UTF8, left( first, 64 ) ) ) ) )
+    '' From yesterday, because clocks differ.
+    dim as chrono.DateTime today = chrono.WallClock.Now( )
+    dim as string fromDay = today.AddDays( -1 ).ToString( "yyMMdd" ), untilDay = today.AddDays( days ).ToString( "yyMMdd" )
+    dim as string valid = Seq( Tlv( DER_UTC_TIME, fromDay & "000000Z" ) & Tlv( DER_UTC_TIME, untilDay & "000000Z" ) )
+    dim as string extensions = Seq( Oid( "551D11" ) & Tlv( DER_OCTETS, Seq( alt ) ) ) _
+        & Seq( Oid( "551D13" ) & Tlv( 1, chr( 255 ) ) & Tlv( DER_OCTETS, Seq( "" ) ) ) _
+        & Seq( Oid( "551D25" ) & Tlv( DER_OCTETS, Seq( Oid( "2B06010505070301" ) ) ) )
+    dim as string body = Seq( Tlv( &hA0, DerNumber( chr( 2 ) ) ) & DerNumber( serial ) & ecdsaSha256 & subject & valid & subject _
+        & Seq( p256 & spot ) & Tlv( &hA3, Seq( extensions ) ) )
+    if OsSign( key, Sha256( body ), sig ) = false then return Fail( of Certificate, SlFailure )( SlFailure( SL_MISC_ERROR, NO_LIBRARY ) )
+    dim as Certificate c
+    c.CertPem = Pem( "CERTIFICATE", Seq( body & ecdsaSha256 & Tlv( DER_BITS, chr( 0 ) & Seq( DerNumber( left( sig, 32 ) ) & DerNumber( right( sig, 32 ) ) ) ) ) )
+    c.KeyPem = Pem( "PRIVATE KEY", Seq( DerNumber( chr( 0 ) ) & p256 & Tlv( DER_OCTETS, Seq( DerNumber( chr( 1 ) ) & Tlv( DER_OCTETS, priv ) & Tlv( &hA1, spot ) ) ) ) )
+    c.LastDay = today.AddDays( days ).ToString( "yyyy-MM-dd" )
+    return Ok( of Certificate, SlFailure )( c )
+end function

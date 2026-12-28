@@ -1,0 +1,273 @@
+#module "server"
+#import "std/outcome"
+#import "std/net"
+#import "std/tls"
+#import "sqlitening/security"
+#import "sqlitening/slerror"
+using outcome
+using slerror
+'' Who may connect, what they may do, and what changes while the server runs.
+
+'' Guards the parts of 'config' that Reload changes and that are more than a number: Files,
+'' Accounts and the certificate.
+dim shared as any ptr rulesMutex
+dim shared as tls.TlsConfig identity
+rulesMutex = mutexcreate( )
+dim shared as any ptr reloadMutex
+reloadMutex = mutexcreate( )
+
+'' Everything a server with these settings needs to be safe to start.
+function CheckSettings( byref s as const Settings, byref tlsReady as tls.TlsConfig ) as BoolResult
+    dim as net.NetResultIp ip = net.ParseIp( s.Address )
+    if ip.IsOk( ) = false then return Refuse( SlFailure( SL_CAN_NOT_CONNECT, "Not an IP address: " & s.Address ) )
+    if len( s.CertPem ) > 0 orelse len( s.KeyPem ) > 0 then
+        dim as tls.TlsResultBool r = tlsReady.SetIdentityPem( s.CertPem, s.KeyPem )
+        if r.IsOk( ) = false then return Refuse( SlFailure( SL_MISC_ERROR, "The certificate or its key can not be used: " & r.Failure( ).Message( ) ) )
+    end if
+    if ip.Value( ).IsLoopback( ) orelse s.Insecure then return Done( )
+    dim as string missing
+    if tlsReady.HasIdentity( ) = false then missing = "a certificate (sqlitening cert create)"
+    if ubound( s.Accounts ) < lbound( s.Accounts ) then missing &= iif( len( missing ) > 0, " and ", "" ) & "a user (sqlitening user add)"
+    if len( missing ) > 0 then
+        return Refuse( SlFailure( SL_ACCESS_DENIED, "To listen on the network address " & s.Address & " the server needs " & missing ) )
+    end if
+    return Done( )
+end function
+
+function TlsIdentity( ) as tls.TlsConfig
+    mutexlock( rulesMutex )
+    defer mutexunlock( rulesMutex )
+    return identity
+end function
+
+function HasAccounts( ) as boolean
+    mutexlock( rulesMutex )
+    defer mutexunlock( rulesMutex )
+    return cbool( ubound( config.Accounts ) >= lbound( config.Accounts ) )
+end function
+
+function AccountOf( byref nm as const string, byref found as Account ) as boolean
+    mutexlock( rulesMutex )
+    defer mutexunlock( rulesMutex )
+    for i as integer = lbound( config.Accounts ) to ubound( config.Accounts )
+        if lcase( config.Accounts( i ).Name ) = lcase( nm ) then
+            found = config.Accounts( i )
+            return true
+        end if
+    next
+    return false
+end function
+
+'' -------------------------------------------------------------- slowing down who guesses
+
+const FREE_FAILURES = 3
+const LONGEST_PENALTY = 8.0             '' seconds
+const FORGET_AFTER = 900.0
+const CHECKS_AT_ONCE = 4                '' for one address
+
+type Guesser
+    as string address
+    as int32 failures, checking
+    as float64 notBefore, lastTime
+    as Guesser ptr nextOne
+end type
+
+dim shared as any ptr guessMutex
+dim shared as Guesser ptr firstGuesser
+guessMutex = mutexcreate( )
+
+function PenaltyOf( byval failures as int32 ) as float64
+    if failures < FREE_FAILURES then return 0
+    if failures > FREE_FAILURES + 5 then return LONGEST_PENALTY
+    return 0.25 * ( 1 shl ( failures - FREE_FAILURES ) )
+end function
+
+'' May a password from this address be checked now? If not: ask again. Followed by CheckEnds.
+function CheckBegins( byref address as const string ) as boolean
+    mutexlock( guessMutex )
+    defer mutexunlock( guessMutex )
+    dim as float64 t = timer
+    dim as Guesser ptr g
+    dim as Guesser ptr ptr p = @firstGuesser
+    do while *p <> nullptr
+        dim as Guesser ptr one = *p
+        if one->checking = 0 andalso t - one->lastTime > FORGET_AFTER then
+            *p = one->nextOne
+            delete one
+            continue do
+        end if
+        if one->address = address then g = one
+        p = @one->nextOne
+    loop
+    if g = nullptr then
+        g = new Guesser
+        g->address = address
+        g->nextOne = firstGuesser
+        firstGuesser = g
+    end if
+    if g->checking >= CHECKS_AT_ONCE orelse t < g->notBefore then return false
+    g->checking += 1
+    g->lastTime = t
+    g->notBefore = t + PenaltyOf( g->failures )
+    return true
+end function
+
+sub CheckEnds( byref address as const string, byval good as boolean )
+    mutexlock( guessMutex )
+    dim as Guesser ptr g = firstGuesser
+    do while g <> nullptr andalso g->address <> address
+        g = g->nextOne
+    loop
+    if g <> nullptr then
+        g->checking -= 1
+        if good then
+            g->failures = 0
+            g->notBefore = 0
+        else
+            g->failures += 1
+            g->notBefore = timer + PenaltyOf( g->failures )
+        end if
+    end if
+    mutexunlock( guessMutex )
+end sub
+
+'' -------------------------------------------------------------- checking a password
+
+'' Checking takes 90 ms on purpose, but the same user connects again and again. So what was right
+'' once is remembered, as a hash with a key that only this run of the server has.
+type Proven
+    as string stored                    '' Account.Hash
+    as string proof
+    as Proven ptr nextOne
+end type
+
+dim shared as Proven ptr firstProven
+dim shared as string proofKey
+proofKey = security.RandomBytes( 32 )
+
+function ProofOf( byref stored as const string, byref pw as const string ) as string
+    return security.Sha256( proofKey & security.Sha256( proofKey & stored & pw ) )
+end function
+
+function IsProven( byref stored as const string, byref proof as const string ) as boolean
+    mutexlock( guessMutex )
+    defer mutexunlock( guessMutex )
+    dim as Proven ptr v = firstProven
+    do while v <> nullptr
+        if v->stored = stored then return security.SameBytes( v->proof, proof )
+        v = v->nextOne
+    loop
+    return false
+end function
+
+sub KeepProof( byref stored as const string, byref proof as const string )
+    mutexlock( guessMutex )
+    dim as Proven ptr v = firstProven
+    do while v <> nullptr andalso v->stored <> stored
+        v = v->nextOne
+    loop
+    if v = nullptr then
+        v = new Proven
+        v->stored = stored
+        v->nextOne = firstProven
+        firstProven = v
+    end if
+    v->proof = proof
+    mutexunlock( guessMutex )
+end sub
+
+sub ForgetLogins( )
+    mutexlock( guessMutex )
+    do while firstProven <> nullptr
+        dim as Proven ptr v = firstProven
+        firstProven = v->nextOne
+        delete v
+    loop
+    do while firstGuesser <> nullptr
+        dim as Guesser ptr g = firstGuesser
+        firstGuesser = g->nextOne
+        delete g
+    loop
+    mutexunlock( guessMutex )
+end sub
+
+const NOBODYS_HASH = "pbkdf2-sha256$600000$00000000000000000000000000000000$0000000000000000000000000000000000000000000000000000000000000000"
+
+'' On the thread pool: checks the user and the password in c->request.
+function LoginJob( byval c as Conn ptr ) as boolean
+    dim as wire.Unpacker q
+    q.Load( c->request.body )
+    dim as string nm = q.Text( ), pw = q.Text( )
+    if q.IsWhole( ) = false then return false
+    dim as Account a
+    if AccountOf( nm, a ) = false then
+        '' As long as for a user that exists, or the time would tell which do.
+        discard security.CheckPassword( pw, NOBODYS_HASH )
+        LogLine( "Login failed: no user """ & left( nm, 64 ) & """, from " & c->address )
+        return false
+    end if
+    dim as string proof = ProofOf( a.Hash, pw )
+    if IsProven( a.Hash, proof ) = false then
+        if security.CheckPassword( pw, a.Hash ) = false then
+            LogLine( "Login failed: wrong password for """ & a.Name & """, from " & c->address )
+            return false
+        end if
+        KeepProof( a.Hash, proof )
+    end if
+    mutexlock( connMutex )
+    c->account = a.Name
+    c->accountHash = a.Hash
+    c->user = a.Name
+    c->role = a.Role
+    mutexunlock( connMutex )
+    return true
+end function
+
+'' -------------------------------------------------------------- new settings while running
+
+'' On the thread pool. Address, port, data folder and loops stay as they were at the start.
+function ReloadJob( ) as BoolResult
+    if config.Reload = nullptr then return Refuse( SlFailure( SL_MISC_ERROR, "This server has no settings file" ) )
+    mutexlock( reloadMutex )
+    defer mutexunlock( reloadMutex )
+    dim as Settings n
+    dim as BoolResult r = config.Reload( n )
+    if r.IsOk( ) = false then return r
+    dim as boolean moved = cbool( n.Address <> config.Address orelse n.Port <> config.Port orelse n.DataFolder <> config.DataFolder )
+    n.Address = config.Address
+    n.Port = config.Port
+    n.DataFolder = config.DataFolder
+    n.Insecure = config.Insecure
+    n.Loops = config.Loops
+    n.Log = config.Log
+    n.Reload = config.Reload
+    dim as tls.TlsConfig ready
+    r = CheckSettings( n, ready )
+    if r.IsOk( ) = false then return r
+    mutexlock( rulesMutex )
+    config = n
+    identity = ready
+    mutexunlock( rulesMutex )
+    LogLine( "Settings read again" & iif( moved, ". Address, port and data folder change at the next start", "" ) )
+    '' Whose account is gone or different must log in again.
+    dim as int64 gone( any )
+    dim as int32 count = 0
+    mutexlock( connMutex )
+    dim as Conn ptr c = firstConn
+    do while c <> nullptr
+        if len( c->account ) > 0 then
+            dim as Account a
+            if AccountOf( c->account, a ) = false orelse a.Hash <> c->accountHash orelse a.Role <> c->role then
+                redim preserve gone( 0 to count )
+                gone( count ) = c->number
+                count += 1
+            end if
+        end if
+        c = c->nextOfAll
+    loop
+    mutexunlock( connMutex )
+    for i as int32 = 0 to count - 1
+        discard KillNumber( gone( i ) )
+    next
+    return Done( )
+end function

@@ -1,0 +1,62 @@
+#module "security"
+'' The Windows half: CNG (bcrypt.dll). osunix.tiko is the other half.
+#ifdef TIKO_OS_WINDOWS
+#inclib "bcrypt"
+extern "Windows"
+    declare function CngOpen alias "BCryptOpenAlgorithmProvider" ( byval h as any ptr ptr, byval alg as const any ptr, _
+        byval provider as const any ptr, byval flags as uint32 ) as int32
+    declare function CngClose alias "BCryptCloseAlgorithmProvider" ( byval h as any ptr, byval flags as uint32 ) as int32
+    declare function CngPbkdf2 alias "BCryptDeriveKeyPBKDF2" ( byval alg as any ptr, byval pw as const any ptr, byval cbPw as uint32, _
+        byval salt as const any ptr, byval cbSalt as uint32, byval rounds as uint64, byval key as any ptr, byval cbKey as uint32, _
+        byval flags as uint32 ) as int32
+    declare function CngNewPair alias "BCryptGenerateKeyPair" ( byval alg as any ptr, byval key as any ptr ptr, byval bits as uint32, _
+        byval flags as uint32 ) as int32
+    declare function CngFinishPair alias "BCryptFinalizeKeyPair" ( byval key as any ptr, byval flags as uint32 ) as int32
+    declare function CngExport alias "BCryptExportKey" ( byval key as any ptr, byval wrap as any ptr, byval kind as const any ptr, _
+        byval dst as any ptr, byval cb as uint32, byval done as uint32 ptr, byval flags as uint32 ) as int32
+    declare function CngSign alias "BCryptSignHash" ( byval key as any ptr, byval padding as any ptr, byval digest as const any ptr, _
+        byval cbDigest as uint32, byval sig as any ptr, byval cbSig as uint32, byval done as uint32 ptr, byval flags as uint32 ) as int32
+    declare function CngDestroyKey alias "BCryptDestroyKey" ( byval key as any ptr ) as int32
+end extern
+
+const CNG_HMAC = 8
+
+function OsPbkdf2( byref pw as const string, byref salt as const string, byval rounds as int64, byref key as string ) as boolean
+    dim as any ptr alg
+    dim as ustring nm = "SHA256"
+    if CngOpen( @alg, strptr( nm ), nullptr, CNG_HMAC ) <> 0 then return false
+    key = string( 32, 0 )
+    dim as int32 rc = CngPbkdf2( alg, strptr( pw ), len( pw ), strptr( salt ), len( salt ), rounds, strptr( key ), 32, 0 )
+    discard CngClose( alg, 0 )
+    return cbool( rc = 0 )
+end function
+
+'' A key on the curve P-256. pub: X and Y; priv: D; 32 bytes each.
+function OsNewKey( byref key as any ptr, byref pub as string, byref priv as string ) as boolean
+    dim as any ptr alg
+    dim as ustring nm = "ECDSA_P256", kind = "ECCPRIVATEBLOB"
+    if CngOpen( @alg, strptr( nm ), nullptr, 0 ) <> 0 then return false
+    dim as uint32 n
+    dim as string blob = string( 104, 0 )               '' magic and size of a number, X, Y, D
+    dim as boolean good = false
+    if CngNewPair( alg, @key, 256, 0 ) = 0 then
+        good = cbool( CngFinishPair( key, 0 ) = 0 andalso CngExport( key, nullptr, strptr( kind ), strptr( blob ), 104, @n, 0 ) = 0 )
+        if good = false then OsFreeKey( key )
+    end if
+    discard CngClose( alg, 0 )
+    pub = mid( blob, 9, 64 )
+    priv = mid( blob, 73, 32 )
+    return good
+end function
+
+sub OsFreeKey( byval key as any ptr )
+    discard CngDestroyKey( key )
+end sub
+
+'' sig: R and S, 32 bytes each.
+function OsSign( byval key as any ptr, byref digest as const string, byref sig as string ) as boolean
+    dim as uint32 n
+    sig = string( 64, 0 )
+    return cbool( CngSign( key, nullptr, strptr( digest ), len( digest ), strptr( sig ), 64, @n, 0 ) = 0 )
+end function
+#endif

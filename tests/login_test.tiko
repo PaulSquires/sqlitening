@@ -1,0 +1,304 @@
+#import "std/testing"
+#import "std/fs"
+#import "std/net"
+#import "std/containers"
+#import "sqlitening/sqlitening"
+#import "sqlitening/server"
+#import "sqlitening/security"
+#import "sqlitening/wire"
+#import "sqlitening/client"
+#import "sqlitening/slerror"
+#import "std/outcome"
+using sqlitening
+'' Encryption, logins and roles: a server on a thread of this program.
+
+dim shared as server.Settings settings, later
+dim shared as string folder, failure, logText, certFile
+dim shared as any ptr serving, logMutex
+dim shared as int32 port
+logMutex = mutexcreate( )
+
+private sub KeepLog( byref t as const string )
+    mutexlock( logMutex )
+    logText &= t & chr( 10 )
+    mutexunlock( logMutex )
+end sub
+
+private function Logged( byref what as const string ) as boolean
+    mutexlock( logMutex )
+    dim as boolean found = cbool( instr( logText, what ) > 0 )
+    mutexunlock( logMutex )
+    return found
+end function
+
+private sub RunIt( byval unused as any ptr )
+    dim as server.BoolResult r = server.Run( settings )
+    if r.IsOk( ) = false then failure = r.Failure( ).Text( )
+end sub
+
+private function GiveLater( byref s as server.Settings ) as server.BoolResult
+    s = later
+    return outcome.Ok( of boolean, slerror.SlFailure )( true )
+end function
+
+private sub AddAccount( byref s as server.Settings, byref nm as const string, byref pw as const string, byval role as server.AccountRole )
+    dim as integer n = ubound( s.Accounts ) + 1
+    redim preserve s.Accounts( 0 to n )
+    s.Accounts( n ).Name = nm
+    s.Accounts( n ).Hash = security.HashPassword( pw ).ValueOr( "" )
+    s.Accounts( n ).Role = role
+end sub
+
+'' With a certificate for localhost and three users. It behaves to this computer as to others.
+private sub StartServer( )
+    folder = fs.CanonicalPath( fs.CreateTempDir( "sllogin" ).Value( ) ).Value( )
+    dim as containers.Array( of string ) names
+    names.Push( "localhost" ) : names.Push( "127.0.0.1" )
+    dim as security.CertificateResult c = security.MakeCertificate( names, 30 )
+    testing.Require( c.IsOk( ) )
+    if c.IsOk( ) = false then exit sub
+    certFile = folder & "/server.pem"
+    discard fs.WriteAllText( certFile, c.Value( ).CertPem )
+    settings.CertPem = c.Value( ).CertPem
+    settings.KeyPem = c.Value( ).KeyPem
+    AddAccount( settings, "ann", "ann's", server.ROLE_ADMIN )
+    AddAccount( settings, "will", "will's", server.ROLE_WRITER )
+    AddAccount( settings, "rita", "rita's", server.ROLE_READER )
+    settings.LoginAlways = true
+    settings.LogInvalid = true
+    settings.DataFolder = folder & "/data"
+    settings.Port = 0
+    settings.Log = @KeepLog
+    settings.CreateDatabases = true
+    settings.Reload = @GiveLater
+    later = settings
+    failure = "" : logText = ""
+    serving = threadcreate( @RunIt, nullptr, 1000000 )
+    testing.Require( server.WaitUntilReady( ) )
+    port = server.Port( )
+    slSetProcessMods( "E0" )
+end sub
+
+private sub StopServer( )
+    slDisconnect( )
+    slSetCredentials( "", "" )
+    server.Stop( )
+    threadwait( serving )
+    testing.ExpectEq( failure, "" )
+    testing.Expect( fs.RemoveDirAll( folder ).IsOk( ) )
+    slSetProcessMods( "e" )
+    dim as server.Settings fresh
+    settings = fresh
+end sub
+
+'' As this user, encrypted.
+private function ConnectAs( byref user as const string, byref pw as const string = "" ) as int32
+    slDisconnect( )
+    slSetCredentials( user, iif( len( pw ) > 0, pw, user & "'s" ), certFile )
+    return slConnect( "localhost", port, "S" )
+end function
+
+test "an encrypted connection carries everything"
+    StartServer( )
+    testing.RequireEq( ConnectAs( "will" ), 0 )
+    testing.ExpectEq( slOpen( "a.db3", "C" ), 0 )
+    testing.ExpectEq( slExe( "create table T( n integer primary key, s )" ), 0 )
+    dim as string big = string( 3000000, "x" )
+    testing.ExpectEq( slExeBind( "insert into T values(1,?)", slBuildBindDat( big ) ), 0 )
+    testing.Expect( cbool( slSelStr( "select s from T" ) = big ) )
+    testing.ExpectEq( slExe( "with recursive c(x) as (select 2 union all select x+1 from c where x<50000) insert into T select x, 'row ' || x from c" ), 0 )
+    dim as int64 sum = 0
+    testing.ExpectEq( slSel( "select n from T" ), 0 )
+    do while slGetRow( )
+        sum += vallng( slF( 1 ) )
+    loop
+    testing.ExpectEq( sum, 1250025000ll )
+    testing.Expect( Logged( "(TLSv1." ) )
+    StopServer( )
+end test
+
+test "a certificate that is not trusted, or for another name, is refused"
+    StartServer( )
+    slSetCredentials( "will", "will's" )
+    testing.ExpectEq( slConnect( "localhost", port, "S" ), -16 )
+    testing.Expect( cbool( instr( slGetError( ), "slSetCredentials" ) > 0 ) )
+    dim as containers.Array( of string ) names
+    names.Push( "localhost" )
+    dim as security.CertificateResult c = security.MakeCertificate( names, 30 )
+    if c.IsOk( ) then discard fs.WriteAllText( folder & "/other.pem", c.Value( ).CertPem )
+    slSetCredentials( "will", "will's", folder & "/other.pem" )
+    testing.ExpectEq( slConnect( "localhost", port, "S" ), -16 )
+    slSetCredentials( "will", "will's", folder & "/none.pem" )
+    testing.ExpectEq( slConnect( "localhost", port, "S" ), -16 )
+    slSetCredentials( "will", "will's", certFile )
+    testing.ExpectEq( slConnect( "127.0.0.2", port, "S" ), -16 )
+    testing.ExpectEq( slConnect( "localhost", port, "S" ), 0 )
+    StopServer( )
+end test
+
+test "nothing works before the login, and only the right password logs in"
+    StartServer( )
+    slSetCredentials( "", "" )
+    testing.ExpectEq( slConnect( "localhost", port ), -8 )
+    testing.ExpectEq( ConnectAs( "will", "ann's" ), -8 )
+    testing.ExpectEq( ConnectAs( "nobody", "ann's" ), -8 )
+    testing.ExpectEq( ConnectAs( "", "ann's" ), -8 )
+    testing.Expect( Logged( "wrong password for ""will""" ) )
+    testing.Expect( Logged( "no user ""nobody""" ) )
+    testing.ExpectEq( ConnectAs( "WILL", "will's" ), 0 )
+    '' A client of its own making that goes on without a login.
+    dim as net.TcpStream s
+    testing.Require( s.ConnectHost( "127.0.0.1", port, 2000 ).IsOk( ) )
+    discard s.SetReadTimeout( 3000 )
+    dim as wire.Packer h, q
+    h.Text( wire.MAGIC ) : h.Number( 1 ) : h.Number( 1 ) : h.Text( "u" ) : h.Text( "c" ) : h.Number( 0 )
+    q.Number( 2 )
+    dim as string m = wire.Frame( wire.MSG_HELLO, 1, h.Bytes( ) ) & wire.Frame( wire.MSG_STATUS, 2, q.Bytes( ) ) & wire.Frame( wire.MSG_STATUS, 3, q.Bytes( ) )
+    testing.Expect( s.Write( strptr( m ), len( m ) ).IsOk( ) )
+    dim as wire.Splitter sp
+    dim as ubyte b( 0 to 4095 )
+    do
+        dim as int64 n = s.Read( @b( 0 ), 4096 ).ValueOr( 0 )
+        if n <= 0 then exit do
+        sp.Add( @b( 0 ), n )
+    loop
+    dim as wire.Header head
+    dim as string body
+    testing.Expect( sp.TakeMessage( head, body ) )
+    testing.ExpectEq( head.Kind, wire.MSG_DONE )
+    testing.Expect( sp.TakeMessage( head, body ) )
+    testing.ExpectEq( head.Kind, wire.MSG_FAILED )
+    testing.ExpectFalse( sp.TakeMessage( head, body ) )
+    StopServer( )
+end test
+
+test "guessing passwords gets slow, and a right one ends that"
+    StartServer( )
+    for i as integer = 1 to 5
+        testing.ExpectEq( ConnectAs( "will", "wrong" & i ), -8 )
+    next
+    '' After the fifth: one second.
+    dim as float64 t = timer
+    testing.ExpectEq( ConnectAs( "will" ), 0 )
+    testing.Expect( cbool( timer - t > 0.6 ) )
+    t = timer
+    testing.ExpectEq( ConnectAs( "will" ), 0 )
+    testing.Expect( cbool( timer - t < 0.6 ) )
+    StopServer( )
+end test
+
+test "a reader reads"
+    StartServer( )
+    redim settings.Files( 0 to 0 )
+    testing.RequireEq( ConnectAs( "will" ), 0 )
+    testing.ExpectEq( slOpen( "a.db3", "C" ), 0 )
+    testing.ExpectEq( slExe( "create table T( n ); insert into T values(7)" ), 0 )
+    testing.RequireEq( ConnectAs( "rita" ), 0 )
+    testing.ExpectEq( slOpen( "new.db3", "C" ), -9 )
+    testing.ExpectEq( slOpen( "a.db3", "C" ), 0 )
+    testing.ExpectEq( slSelStr( "select n from T" ), "7" )
+    testing.ExpectEq( slExe( "insert into T values(8)" ), 8 )
+    testing.ExpectEq( slExe( "vacuum into 'x.db3'" ), -15 )
+    testing.ExpectEq( slCopyDatabase( "copy.db3" ), -8 )
+    testing.ExpectEq( slPutFile( "a.txt", "x", "C" ), -8 )
+    testing.ExpectEq( slGetStatus( 2 ), "" )
+    testing.ExpectEq( slGetErrorNumber( ), -8 )
+    testing.ExpectEq( slOpen( ":memory:" ), 0 )
+    testing.ExpectEq( slExe( "create table M( n )" ), 0 )
+    testing.ExpectEq( slAttach( "a.db3", "a" ), -8 )
+    StopServer( )
+end test
+
+dim shared as string writersHandle
+dim shared as boolean writerMayGo
+
+private sub WriterHolds( byval unused as any ptr )
+    discard slConnect( "localhost", port, "S" )
+    discard slOpen( "a.db3", "C" )
+    writersHandle = str( slGetHandle( ) )
+    do until writerMayGo
+        sleep 10, 1
+    loop
+end sub
+
+test "a reader can not borrow a writer's database, and an administrator can end a connection"
+    StartServer( )
+    slSetCredentials( "will", "will's", certFile )
+    writersHandle = "" : writerMayGo = false
+    dim as any ptr th = threadcreate( @WriterHolds, nullptr, 1000000 )
+    for i as integer = 1 to 300
+        if len( writersHandle ) > 0 then exit for
+        sleep 10, 1
+    next
+    testing.RequireEq( ConnectAs( "rita" ), 0 )
+    testing.ExpectEq( slOpen( writersHandle ), -8 )
+    testing.RequireEq( ConnectAs( "ann" ), 0 )
+    dim as string list = slGetStatus( 2 )
+    testing.Expect( cbool( instr( list, "will" ) > 0 ) )
+    testing.Expect( cbool( instr( list, slVT ) > 0 ) )
+    writerMayGo = true
+    threadwait( th )
+    StopServer( )
+end test
+
+'' slGetStatus( 2 ) by hand, because reloading has no sl* call.
+test "an administrator reloads: a changed user must log in again"
+    StartServer( )
+    testing.RequireEq( ConnectAs( "will" ), 0 )
+    later = settings
+    later.Accounts( 1 ).Role = server.ROLE_READER
+    dim as client.Link ann
+    dim as client.Options o
+    o.Port = port : o.User = "ann" : o.Password = "ann's"
+    testing.Require( ann.Connect( o ).IsOk( ) )
+    dim as wire.Packer p
+    dim as wire.Unpacker a
+    testing.Expect( ann.Request( wire.MSG_RELOAD, p, a ).IsOk( ) )
+    sleep 150, 1
+    testing.ExpectEq( slOpen( "a.db3", "C" ), -18 )
+    testing.ExpectEq( ConnectAs( "will" ), 0 )
+    testing.ExpectEq( slOpen( "a.db3", "C" ), -9 )
+    '' Settings that do not work leave things as they are.
+    later.CertPem = "junk"
+    testing.ExpectFalse( ann.Request( wire.MSG_RELOAD, p, a ).IsOk( ) )
+    testing.Expect( ann.Request( wire.MSG_PING, p, a ).IsOk( ) )
+    '' Only an administrator may.
+    dim as client.Link will
+    o.User = "will" : o.Password = "will's"
+    testing.Require( will.Connect( o ).IsOk( ) )
+    testing.ExpectFalse( will.Request( wire.MSG_RELOAD, p, a ).IsOk( ) )
+    ann.Close( ) : will.Close( )
+    StopServer( )
+end test
+
+test "a network address needs a certificate and a user"
+    dim as server.Settings s
+    s.Address = "0.0.0.0"
+    s.DataFolder = "none"
+    dim as server.BoolResult r = server.Run( s )
+    testing.ExpectFalse( r.IsOk( ) )
+    if r.IsOk( ) = false then
+        testing.ExpectEq( r.Failure( ).Number( ), -8 )
+        testing.Expect( cbool( instr( r.Failure( ).Text( ), "certificate" ) > 0 andalso instr( r.Failure( ).Text( ), "user" ) > 0 ) )
+    end if
+end test
+
+test "junk that begins like TLS ends its own connection"
+    StartServer( )
+    for i as integer = 1 to 20
+        dim as net.TcpStream s
+        testing.Require( s.ConnectHost( "127.0.0.1", port, 2000 ).IsOk( ) )
+        discard s.SetReadTimeout( 2000 )
+        dim as string m = chr( &h16, 3, 1, 0, 60 )
+        for k as integer = 1 to 80
+            m &= chr( int( rnd * 256 ) )
+        next
+        if i > 10 then m = left( m, i - 10 )
+        discard s.Write( strptr( m ), len( m ) )
+        discard s.Shutdown( net.SHUTDOWN_WRITE )
+        dim as ubyte b( 0 to 4095 )
+        do while s.Read( @b( 0 ), 4096 ).ValueOr( 0 ) > 0 : loop
+    next
+    testing.ExpectEq( ConnectAs( "rita" ), 0 )
+    StopServer( )
+end test

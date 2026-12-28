@@ -1,17 +1,60 @@
 #cmdline "-mt"
 #import "std/cli"
 #import "std/containers"
+#import "std/fs"
+#import "std/logs"
+#import "std/outcome"
+#import "sqlitening/admin"
 #import "sqlitening/server"
+#import "sqlitening/service"
+#import "sqlitening/settings"
+#import "sqlitening/slerror"
 using containers
-'' sqlitening -- the server program
-''
-''     sqlitening serve --data C:\Data --create
-''
-'' Ctrl+C ends it, and so does a request to end from the system.
+'' sqlitening -- the server program, and the commands to manage it. docs/SERVER.md is its guide.
 
-sub ShowLine( byref text as const string )
-    print date( ) & " " & time( ) & "  " & text
+dim shared as cli.Args serveArgs                    '' of the command serve
+dim shared as server.Settings running
+dim shared as logs.Logger logger
+dim shared as string startFailure
+
+'' Called from any thread.
+sub KeepLine( byref text as const string )
+    dim as ustring t = text
+    logger.Info( t )
 end sub
+
+'' The settings file, and over it the options of the command line.
+function ReadSettings( ) as settings.LoadedResult
+    dim as settings.LoadedResult r = admin.LoadOrDefaults( serveArgs )
+    if r.IsOk( ) = false then return r
+    dim as settings.Loaded all = r.Value( )
+    if serveArgs.Has( "address" ) then all.Server.Address = serveArgs.GetString( "address" )
+    if serveArgs.Has( "port" ) then all.Server.Port = serveArgs.GetInt( "port" )
+    if serveArgs.Has( "data" ) then all.Server.DataFolder = serveArgs.GetString( "data" )
+    if serveArgs.GetBool( "create" ) then all.Server.CreateDatabases = true
+    if serveArgs.GetBool( "insecure" ) then all.Server.Insecure = true
+    dim as Array( of ustring ) rules = serveArgs.GetList( "file" )
+    for i as int32 = 0 to rules.Count( ) - 1
+        dim as string one = rules[ i ]
+        dim as integer e = instr( one, "=" )
+        if e < 2 then
+            return outcome.Fail( of settings.Loaded, slerror.SlFailure )( slerror.SlFailure( slerror.SL_INVALID_STRING_OR_REQUEST, _
+                "A rule for a file is written as NAME=PASSWORDS: " & one ) )
+        end if
+        dim as int32 n = ubound( all.Server.Files ) + 1
+        redim preserve all.Server.Files( 0 to n )
+        all.Server.Files( n ).Name = left( one, e - 1 )
+        all.Server.Files( n ).Passwords = mid( one, e + 1 )
+    next
+    return outcome.Ok( of settings.Loaded, slerror.SlFailure )( all )
+end function
+
+function ReadAgain( byref s as server.Settings ) as server.BoolResult
+    dim as settings.LoadedResult r = ReadSettings( )
+    if r.IsOk( ) = false then return outcome.Fail( of boolean, slerror.SlFailure )( r.Failure( ) )
+    s = r.Value( ).Server
+    return outcome.Ok( of boolean, slerror.SlFailure )( true )
+end function
 
 '' All that server.Stop does is change a number, so any thread and a signal handler may call it.
 #ifdef TIKO_OS_WINDOWS
@@ -44,45 +87,250 @@ sub WatchForEnd( )
 end sub
 #endif
 
+function RunServer( ) as int32
+    dim as server.BoolResult r = server.Run( running )
+    if r.IsOk( ) then return 0
+    startFailure = r.Failure( ).Text( )
+    KeepLine( "The server did not start: " & startFailure )
+    return 1
+end function
+
+function IsUp( ) as boolean
+    return server.WaitUntilReady( )
+end function
+
+sub StopServer( )
+    server.Stop( )
+end sub
+
+function ServeCommand( ) as int32
+    dim as ustring asService = serveArgs.GetString( "as-service" )
+    dim as settings.LoadedResult r = ReadSettings( )
+    if r.IsOk( ) = false then
+#ifdef TIKO_OS_WINDOWS
+        if len( asService ) > 0 then service.WriteSystemLog( asService, r.Failure( ).Text( ) )
+#endif
+        return admin.Complain( r.Failure( ).Text( ) )
+    end if
+    dim as settings.Loaded all = r.Value( )
+    '' For as long as the program runs: other threads log until the very end.
+    dim as logs.TextRenderer ptr form = new logs.TextRenderer
+    form->stamp = logs.TS_ISO_LOCAL
+    if len( all.LogFile ) > 0 then
+        discard fs.CreateDirAll( fs.PathParent( all.LogFile ) )
+        dim as logs.FileSink ptr file = new logs.FileSink( all.LogFile, form )
+        if file->IsOpen = false then return admin.Complain( "Can not write the log file " & all.LogFile )
+        file->policy = logs.RP_SIZE
+        file->maxbytes = all.LogMaxKB * 1000ll
+        file->maxbackups = all.LogKeep
+        logger.AddSink( file )
+    end if
+    if len( asService ) = 0 then
+        dim as logs.TextRenderer ptr shown = new logs.TextRenderer
+        shown->stamp = logs.TS_ISO_LOCAL
+        logger.AddSink( new logs.ConsoleSink( logs.CT_STDOUT, shown ) )
+    end if
+    running = all.Server
+    running.Log = @KeepLine
+    running.Reload = @ReadAgain
+    dim as int32 code
+#ifdef TIKO_OS_WINDOWS
+    if len( asService ) > 0 then
+        if service.RunAsService( asService, @RunServer, @IsUp, @StopServer ) = false then
+            return admin.Complain( "--as-service is for Windows, when it starts the service. Use 'sqlitening service start'." )
+        end if
+        if len( startFailure ) > 0 then service.WriteSystemLog( asService, startFailure )
+        logger.Flush( )
+        return 0
+    end if
+#endif
+    WatchForEnd( )
+    code = RunServer( )
+    logger.Flush( )
+    return code
+end function
+
+function ServiceCommand( byref a as cli.Args ) as int32
+    dim byref as cli.Args o = a.SubArgs( )
+    dim as service.BoolResult r
+    dim as service.Plan p
+    p.Name = o.GetString( "name" )
+    select case a.CommandName( )
+    case "install"
+        p.SettingsFile = admin.SettingsFile( o )
+        if len( p.SettingsFile ) = 0 then return admin.Complain( "There is no settings file. Make one with 'sqlitening init'." )
+        dim as settings.LoadedResult l = settings.Load( p.SettingsFile )
+        if l.IsOk( ) = false then return admin.Complain( l.Failure( ).Text( ) )
+        dim as settings.Loaded all = l.Value( )
+        p.Program = fs.ExecutablePath( ).ValueOr( "" )
+        p.Account = o.GetString( "account" )
+        dim as ustring secrets( 0 to 2 ) = { settings.Below( all.Folder, all.CertificateFile ), settings.Below( all.Folder, all.KeyFile ), _
+            settings.Below( all.Folder, all.AccountsFile ) }
+        p.ReadFiles.Push( p.SettingsFile )
+        for i as int32 = 0 to 2
+            if fs.Exists( secrets( i ) ) then p.ReadFiles.Push( secrets( i ) )
+        next
+        p.WriteFolders.Push( all.Server.DataFolder )
+        if len( all.LogFile ) > 0 then p.WriteFolders.Push( fs.PathParent( all.LogFile ) )
+#ifndef TIKO_OS_WINDOWS
+        if o.GetBool( "print" ) then
+            print service.UnitText( p );
+            return 0
+        end if
+#endif
+        r = service.Install( p )
+        if r.IsOk( ) then print "Installed: " & p.Name & ". It starts with the system; 'sqlitening service start' starts it now."
+    case "remove"
+        r = service.Remove( p.Name )
+        if r.IsOk( ) then print "Removed: " & p.Name & ". Its files are where they were."
+    case "start"
+        r = service.Start( p.Name )
+        if r.IsOk( ) then print "Started: " & p.Name
+    case "stop"
+        r = service.Stop( p.Name )
+        if r.IsOk( ) then print "Stopped: " & p.Name
+    end select
+    if r.IsOk( ) = false then return admin.Complain( r.Failure( ).Text( ) )
+    return 0
+end function
+
+'' -------------------------------------------------------------- the command line
+
+const CONFIG_HELP = "Settings file. Without it: sqlitening.toml in this folder, or beside the program"
+
+sub AddRunningOptions( byref c as cli.Parser )
+    c.AddOption( "config", "", "FILE", CONFIG_HELP )
+    c.AddOption( "server", "s", "HOST", "Server on another computer" )
+    c.AddOption( "port", "p", "N", "Its port" ).AsInt( ).Range( 1, 65535 )
+    c.AddOption( "certificate", "", "FILE", "Its certificate" )
+    c.AddOption( "user", "u", "NAME", "An administrator's account; not needed on the server's own computer" )
+    c.AddOption( "password-file", "", "FILE", "Where the password is; - for the standard input. Without it, it is asked for" )
+end sub
+
 dim p as cli.Parser = cli.Parser( "sqlitening", "The SQLitening server." )
 p.SetVersion( "0.1.0" )
-dim byref as cli.Parser c = p.AddCommand( "serve", "Run the server in this console" )
-c.AddOption( "address", "a", "IP", "Address to listen on" ).Default( "127.0.0.1" )
-c.AddOption( "port", "p", "N", "Port" ).AsInt( 51235 ).Range( 0, 65535 )
-c.AddOption( "data", "d", "FOLDER", "Folder with the databases; clients see nothing else" ).Default( "data" )
-c.AddFlag( "create", "c", "Clients may make new databases" )
-c.AddOption( "file", "f", "NAME=PASSWORDS", "Rule for a file, as in SQLitening 1.70: passwords separated by commas, * for any, ! for nobody" ).Many( )
-c.AddFlag( "insecure", "", "Allow a network address, although this version has no encryption and no accounts yet" )
+scope
+    dim byref as cli.Parser c = p.AddCommand( "serve", "Run the server in this console" )
+    c.AddOption( "config", "", "FILE", CONFIG_HELP )
+    c.AddOption( "address", "a", "IP", "Address to listen on" )
+    c.AddOption( "port", "p", "N", "Port" ).AsInt( ).Range( 0, 65535 )
+    c.AddOption( "data", "d", "FOLDER", "Folder with the databases; clients see nothing else" )
+    c.AddFlag( "create", "c", "Clients may make new databases" )
+    c.AddOption( "file", "f", "NAME=PASSWORDS", "Rule for a file, as in SQLitening 1.70: passwords separated by commas, * for any, ! for nobody" ).Many( )
+    c.AddFlag( "insecure", "", "Allow a network address without encryption and accounts" )
+    c.AddOption( "as-service", "", "NAME", "" ).Hidden( )
+end scope
+scope
+    dim byref as cli.Parser c = p.AddCommand( "init", "Write a settings file with every setting explained" )
+    c.AddOption( "config", "", "FILE", "Its name, instead of sqlitening.toml" )
+end scope
+scope
+    dim byref as cli.Parser c = p.AddCommand( "import-config", "Make a settings file from SQLiteningServer.cfg of version 1.70" )
+    c.AddPositional( "file", "The old file" ).Required( )
+    c.AddOption( "config", "", "FILE", "Name of the new one, instead of sqlitening.toml" )
+end scope
+scope
+    dim byref as cli.Parser c = p.AddCommand( "cert", "The server's certificate" )
+    dim byref as cli.Parser k = c.AddCommand( "create", "Make a private certificate" )
+    k.AddOption( "config", "", "FILE", CONFIG_HELP )
+    k.AddOption( "name", "n", "NAME", "A name or IP address that clients connect to; this computer's name is always in it" ).Many( )
+    k.AddOption( "days", "", "N", "How long it is valid" ).AsInt( 3650 ).Range( 1, 8000 )
+    k.AddFlag( "force", "", "Replace the certificate that is there" )
+end scope
+scope
+    dim byref as cli.Parser c = p.AddCommand( "user", "Accounts" )
+    scope
+        dim byref as cli.Parser k = c.AddCommand( "add", "Add a user, or change one with --replace" )
+        k.AddPositional( "name", "The user" ).Required( )
+        k.AddOption( "role", "r", "ROLE", "reader, writer or admin" ).AsChoice( "reader|writer|admin" ).Default( "writer" )
+        k.AddFlag( "replace", "", "Replace the role and the password of a user" )
+        k.AddOption( "password-file", "", "FILE", "Where the password is; - for the standard input. Without it, it is asked for" )
+        k.AddOption( "config", "", "FILE", CONFIG_HELP )
+    end scope
+    scope
+        dim byref as cli.Parser k = c.AddCommand( "remove", "Remove a user" )
+        k.AddPositional( "name", "The user" ).Required( )
+        k.AddOption( "config", "", "FILE", CONFIG_HELP )
+    end scope
+    scope
+        dim byref as cli.Parser k = c.AddCommand( "list", "Show the users and their roles" )
+        k.AddOption( "config", "", "FILE", CONFIG_HELP )
+    end scope
+end scope
+scope
+    dim byref as cli.Parser c = p.AddCommand( "service", "The server as a service, started with the system" )
+    scope
+        dim byref as cli.Parser k = c.AddCommand( "install", "Install it, or give it the right to its files again" )
+        k.AddOption( "config", "", "FILE", CONFIG_HELP )
+        k.AddOption( "name", "n", "NAME", "Name of the service" ).Default( "SQLitening" )
+        k.AddOption( "account", "", "ACCOUNT", "Run it under this account, instead of one of its own with few rights" )
+#ifndef TIKO_OS_WINDOWS
+        k.AddFlag( "print", "", "Only show the systemd unit" )
+#endif
+    end scope
+    scope
+        dim byref as cli.Parser k = c.AddCommand( "remove", "Stop it and remove it" )
+        k.AddOption( "name", "n", "NAME", "Name of the service" ).Default( "SQLitening" )
+    end scope
+    scope
+        dim byref as cli.Parser k = c.AddCommand( "start", "Start it" )
+        k.AddOption( "name", "n", "NAME", "Name of the service" ).Default( "SQLitening" )
+    end scope
+    scope
+        dim byref as cli.Parser k = c.AddCommand( "stop", "Stop it" )
+        k.AddOption( "name", "n", "NAME", "Name of the service" ).Default( "SQLitening" )
+    end scope
+end scope
+scope
+    dim byref as cli.Parser c = p.AddCommand( "status", "What a running server is doing" )
+    AddRunningOptions( c )
+    c.AddFlag( "json", "", "As JSON" )
+end scope
+scope
+    dim byref as cli.Parser c = p.AddCommand( "connections", "Who is connected" )
+    AddRunningOptions( c )
+    c.AddFlag( "json", "", "As JSON" )
+end scope
+scope
+    dim byref as cli.Parser c = p.AddCommand( "locks", "Named locks" )
+    AddRunningOptions( c )
+    c.AddFlag( "json", "", "As JSON" )
+end scope
+scope
+    dim byref as cli.Parser c = p.AddCommand( "kill", "End a connection" )
+    c.AddPositional( "number", "Its number, from 'connections'" ).AsInt( ).Required( )
+    AddRunningOptions( c )
+end scope
+scope
+    dim byref as cli.Parser c = p.AddCommand( "reload", "Make a running server read its settings and accounts again" )
+    AddRunningOptions( c )
+end scope
+
 dim a as cli.Args = p.ParseOrExit( )
-if a.CommandName( ) <> "serve" then
+dim as string what = a.CommandName( )
+if len( what ) = 0 then
     print p.Help( )
     end 2
 end if
-
 dim byref as cli.Args o = a.SubArgs( )
-dim as server.Settings s
-s.Address = o.GetString( "address" )
-s.Port = o.GetInt( "port" )
-s.DataFolder = o.GetString( "data" )
-s.CreateDatabases = o.GetBool( "create" )
-s.Insecure = o.GetBool( "insecure" )
-s.Log = @ShowLine
-dim rules as Array( of ustring ) = o.GetList( "file" )
-if rules.Count( ) > 0 then redim s.Files( 0 to rules.Count( ) - 1 )
-for i as int32 = 0 to rules.Count( ) - 1
-    dim as string one = rules[ i ]
-    dim as integer e = instr( one, "=" )
-    if e < 2 then
-        print "A rule for a file is written as NAME=PASSWORDS: " & one
-        end 2
+dim as int32 code = 2
+select case what
+case "serve"
+    serveArgs = o
+    code = ServeCommand( )
+case "init"          : code = admin.InitCommand( o )
+case "import-config" : code = admin.ImportCommand( o )
+case "cert", "user", "service"
+    if len( o.CommandName( ) ) = 0 then
+        print "sqlitening " & what & " needs a command: see 'sqlitening " & what & " --help'"
+    elseif what = "cert" then
+        code = admin.CertCommand( o.SubArgs( ) )
+    elseif what = "user" then
+        code = admin.UserCommand( o )
+    else
+        code = ServiceCommand( o )
     end if
-    s.Files( i ).Name = left( one, e - 1 )
-    s.Files( i ).Passwords = mid( one, e + 1 )
-next
-
-WatchForEnd( )
-dim as server.BoolResult r = server.Run( s )
-if r.IsOk( ) = false then
-    print "The server did not start: " & r.Failure( ).Text( )
-    end 1
-end if
+case else
+    code = admin.RunningCommand( what, o )
+end select
+end code

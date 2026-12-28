@@ -1,0 +1,109 @@
+#module "security"
+'' The Linux and macOS half: OpenSSL 3's libcrypto, loaded at the first use. oswin.tiko is the
+'' other half.
+#ifndef TIKO_OS_WINDOWS
+extern "c"
+    '' dlopen itself: 'dylibload' would also look in the current directory, which anyone may write to.
+    declare function OsDlopen alias "dlopen" ( byval n as const zstring ptr, byval flags as int32 ) as any ptr
+    declare function OsDlsym alias "dlsym" ( byval h as any ptr, byval n as const zstring ptr ) as any ptr
+end extern
+
+type LibCrypto
+    Sha256 as function cdecl( ) as any ptr
+    Pbkdf2 as function cdecl( byval pw as const any ptr, byval cbPw as int32, byval salt as const any ptr, byval cbSalt as int32, _
+        byval rounds as int32, byval md as any ptr, byval cbKey as int32, byval key as any ptr ) as int32
+    KeyNew as function cdecl( byval curve as int32 ) as any ptr
+    KeyFree as sub cdecl( byval key as any ptr )
+    KeyGenerate as function cdecl( byval key as any ptr ) as int32
+    KeyPrivate as function cdecl( byval key as any ptr ) as any ptr
+    KeyPublic as function cdecl( byval key as any ptr, byval form as int32, byval buf as any ptr ptr, byval ctx as any ptr ) as uinteger
+    NumberBytes as function cdecl( byval bn as any ptr, byval dst as any ptr, byval cb as int32 ) as int32
+    Sign as function cdecl( byval digest as const any ptr, byval cb as int32, byval key as any ptr ) as any ptr
+    SigParts as sub cdecl( byval sig as any ptr, byval r as any ptr ptr, byval s as any ptr ptr )
+    SigFree as sub cdecl( byval sig as any ptr )
+    Free as sub cdecl( byval p as any ptr, byval file as const any ptr, byval ln as int32 )
+end type
+
+dim shared as LibCrypto crypto
+dim shared as boolean loaded
+dim shared as any ptr loadLock
+loadLock = mutexcreate( )
+
+function LoadCrypto( ) as boolean
+    mutexlock( loadLock )
+    defer mutexunlock( loadLock )
+    if loaded then return true
+#ifdef TIKO_OS_MACOS
+    dim as any ptr h = OsDlopen( "/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib", 2 )
+    if h = nullptr then h = OsDlopen( "/usr/local/opt/openssl@3/lib/libcrypto.3.dylib", 2 )
+#else
+    dim as any ptr h = OsDlopen( "libcrypto.so.3", 2 )
+#endif
+    if h = nullptr then return false
+    crypto.Sha256 = OsDlsym( h, "EVP_sha256" )
+    crypto.Pbkdf2 = OsDlsym( h, "PKCS5_PBKDF2_HMAC" )
+    crypto.KeyNew = OsDlsym( h, "EC_KEY_new_by_curve_name" )
+    crypto.KeyFree = OsDlsym( h, "EC_KEY_free" )
+    crypto.KeyGenerate = OsDlsym( h, "EC_KEY_generate_key" )
+    crypto.KeyPrivate = OsDlsym( h, "EC_KEY_get0_private_key" )
+    crypto.KeyPublic = OsDlsym( h, "EC_KEY_key2buf" )
+    crypto.NumberBytes = OsDlsym( h, "BN_bn2binpad" )
+    crypto.Sign = OsDlsym( h, "ECDSA_do_sign" )
+    crypto.SigParts = OsDlsym( h, "ECDSA_SIG_get0" )
+    crypto.SigFree = OsDlsym( h, "ECDSA_SIG_free" )
+    crypto.Free = OsDlsym( h, "CRYPTO_free" )
+    if crypto.Sha256 = nullptr orelse crypto.Pbkdf2 = nullptr orelse crypto.KeyNew = nullptr orelse crypto.KeyFree = nullptr _
+        orelse crypto.KeyGenerate = nullptr orelse crypto.KeyPrivate = nullptr orelse crypto.KeyPublic = nullptr _
+        orelse crypto.NumberBytes = nullptr orelse crypto.Sign = nullptr orelse crypto.SigParts = nullptr _
+        orelse crypto.SigFree = nullptr orelse crypto.Free = nullptr then return false
+    loaded = true
+    return true
+end function
+
+function OsPbkdf2( byref pw as const string, byref salt as const string, byval rounds as int64, byref key as string ) as boolean
+    if LoadCrypto( ) = false then return false
+    key = string( 32, 0 )
+    return cbool( crypto.Pbkdf2( strptr( pw ), len( pw ), strptr( salt ), len( salt ), rounds, crypto.Sha256( ), 32, strptr( key ) ) = 1 )
+end function
+
+const CURVE_P256 = 415                      '' NID_X9_62_prime256v1
+const UNCOMPRESSED = 4
+
+'' A key on the curve P-256. pub: X and Y; priv: D; 32 bytes each.
+function OsNewKey( byref key as any ptr, byref pub as string, byref priv as string ) as boolean
+    if LoadCrypto( ) = false then return false
+    key = crypto.KeyNew( CURVE_P256 )
+    if key = nullptr then return false
+    dim as ubyte ptr b
+    if crypto.KeyGenerate( key ) <> 1 orelse crypto.KeyPublic( key, UNCOMPRESSED, @b, nullptr ) <> 65 then
+        OsFreeKey( key )
+        return false
+    end if
+    pub = string( 64, 0 )
+    for i as integer = 0 to 63
+        pub[ i ] = b[ i + 1 ]
+    next
+    crypto.Free( b, nullptr, 0 )
+    priv = string( 32, 0 )
+    discard crypto.NumberBytes( crypto.KeyPrivate( key ), strptr( priv ), 32 )
+    return true
+end function
+
+sub OsFreeKey( byval key as any ptr )
+    crypto.KeyFree( key )
+end sub
+
+'' sig: R and S, 32 bytes each.
+function OsSign( byval key as any ptr, byref digest as const string, byref sig as string ) as boolean
+    dim as any ptr s = crypto.Sign( strptr( digest ), len( digest ), key )
+    if s = nullptr then return false
+    dim as any ptr r1, s1
+    crypto.SigParts( s, @r1, @s1 )
+    sig = string( 64, 0 )
+    dim as ubyte ptr dst = strptr( sig )
+    discard crypto.NumberBytes( r1, dst, 32 )
+    discard crypto.NumberBytes( s1, dst + 32, 32 )
+    crypto.SigFree( s )
+    return true
+end function
+#endif

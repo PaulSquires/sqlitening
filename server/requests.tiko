@@ -105,6 +105,8 @@ function DoOpen( byval c as Conn ptr, byref q as wire.Unpacker, byref a as wire.
     dim as int32 busyMs = q.Number( )
     if q.IsWhole( ) = false then return Refuse( SlFailure( SL_INVALID_STRING_OR_REQUEST ) )
     flags and= engine.OPEN_READ_ONLY or engine.OPEN_CREATE or engine.OPEN_NO_FOREIGN_KEYS
+    '' A reader's databases are read only. One in memory is its own, but nothing can be attached to it.
+    if c->role = ROLE_READER andalso IsMemory( nm ) = false then flags = ( flags or engine.OPEN_READ_ONLY ) and not engine.OPEN_CREATE
     dim as boolean readOnly = cbool( ( flags and engine.OPEN_READ_ONLY ) <> 0 ), isNew = false
     dim as string full = lcase( nm )
     if IsMemory( nm ) = false then
@@ -137,8 +139,10 @@ function DoOpenHandle( byval c as Conn ptr, byref q as wire.Unpacker, byref a as
     do while owner <> nullptr andalso ( owner->id <> id orelse owner->owner <> nullptr )
         owner = owner->nextDb
     loop
-    if owner <> nullptr then owner->users += 1
+    dim as boolean mayUse = cbool( owner = nullptr orelse c->role <> ROLE_READER orelse owner->readOnly )
+    if owner <> nullptr andalso mayUse then owner->users += 1
     mutexunlock( dbMutex )
+    if mayUse = false then return Refuse( SlFailure( SL_ACCESS_DENIED ) )
     if owner = nullptr then return Refuse( SlFailure( SL_MISC_ERROR, "Miscellaneous error. There is no open database with this handle." ) )
     dim as ServerDb ptr d = new ServerDb
     d->owner = owner
@@ -289,6 +293,7 @@ function DoAttach( byval c as Conn ptr, byref q as wire.Unpacker ) as BoolResult
     ReadAllSets( c )
     dim as string full = lcase( nm )
     if IsMemory( nm ) = false then
+        if c->role = ROLE_READER andalso d->readOnly = false then return Refuse( SlFailure( SL_ACCESS_DENIED ) )
         dim as PathResult p = ResolvePath( nm, pw, iif( d->readOnly, ACCESS_ATTACH_READ_ONLY, ACCESS_ATTACH ), true )
         if p.IsOk( ) = false then return Refuse( p.Failure( ) )
         full = p.Value( )
@@ -310,6 +315,7 @@ function DoCopy( byval c as Conn ptr, byref q as wire.Unpacker, byref a as wire.
     if sleepMs > 1000 then sleepMs = 1000           '' it holds a thread of the pool
     dim as string full = lcase( nm )
     if IsMemory( nm ) = false then
+        if c->role = ROLE_READER then return Refuse( SlFailure( SL_ACCESS_DENIED ) )
         dim as PathResult p = ResolvePath( nm, pw, ACCESS_OPEN, false )
         if p.IsOk( ) = false then return Refuse( p.Failure( ) )
         full = p.Value( )
@@ -355,6 +361,7 @@ function DoPutFile( byval c as Conn ptr, byref q as wire.Unpacker ) as BoolResul
         LogLine( "Note from connection " & c->number & ": " & dat )
         return Done( )
     end if
+    if c->role = ROLE_READER then return Refuse( SlFailure( SL_ACCESS_DENIED ) )
     dim as string whole = Part( asked, chr( 11 ), 1 )
     dim as PathResult p = ResolvePath( Part( whole, chr( 8 ), 1 ), Part( whole, chr( 8 ), 2 ), ACCESS_PUT, cbool( ( flags and wire.PUT_CREATE ) = 0 ) )
     if p.IsOk( ) = false then return Refuse( p.Failure( ) )
@@ -390,6 +397,7 @@ function DoRequest( byval c as Conn ptr ) as BoolResult
     case wire.MSG_COPY        : r = DoCopy( c, q, a )
     case wire.MSG_GET_FILE    : r = DoGetFile( q, a )
     case wire.MSG_PUT_FILE    : r = DoPutFile( c, q )
+    case wire.MSG_RELOAD      : r = iif( c->role = ROLE_ADMIN, ReloadJob( ), Refuse( SlFailure( SL_ACCESS_DENIED ) ) )
     case wire.MSG_CHANGES, wire.MSG_BUSY_MS, wire.MSG_TYPES
         dim as ServerDb ptr d = DbOf( c, q.Number( ) )
         if d = nullptr then return Refuse( SlFailure( SL_NO_OPEN_DATABASE ) )

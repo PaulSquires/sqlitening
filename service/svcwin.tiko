@@ -1,0 +1,267 @@
+#module "service"
+#import "std/os"
+#import "std/process"
+#import "std/outcome"
+#import "sqlitening/slerror"
+using outcome
+using slerror
+#ifdef TIKO_OS_WINDOWS
+#inclib "advapi32"
+
+type ServiceStatus                      '' SERVICE_STATUS
+    as uint32 kind, state, accepts, exitCode, ownCode, checkPoint, waitHint
+end type
+
+type ServiceEntry                       '' SERVICE_TABLE_ENTRYW
+    as any ptr nm, main
+end type
+
+type FailureAction                      '' SC_ACTION
+    as uint32 kind, delay
+end type
+
+type FailureActions                     '' SERVICE_FAILURE_ACTIONSW
+    as uint32 resetPeriod
+    as any ptr reboot, command
+    as uint32 count
+    as FailureAction ptr actions
+end type
+
+extern "Windows"
+    declare function OsOpenManager alias "OpenSCManagerW" ( byval machine as any ptr, byval db as any ptr, byval access as uint32 ) as any ptr
+    declare function OsCreateService alias "CreateServiceW" ( byval m as any ptr, byval nm as const any ptr, byval title as const any ptr, _
+        byval access as uint32, byval kind as uint32, byval start as uint32, byval onError as uint32, byval program as const any ptr, _
+        byval group as any ptr, byval tag as any ptr, byval needs as any ptr, byval account as const any ptr, byval pw as any ptr ) as any ptr
+    declare function OsOpenService alias "OpenServiceW" ( byval m as any ptr, byval nm as const any ptr, byval access as uint32 ) as any ptr
+    declare function OsDeleteService alias "DeleteService" ( byval s as any ptr ) as int32
+    declare function OsStartService alias "StartServiceW" ( byval s as any ptr, byval n as uint32, byval args as any ptr ) as int32
+    declare function OsControlService alias "ControlService" ( byval s as any ptr, byval what as uint32, byval st as ServiceStatus ptr ) as int32
+    declare function OsQueryService alias "QueryServiceStatus" ( byval s as any ptr, byval st as ServiceStatus ptr ) as int32
+    declare function OsConfigService alias "ChangeServiceConfig2W" ( byval s as any ptr, byval what as uint32, byval p as any ptr ) as int32
+    declare function OsCloseService alias "CloseServiceHandle" ( byval h as any ptr ) as int32
+    declare function OsDispatch alias "StartServiceCtrlDispatcherW" ( byval table as const ServiceEntry ptr ) as int32
+    declare function OsHandler alias "RegisterServiceCtrlHandlerW" ( byval nm as const any ptr, byval p as any ptr ) as any ptr
+    declare function OsSetStatus alias "SetServiceStatus" ( byval h as any ptr, byval st as const ServiceStatus ptr ) as int32
+    declare function OsEventSource alias "RegisterEventSourceW" ( byval machine as any ptr, byval nm as const any ptr ) as any ptr
+    declare function OsReportEvent alias "ReportEventW" ( byval h as any ptr, byval kind as uint16, byval category as uint16, byval id as uint32, _
+        byval sid as any ptr, byval strings as uint16, byval cb as uint32, byval texts as any ptr, byval raw as any ptr ) as int32
+    declare function OsLastError alias "GetLastError" ( ) as uint32
+    declare function OsNewEvent alias "CreateEventW" ( byval sec as any ptr, byval manual as int32, byval initial as int32, byval nm as any ptr ) as any ptr
+    declare function OsSetEvent alias "SetEvent" ( byval h as any ptr ) as int32
+    declare function OsWait alias "WaitForSingleObject" ( byval h as any ptr, byval ms as uint32 ) as uint32
+end extern
+
+const STATE_STOPPED = 1
+const STATE_STARTING = 2
+const STATE_STOPPING = 3
+const STATE_RUNNING = 4
+const ALL_ACCESS = &hF01FF
+const FOREVER = &hFFFFFFFF
+
+const NOT_STARTED = "The service did not start. The reason is in its log file, or in Windows' event viewer under Windows Logs, Application."
+
+function Why( byref what as const ustring, byval e as uint32 ) as BoolResult
+    select case e
+    case 5    : return Refuse( what & ": access denied. Run this in a console that was started as administrator." )
+    case 1060 : return Refuse( what & ": there is no service with this name." )
+    case 1062 : return Refuse( what & ": the service is not running." )
+    case 1056 : return Refuse( what & ": the service is running already." )
+    '' The program ended before it told Windows that it is a service: mostly a mistake in the settings.
+    case 1053, 1067 : return Refuse( NOT_STARTED )
+    case 1072 : return Refuse( what & ": the service is being removed. Close every window that shows services, and try again." )
+    end select
+    return Refuse( what & ": Windows error " & e )
+end function
+
+function Grant( byref path as const ustring, byref account as const ustring, byref rights as const ustring ) as BoolResult
+    dim as process.Command c = process.Command( os.GetEnv( "SystemRoot" ).ValueOr( "C:\Windows" ) & "\System32\icacls.exe" )
+    c.Arg( path ).Arg( "/grant" ).Arg( account & ":" & rights ).Arg( "/Q" ).HideWindow( )
+    return RunTool( c )
+end function
+
+'' Installs the service; for one that is there already, only gives it the right to its files again.
+public function Install( byref p as Plan ) as BoolResult
+    if IsGoodName( p.Name ) = false then return Refuse( "A service name has only letters, digits, - _ and ." )
+    dim as any ptr m = OsOpenManager( nullptr, nullptr, 3 )            '' connect and create
+    if m = nullptr then return Why( "Installing", OsLastError( ) )
+    defer OsCloseService( m )
+    dim as BoolResult made = MakeFolders( p )
+    if made.IsOk( ) = false then return made
+    dim as ustring account = iif( len( p.Account ) > 0, p.Account, "NT SERVICE\" & p.Name )
+    dim as ustring program = """" & p.Program & """ serve --as-service """ & p.Name & """ --config """ & p.SettingsFile & """"
+    dim as ustring nm = p.Name, title = "SQLitening server"
+    if p.Name <> "SQLitening" then title &= " (" & p.Name & ")"
+    dim as any ptr s = OsCreateService( m, strptr( nm ), strptr( title ), ALL_ACCESS, 16, 2, 1, strptr( program ), nullptr, nullptr, nullptr, strptr( account ), nullptr )
+    if s = nullptr then
+        dim as uint32 e = OsLastError( )
+        if e <> 1073 then return Why( "Installing", e )                 '' 1073: there is one
+    else
+        dim as ustring about = "Lets SQLitening programs share SQLite databases."
+        dim as any ptr text = strptr( about )
+        discard OsConfigService( s, 1, @text )
+        '' Started again after a crash: at once, then after a minute.
+        dim as FailureAction again( 0 to 1 )
+        again( 0 ).kind = 1 : again( 0 ).delay = 1000
+        again( 1 ).kind = 1 : again( 1 ).delay = 60000
+        dim as FailureActions f
+        f.resetPeriod = 86400 : f.count = 2 : f.actions = @again( 0 )
+        discard OsConfigService( s, 2, @f )
+        discard OsCloseService( s )
+    end if
+    '' LocalSystem may do everything already.
+    if lcase( account ) = "localsystem" then return Done( )
+    dim as BoolResult g = Grant( p.Program, account, "RX" )
+    for i as int32 = 0 to p.ReadFiles.Count( ) - 1
+        if g.IsOk( ) then g = Grant( p.ReadFiles[ i ], account, "R" )
+    next
+    for i as int32 = 0 to p.WriteFolders.Count( ) - 1
+        if g.IsOk( ) then g = Grant( p.WriteFolders[ i ], account, "(OI)(CI)M" )
+    next
+    return g
+end function
+
+type OpenedService
+    declare destructor( )
+    as any ptr m, s
+end type
+
+destructor OpenedService( )
+    if this.s <> nullptr then discard OsCloseService( this.s )
+    if this.m <> nullptr then discard OsCloseService( this.m )
+end destructor
+
+function OpenIt( byref nm as const ustring, byval rights as uint32, byref o as OpenedService, byref what as const ustring ) as BoolResult
+    dim as ustring n = nm
+    o.m = OsOpenManager( nullptr, nullptr, 1 )
+    if o.m <> nullptr then o.s = OsOpenService( o.m, strptr( n ), rights )
+    if o.s = nullptr then return Why( what, OsLastError( ) )
+    return Done( )
+end function
+
+'' Waits until the service is in this state, or stopped.
+function WaitFor( byval s as any ptr, byval wanted as uint32 ) as uint32
+    dim as ServiceStatus st
+    for i as int32 = 1 to 300
+        if OsQueryService( s, @st ) = 0 then return 0
+        if st.state = wanted orelse st.state = STATE_STOPPED then exit for
+        sleep 100, 1
+    next
+    return st.state
+end function
+
+public function Start( byref nm as const ustring ) as BoolResult
+    dim as OpenedService o
+    dim as BoolResult r = OpenIt( nm, &h14, o, "Starting" )             '' start, query
+    if r.IsOk( ) = false then return r
+    if OsStartService( o.s, 0, nullptr ) = 0 then return Why( "Starting", OsLastError( ) )
+    if WaitFor( o.s, STATE_RUNNING ) <> STATE_RUNNING then
+        return Refuse( NOT_STARTED )
+    end if
+    return Done( )
+end function
+
+public function Stop( byref nm as const ustring ) as BoolResult
+    dim as OpenedService o
+    dim as BoolResult r = OpenIt( nm, &h24, o, "Stopping" )             '' stop, query
+    if r.IsOk( ) = false then return r
+    dim as ServiceStatus st
+    if OsControlService( o.s, 1, @st ) = 0 then return Why( "Stopping", OsLastError( ) )
+    if WaitFor( o.s, STATE_STOPPED ) <> STATE_STOPPED then return Refuse( "The service is still stopping." )
+    return Done( )
+end function
+
+public function Remove( byref nm as const ustring ) as BoolResult
+    dim as OpenedService o
+    dim as BoolResult r = OpenIt( nm, &h10024, o, "Removing" )          '' delete, stop, query
+    if r.IsOk( ) = false then return r
+    dim as ServiceStatus st
+    if OsControlService( o.s, 1, @st ) <> 0 then discard WaitFor( o.s, STATE_STOPPED )
+    if OsDeleteService( o.s ) = 0 then return Why( "Removing", OsLastError( ) )
+    return Done( )
+end function
+
+'' -------------------------------------------------------------- running as one
+
+dim shared as ustring ownName
+dim shared as any ptr statusHandle, begun, ended
+dim shared as sub( ) stopper
+dim shared as uint32 exitCode
+dim shared as int32 isService
+
+'' ServiceBegins and ServiceTold run on threads of Windows, so they only call Windows.
+sub TellState( byval state as uint32 )
+    dim as ServiceStatus st
+    st.kind = 16
+    st.state = state
+    if state = STATE_RUNNING then st.accepts = 1 or 4                   '' stop, shutdown
+    if state = STATE_STARTING orelse state = STATE_STOPPING then st.waitHint = 30000
+    if state = STATE_STOPPED andalso exitCode <> 0 then
+        st.exitCode = 1066                                              '' ownCode says more
+        st.ownCode = exitCode
+    end if
+    discard OsSetStatus( statusHandle, @st )
+end sub
+
+function ServiceTold stdcall( byval what as uint32 ) as uint32
+    if what = 1 orelse what = 5 then
+        TellState( STATE_STOPPING )
+        stopper( )
+    end if
+    return 0
+end function
+
+sub ServiceBegins stdcall( byval n as uint32, byval args as any ptr )
+    statusHandle = OsHandler( strptr( ownName ), @ServiceTold )
+    TellState( STATE_STARTING )
+    isService = 1
+    discard OsSetEvent( begun )
+    discard OsWait( ended, FOREVER )
+    TellState( STATE_STOPPED )
+end sub
+
+sub Dispatch( byval unused as any ptr )
+    dim as ServiceEntry table( 0 to 1 )
+    table( 0 ).nm = strptr( ownName )
+    table( 0 ).main = @ServiceBegins
+    '' Returns when the service has ended, or at once when Windows did not start this program.
+    if OsDispatch( @table( 0 ) ) = 0 then discard OsSetEvent( begun )
+end sub
+
+dim shared as function( ) as boolean isReady
+
+sub TellWhenReady( byval unused as any ptr )
+    if isReady( ) then TellState( STATE_RUNNING )
+end sub
+
+'' Runs 'work' as the service that Windows started this program for. ready waits until the work has
+'' begun; stopIt ends it, from any thread. False: Windows did not start it.
+public function RunAsService( byref nm as const ustring, byval work as function( ) as int32, byval ready as function( ) as boolean, _
+                              byval stopIt as sub( ) ) as boolean
+    ownName = nm
+    stopper = stopIt
+    isReady = ready
+    begun = OsNewEvent( nullptr, 1, 0, nullptr )
+    ended = OsNewEvent( nullptr, 1, 0, nullptr )
+    dim as any ptr dispatcher = threadcreate( @Dispatch, nullptr, 1000000 )
+    discard OsWait( begun, FOREVER )
+    if isService = 0 then
+        threadwait( dispatcher )
+        return false
+    end if
+    dim as any ptr teller = threadcreate( @TellWhenReady, nullptr, 1000000 )
+    exitCode = work( )
+    threadwait( teller )
+    discard OsSetEvent( ended )
+    threadwait( dispatcher )
+    return true
+end function
+
+'' Where an administrator looks when there is no log file yet.
+public sub WriteSystemLog( byref nm as const ustring, byref text as const ustring )
+    dim as ustring n = nm, t = text
+    dim as any ptr h = OsEventSource( nullptr, strptr( n ) )
+    if h = nullptr then exit sub
+    dim as any ptr p = strptr( t )
+    discard OsReportEvent( h, 1, 0, 1, nullptr, 1, 0, @p, nullptr )
+end sub
+#endif

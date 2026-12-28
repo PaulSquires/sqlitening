@@ -1,0 +1,387 @@
+#module "admin"
+#import "std/cli"
+#import "std/containers"
+#import "std/fs"
+#import "std/json"
+#import "std/net"
+#import "std/os"
+#import "std/process"
+#import "sqlitening/client"
+#import "sqlitening/security"
+#import "sqlitening/server"
+#import "std/outcome"
+#import "sqlitening/settings"
+#import "sqlitening/slerror"
+#import "sqlitening/wire"
+using containers
+'' admin -- the commands of the program 'sqlitening' other than serve and service
+''
+'' Each one is a function that gives the program's exit code: 0 done, 1 it failed, 2 wrong use.
+
+#ifndef TIKO_OS_WINDOWS
+extern "c"
+    declare function OsWrite alias "write" ( byval file as int32, byval p as const any ptr, byval n as uinteger ) as integer
+end extern
+#endif
+
+public function Complain( byref why as const ustring ) as int32
+#ifdef TIKO_OS_WINDOWS
+    dim as int32 f = freefile( )
+    open err as #f
+    print #f, "sqlitening: " & why
+    close #f
+#else
+    '' 'open err' writes over the beginning of a file that the output goes to.
+    dim as string t = "sqlitening: " & why & chr( 10 )
+    discard OsWrite( 2, strptr( t ), len( t ) )
+#endif
+    return 1
+end function
+
+'' The settings file that --config names, or the one in this folder, or the one beside the program.
+'' "" when there is none.
+public function SettingsFile( byref o as cli.Args ) as ustring
+    if o.Has( "config" ) then return fs.AbsolutePath( o.GetString( "config" ) ).ValueOr( o.GetString( "config" ) )
+    if fs.Exists( settings.FILE_NAME ) then return fs.AbsolutePath( settings.FILE_NAME ).ValueOr( settings.FILE_NAME )
+    dim as ustring beside = fs.PathJoin( fs.PathParent( fs.ExecutablePath( ).ValueOr( "" ) ), settings.FILE_NAME )
+    if fs.Exists( beside ) then return beside
+    return ""
+end function
+
+'' The settings, or without a file the usual ones for this folder.
+public function LoadOrDefaults( byref o as cli.Args ) as settings.LoadedResult
+    dim as ustring path = SettingsFile( o )
+    if len( path ) > 0 then return settings.Load( path )
+    dim as settings.Loaded all = settings.Defaults( fs.CurrentDir( ).ValueOr( "." ) )
+    all.LogFile = ""
+    dim as settings.BoolResult r = settings.LoadSecrets( all )
+    if r.IsOk( ) = false then return outcome.Fail( of settings.Loaded, slerror.SlFailure )( r.Failure( ) )
+    return outcome.Ok( of settings.Loaded, slerror.SlFailure )( all )
+end function
+
+'' -------------------------------------------------------------- passwords
+
+#ifdef TIKO_OS_WINDOWS
+extern "Windows"
+    declare function OsStdHandle alias "GetStdHandle" ( byval which as int32 ) as any ptr
+    declare function OsGetMode alias "GetConsoleMode" ( byval h as any ptr, byval mode as uint32 ptr ) as int32
+    declare function OsSetMode alias "SetConsoleMode" ( byval h as any ptr, byval mode as uint32 ) as int32
+end extern
+#endif
+
+sub ShowTyping( byval yes as boolean )
+#ifdef TIKO_OS_WINDOWS
+    dim as uint32 mode
+    dim as any ptr h = OsStdHandle( -10 )
+    if OsGetMode( h, @mode ) = 0 then exit sub
+    discard OsSetMode( h, iif( yes, mode or 4, mode and not 4 ) )
+#else
+    if os.IsTerminal( 0 ) then discard process.Run( process.Command( "stty" ).Arg( iif( yes, "echo", "-echo" ) ) )
+#endif
+end sub
+
+function TypedLine( byref ask as const ustring ) as string
+    dim as ustring s
+    dim as boolean isPerson = os.IsTerminal( 0 )
+    if isPerson then
+        print ask;
+        ShowTyping( false )
+    end if
+    dim as int32 f = freefile( )
+    open cons for input as #f
+    if eof( f ) = false then line input #f, s
+    close #f
+    if isPerson then
+        ShowTyping( true )
+        print
+    end if
+    return s
+end function
+
+'' From --password-file ("-" is the standard input), or typed. twice: for a new one.
+function GetPassword( byref o as cli.Args, byval twice as boolean, byref pw as string ) as boolean
+    if o.Has( "password-file" ) andalso o.GetString( "password-file" ) <> "-" then
+        dim as fs.FsResultUStr r = fs.ReadAllText( o.GetString( "password-file" ) )
+        if r.IsOk( ) = false then
+            discard Complain( o.GetString( "password-file" ) & ": " & r.Failure( ).Message( ) )
+            return false
+        end if
+        pw = rtrim( r.Value( ), any chr( 10, 13 ) )
+    else
+        pw = TypedLine( "Password: " )
+        if twice andalso o.Has( "password-file" ) = false andalso TypedLine( "Again: " ) <> pw then
+            discard Complain( "The two passwords differ" )
+            return false
+        end if
+    end if
+    if len( pw ) = 0 then
+        discard Complain( "The password is empty" )
+        return false
+    end if
+    return true
+end function
+
+'' -------------------------------------------------------------- files
+
+const SERVICE_HINT = "If the server is a service, run 'sqlitening service install' again: it gives the service the right to read the new file."
+
+public function InitCommand( byref o as cli.Args ) as int32
+    dim as ustring file = settings.FILE_NAME
+    if o.Has( "config" ) then file = o.GetString( "config" )
+    if fs.Exists( file ) then return Complain( file & " exists already" )
+    '' Private, because the rules for files hold passwords.
+    dim as settings.BoolResult r = settings.WritePrivate( file, settings.ToText( settings.Defaults( "" ) ) )
+    if r.IsOk( ) = false then return Complain( r.Failure( ).Text( ) )
+    print "Written: " & file
+    return 0
+end function
+
+public function ImportCommand( byref o as cli.Args ) as int32
+    dim as ustring old = o.GetString( "file" )
+    dim as ustring file = settings.FILE_NAME
+    if o.Has( "config" ) then file = o.GetString( "config" )
+    if fs.Exists( file ) then return Complain( file & " exists already" )
+    dim as fs.FsResultUStr t = settings.ReadOld( old )
+    if t.IsOk( ) = false then return Complain( old & ": " & t.Failure( ).Message( ) )
+    dim as Array( of ustring ) notes
+    dim as settings.BoolResult w = settings.WritePrivate( file, settings.ToText( settings.FromOld( t.Value( ), notes ) ) )
+    if w.IsOk( ) = false then return Complain( w.Failure( ).Text( ) )
+    print "Written: " & file
+    for i as int32 = 0 to notes.Count( ) - 1
+        print "- " & notes[ i ]
+    next
+    return 0
+end function
+
+public function CertCommand( byref o as cli.Args ) as int32
+    dim as settings.LoadedResult l = LoadOrDefaults( o )
+    dim as settings.Loaded all
+    if l.IsOk( ) then
+        all = l.Value( )
+    else
+        '' The settings may name a certificate that is about to be made.
+        all = settings.Defaults( fs.PathParent( SettingsFile( o ) ) )
+        if o.GetBool( "force" ) = false then return Complain( l.Failure( ).Text( ) )
+    end if
+    dim as ustring cert = settings.Below( all.Folder, all.CertificateFile ), key = settings.Below( all.Folder, all.KeyFile )
+    dim as boolean isNew = cbool( fs.Exists( key ) = false )
+    if ( isNew = false orelse fs.Exists( cert ) ) andalso o.GetBool( "force" ) = false then
+        return Complain( "There is a certificate: " & cert & ". With --force it is replaced, and every client needs a copy of the new one." )
+    end if
+    dim as Array( of string ) names
+    dim as Array( of ustring ) given = o.GetList( "name" )
+    for i as int32 = 0 to given.Count( ) - 1
+        names.Push( given[ i ] )
+    next
+    names.Push( os.Hostname( ).ValueOr( "localhost" ) )
+    names.Push( "localhost" )
+    names.Push( "127.0.0.1" )
+    dim as security.CertificateResult c = security.MakeCertificate( names, o.GetInt( "days" ) )
+    if c.IsOk( ) = false then return Complain( c.Failure( ).Text( ) )
+    dim as settings.BoolResult k = settings.WritePrivate( key, c.Value( ).KeyPem )
+    if k.IsOk( ) = false then return Complain( k.Failure( ).Text( ) )
+    dim as fs.FsResultBool w = fs.WriteAllText( cert, c.Value( ).CertPem )
+    if w.IsOk( ) = false then return Complain( cert & ": " & w.Failure( ).Message( ) )
+    print "Certificate: " & cert
+    print "Its secret key, which stays on this computer: " & key
+    dim as string list
+    for i as int32 = 0 to names.Count( ) - 1
+        list &= iif( i > 0, ", ", "" ) & names[ i ]
+    next
+    print "Clients can connect to: " & list
+    print "Valid until " & c.Value( ).LastDay & ". Give clients a copy of the certificate, for slSetCredentials."
+    if isNew then print SERVICE_HINT
+    return 0
+end function
+
+'' -------------------------------------------------------------- users
+
+public function UserCommand( byref a as cli.Args ) as int32
+    dim byref as cli.Args o = a.SubArgs( )
+    dim as settings.LoadedResult l = LoadOrDefaults( o )
+    if l.IsOk( ) = false then return Complain( l.Failure( ).Text( ) )
+    dim as settings.Loaded all = l.Value( )
+    dim as ustring file = settings.Below( all.Folder, all.AccountsFile )
+    dim as int32 at = -1, last = ubound( all.Server.Accounts )
+    if a.CommandName( ) = "list" then
+        for i as int32 = 0 to last
+            print settings.RoleName( all.Server.Accounts( i ).Role ) & "  " & all.Server.Accounts( i ).Name
+        next
+        if last < 0 then print "There are no users in " & file
+        return 0
+    end if
+    dim as string nm = o.GetString( "name" )
+    for i as int32 = 0 to last
+        if lcase( all.Server.Accounts( i ).Name ) = lcase( nm ) then at = i
+    next
+    dim as boolean isNew = cbool( fs.Exists( file ) = false )
+    if a.CommandName( ) = "remove" then
+        if at < 0 then return Complain( "There is no user """ & nm & """" )
+        for i as int32 = at to last - 1
+            all.Server.Accounts( i ) = all.Server.Accounts( i + 1 )
+        next
+        if last = 0 then erase all.Server.Accounts else redim preserve all.Server.Accounts( 0 to last - 1 )
+    else
+        if len( trim( nm ) ) = 0 then return Complain( "The name is empty" )
+        if at >= 0 andalso o.GetBool( "replace" ) = false then return Complain( "There is a user """ & nm & """. With --replace the role and the password are replaced." )
+        dim as string pw
+        if GetPassword( o, true, pw ) = false then return 1
+        dim as security.StringResult h = security.HashPassword( pw )
+        if h.IsOk( ) = false then return Complain( h.Failure( ).Text( ) )
+        if at < 0 then
+            at = last + 1
+            redim preserve all.Server.Accounts( 0 to at )
+        end if
+        all.Server.Accounts( at ).Name = nm
+        all.Server.Accounts( at ).Hash = h.Value( )
+        all.Server.Accounts( at ).Role = settings.RoleOf( o.GetString( "role" ) )
+    end if
+    dim as settings.BoolResult s = settings.SaveAccounts( file, all.Server )
+    if s.IsOk( ) = false then return Complain( s.Failure( ).Text( ) )
+    print "Written: " & file & ". A running server needs 'sqlitening reload' to notice."
+    if isNew then print SERVICE_HINT
+    return 0
+end function
+
+'' -------------------------------------------------------------- a running server
+
+'' Connects as the options and the settings say.
+function ConnectTo( byref o as cli.Args, byref c as client.Link ) as boolean
+    dim as client.Options w
+    dim as ustring path = SettingsFile( o )
+    if o.Has( "server" ) = false andalso len( path ) > 0 then
+        '' Without the key and the accounts, which perhaps only the service may read.
+        dim as settings.LoadedResult l = settings.Load( path, false )
+        if l.IsOk( ) = false then
+            discard Complain( l.Failure( ).Text( ) )
+            return false
+        end if
+        dim as settings.Loaded all = l.Value( )
+        w.Port = all.Server.Port
+        w.Plain = all.Server.Insecure
+        dim as net.NetResultIp ip = net.ParseIp( all.Server.Address )
+        if ip.IsOk( ) andalso ip.Value( ).IsUnspecified( ) = false then w.Server = all.Server.Address
+        dim as ustring cert = settings.Below( all.Folder, all.CertificateFile )
+        if fs.Exists( cert ) then w.CertificateFile = cert
+    end if
+    if o.Has( "server" ) then w.Server = o.GetString( "server" )
+    if o.Has( "port" ) then w.Port = o.GetInt( "port" )
+    if o.Has( "certificate" ) then w.CertificateFile = o.GetString( "certificate" )
+    if o.Has( "user" ) then
+        w.User = o.GetString( "user" )
+        if GetPassword( o, false, w.Password ) = false then return false
+    end if
+    dim as client.BoolResult r = c.Connect( w )
+    if r.IsOk( ) then return true
+    dim as string say = r.Failure( ).Text( )
+    if r.Failure( ).Number( ) = slerror.SL_ACCESS_DENIED andalso len( w.User ) = 0 then say = "This server needs a login: use --user."
+    discard Complain( say )
+    return false
+end function
+
+function FieldOf( byref row as const string, byval n as int32 ) as string
+    dim as string rest = row & chr( 8 )
+    for i as int32 = 2 to n
+        rest = mid( rest, instr( rest, chr( 8 ) ) + 1 )
+    next
+    return left( rest, instr( rest, chr( 8 ) ) - 1 )
+end function
+
+'' Rows as the server sends them, as a table or as JSON.
+sub ShowRows( byref rows as const string, byref names as Array( of string ), byval isJson as boolean )
+    dim as string rest = rows
+    dim as Array( of string ) list
+    do while len( rest ) > 0
+        dim as integer e = instr( rest & chr( 11 ), chr( 11 ) )
+        list.Push( left( rest, e - 1 ) )
+        rest = mid( rest, e + 1 )
+    loop
+    if isJson then
+        dim as ustring j = "["
+        for i as int32 = 0 to list.Count( ) - 1
+            j &= iif( i > 0, ",", "" ) & chr( 10 ) & "  {"
+            for k as int32 = 0 to names.Count( ) - 1
+                j &= iif( k > 0, ", ", "" ) & json.Quote( names[ k ] ) & ": " & json.Quote( FieldOf( list[ i ], k + 1 ) )
+            next
+            j &= "}"
+        next
+        print j & chr( 10 ) & "]"
+        exit sub
+    end if
+    dim as int32 wide( 0 to names.Count( ) - 1 )
+    for k as int32 = 0 to names.Count( ) - 1
+        wide( k ) = len( names[ k ] )
+        for i as int32 = 0 to list.Count( ) - 1
+            if len( FieldOf( list[ i ], k + 1 ) ) > wide( k ) then wide( k ) = len( FieldOf( list[ i ], k + 1 ) )
+        next
+    next
+    for i as int32 = -1 to list.Count( ) - 1
+        dim as string one
+        for k as int32 = 0 to names.Count( ) - 1
+            dim as string v
+            if i < 0 then v = names[ k ] else v = FieldOf( list[ i ], k + 1 )
+            '' Names come from clients: nothing in them may steer the terminal.
+            for c as integer = 0 to len( v ) - 1
+                if v[ c ] < 32 orelse v[ c ] = 127 then v[ c ] = asc( "?" )
+            next
+            one &= v & space( wide( k ) - len( v ) + 2 )
+        next
+        print rtrim( one )
+    next
+end sub
+
+public function RunningCommand( byref what as const string, byref o as cli.Args ) as int32
+    dim as client.Link c
+    if ConnectTo( o, c ) = false then return 1
+    dim as wire.Packer p
+    dim as wire.Unpacker answer
+    dim as client.BoolResult r
+    select case what
+    case "reload"
+        r = c.Request( wire.MSG_RELOAD, p, answer )
+        if r.IsOk( ) then print "The server has read its settings again."
+    case "kill"
+        p.Number( o.GetInt( "number" ) )
+        r = c.Request( wire.MSG_KILL, p, answer )
+        if r.IsOk( ) then print "Ended: connection " & o.GetInt( "number" )
+        if r.IsOk( ) = false andalso r.Failure( ).Number( ) = slerror.SL_INVALID_KEY_OR_NOT_FOUND then
+            return Complain( "There is no connection " & o.GetInt( "number" ) )
+        end if
+    case else
+        dim as Array( of string ) names
+        dim as string list
+        select case what
+        case "status"      : p.Number( 100 ) : list = ""
+        case "connections" : p.Number( 2 ) : list = "number,user,computer,address,since"
+        case "locks"       : p.Number( 1 ) : list = "connection,lock,waiting,since,user,computer,address,connected"
+        end select
+        r = c.Request( wire.MSG_STATUS, p, answer )
+        if r.IsOk( ) then
+            dim as string rows = answer.Text( )
+            if what = "status" then
+                '' Name and value of each row become one row.
+                dim as string rest = rows & chr( 11 )
+                rows = ""
+                do while len( rest ) > 0
+                    dim as string one = left( rest, instr( rest, chr( 11 ) ) - 1 )
+                    rest = mid( rest, len( one ) + 2 )
+                    if o.GetBool( "json" ) then
+                        list &= iif( len( list ) > 0, ",", "" ) & FieldOf( one, 1 )
+                        rows &= iif( len( rows ) > 0, chr( 8 ), "" ) & FieldOf( one, 2 )
+                    else
+                        print FieldOf( one, 1 ) & ": " & FieldOf( one, 2 )
+                    end if
+                loop
+                if o.GetBool( "json" ) = false then return 0
+            end if
+            list &= ","
+            do while len( list ) > 0
+                names.Push( left( list, instr( list, "," ) - 1 ) )
+                list = mid( list, instr( list, "," ) + 1 )
+            loop
+            ShowRows( rows, names, o.GetBool( "json" ) )
+        end if
+    end select
+    if r.IsOk( ) = false then return Complain( r.Failure( ).Text( ) )
+    return 0
+end function

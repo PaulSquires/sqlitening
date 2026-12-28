@@ -5,8 +5,9 @@ database and on a server shared by many users. This is a new implementation, wri
 [tiko](https://tiko-lang.net), of the original SQLitening for PowerBASIC by Fred Meier.
 
 **Status: in development.** The `sl*` calls work on local databases and through the new server, on
-Windows and on Linux x86-64. The server has **no encryption and no accounts yet**, so use it on one
-machine only. The design and the plan are in [docs/DESIGN.md](docs/DESIGN.md).
+Windows and on Linux x86-64. Connections over a network are encrypted and need a login. The
+server runs as a Windows service; the Linux service has not been tested yet. The design and the plan are in
+[docs/DESIGN.md](docs/DESIGN.md).
 
 ```
 #import "sqlitening/sqlitening"
@@ -35,6 +36,7 @@ slConnect( "localhost" )
 slOpen( "orders.db3", "C" )
 ```
 
+- [docs/SERVER.md](docs/SERVER.md) explains how to install a server, with certificate, users and service.
 - `sqlitening serve --help` lists its options. `slPutFile` needs a rule: `--file notes.txt=*`.
 - [examples](examples) has the original's four examples. From this folder: `tiko examples/ExampleC.tiko`
 - [Section 3.5](docs/DESIGN.md#35-behaviour-that-changes) lists what differs from SQLitening 1.70.

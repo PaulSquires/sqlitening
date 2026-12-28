@@ -44,30 +44,36 @@ function SameName( byref a as const string, byref b as const string ) as boolean
     return cbool( lcase( a ) = lcase( b ) )
 end function
 
+function IsListed( byref list as const string, byref one as const string ) as boolean
+    dim as string rest = list & ","
+    do while len( rest ) > 0
+        dim as integer e = instr( rest, "," )
+        if trim( left( rest, e - 1 ) ) = one then return true
+        rest = mid( rest, e + 1 )
+    loop
+    return false
+end function
+
 '' May this password do this with the file? name is relative to the data folder, with links and
 '' short names resolved, so that a file has only one name here.
 function PasswordAllows( byref nm as const string, byref given as const string, byval kind as AccessKind ) as boolean
+    mutexlock( rulesMutex )
+    defer mutexunlock( rulesMutex )
     for i as integer = lbound( config.Files ) to ubound( config.Files )
         dim as string ruled = config.Files( i ).Name
         for k as integer = 0 to len( ruled ) - 1
             if chr( ruled[ k ] ) = "\" orelse chr( ruled[ k ] ) = "/" then ruled[ k ] = asc( SEPARATOR )
         next
         if SameName( ruled, nm ) = false then continue for
-        dim as string list = config.Files( i ).Passwords, pw = trim( given )
-        dim as int32 count = 1
-        for k as integer = 0 to len( list ) - 1
-            if chr( list[ k ] ) = "," then count += 1
-        next
-        dim as boolean found = false
-        for n as int32 = 1 to count
-            dim as string one = trim( Part( list, ",", n ) )
-            if one = "!" then return false
-            if one = "*" orelse one = pw then found = true
-        next
-        if found = false then return false
-        '' The password that was given decides, as in 1.70.
-        if instr( pw, "%" ) > 0 then return cbool( kind = ACCESS_GET orelse kind = ACCESS_OPEN_READ_ONLY orelse kind = ACCESS_ATTACH_READ_ONLY )
-        return true
+        dim as string pw = trim( given )
+        dim as boolean reads = cbool( kind = ACCESS_GET orelse kind = ACCESS_OPEN_READ_ONLY orelse kind = ACCESS_ATTACH_READ_ONLY )
+        if IsListed( config.Files( i ).Passwords, "!" ) then return false
+        if IsListed( config.Files( i ).Passwords, "*" ) orelse IsListed( config.Files( i ).Passwords, pw ) then
+            '' The password that was given decides, as in 1.70.
+            return cbool( reads orelse instr( pw, "%" ) = 0 )
+        end if
+        if len( config.Files( i ).ReadOnly ) = 0 then return false
+        return cbool( reads andalso ( IsListed( config.Files( i ).ReadOnly, "*" ) orelse IsListed( config.Files( i ).ReadOnly, pw ) ) )
     next
     return cbool( kind <> ACCESS_PUT )              '' without a rule all but slPutFile
 end function

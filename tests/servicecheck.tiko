@@ -1,0 +1,37 @@
+#cmdline "-mt"
+#import "sqlitening/sqlitening"
+using sqlitening
+'' The client of service_windows.ps1:  servicecheck work|hold PORT [USER PASSWORD CERTIFICATE]
+''
+''   work   connects, adds a row to check.db3 and prints how many there are
+''   hold   connects and asks once in a while, until the connection is ended
+
+slSetProcessMods( "E0" )
+dim as string mods
+if len( command( 3 ) ) > 0 then
+    slSetCredentials( command( 3 ), command( 4 ), command( 5 ) )
+    mods = "S"
+end if
+
+sub Check( byval e as int32 )
+    if e = 0 then exit sub
+    print "failed: "; slGetError( )
+    end 1
+end sub
+
+Check( slConnect( "localhost", valint( command( 2 ) ), mods ) )
+Check( slOpen( "check.db3", "C" ) )
+if command( 1 ) = "hold" then
+    for i as int32 = 1 to 100
+        if slSel( "select 1" ) <> 0 then
+            print "ended: "; slGetErrorNumber( )
+            end 0
+        end if
+        sleep 200, 1
+    next
+    print "never ended"
+    end 1
+end if
+Check( slExe( "create table if not exists T( n ); insert into T values( 1 )" ) )
+print "rows: "; slSelStr( "select count(*) from T" )
+slDisconnect( )

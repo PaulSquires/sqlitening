@@ -1,0 +1,63 @@
+#module "service"
+#import "std/outcome"
+#import "std/containers"
+#import "std/fs"
+#import "std/process"
+#import "sqlitening/slerror"
+using containers
+using outcome
+using slerror
+'' service -- the server as a service of the system: Windows' service manager, or systemd
+''
+'' The program itself runs under an account that can do little: on Windows a virtual one of the
+'' service's own ("NT SERVICE\SQLitening"), on Linux the user "sqlitening". Install gives that
+'' account the right to the files in Plan, and nothing else.
+''
+''   service.tiko    what both have in common
+''   svcwin.tiko     Windows
+''   svclinux.tiko   Linux
+
+public type BoolResult as Result( of boolean, SlFailure )
+
+public type Plan
+    as ustring Name = "SQLitening"
+    as ustring Program                          '' full names, all of them
+    as ustring SettingsFile
+    as Array( of ustring ) ReadFiles            '' that exist
+    as Array( of ustring ) WriteFolders         '' made when they do not exist
+    as ustring Account                          '' "" for the one of the service's own
+end type
+
+function Done( ) as BoolResult
+    return Ok( of boolean, SlFailure )( true )
+end function
+
+function Refuse( byref why as const ustring ) as BoolResult
+    return Fail( of boolean, SlFailure )( SlFailure( SL_MISC_ERROR, why ) )
+end function
+
+'' A name goes into file names, commands and the registry.
+function IsGoodName( byref nm as const ustring ) as boolean
+    if len( nm ) = 0 orelse len( nm ) > 80 then return false
+    for i as int32 = 1 to len( nm )
+        if instr( "abcdefghijklmnopqrstuvwxyz0123456789-_.", lcase( mid( nm, i, 1 ) ) ) = 0 then return false
+    next
+    return cbool( left( nm, 1 ) <> "." andalso left( nm, 1 ) <> "-" )
+end function
+
+'' Runs a program of the system. Its own words are the failure's text.
+function RunTool( byref c as process.Command ) as BoolResult
+    dim as process.ProcResultOutput r = process.Capture( c )
+    if r.IsOk( ) = false then return Refuse( r.Failure( ).Message( ) )
+    if r.Value( ).Status.Code( ) = 0 then return Done( )
+    dim as ustring said = trim( r.Value( ).StderrText( ) & r.Value( ).StdoutText( ), any " " & chr( 9, 10, 13 ) )
+    return Refuse( c.ToString( ) & ": " & said )
+end function
+
+function MakeFolders( byref p as Plan ) as BoolResult
+    for i as int32 = 0 to p.WriteFolders.Count( ) - 1
+        dim as fs.FsResultBool r = fs.CreateDirAll( p.WriteFolders[ i ] )
+        if r.IsOk( ) = false then return Refuse( p.WriteFolders[ i ] & ": " & r.Failure( ).Message( ) )
+    next
+    return Done( )
+end function

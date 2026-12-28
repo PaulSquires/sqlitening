@@ -1,0 +1,29 @@
+#module "security"
+#import "std/testing"
+#import "std/tls"
+#import "std/containers"
+
+test "a stored password is checked, and is another text each time"
+    dim as string a = HashPassword( "right" ).Value( ), b = HashPassword( "right" ).Value( )
+    testing.Expect( cbool( a <> b ) )
+    testing.Expect( CheckPassword( "right", a ) )
+    testing.ExpectFalse( CheckPassword( "Right", a ) )
+    testing.ExpectFalse( CheckPassword( "", a ) )
+    testing.ExpectFalse( CheckPassword( "right", "" ) )
+    testing.ExpectFalse( CheckPassword( "right", "right" ) )
+    '' A published value, so that both systems agree with everybody else.
+    testing.Expect( CheckPassword( "password", "pbkdf2-sha256$1$" & "73616c74" & "$120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b" ) )
+end test
+
+test "a certificate is one that TLS accepts, with its key"
+    dim as containers.Array( of string ) names
+    names.Push( "dbserver" ) : names.Push( "192.168.1.5" )
+    dim as CertificateResult c = MakeCertificate( names, 3650 )
+    testing.Require( c.IsOk( ) )
+    if c.IsOk( ) = false then return
+    dim as tls.TlsConfig cfg
+    testing.Expect( cfg.SetIdentityPem( c.Value( ).CertPem, c.Value( ).KeyPem ).IsOk( ) )
+    testing.Expect( cfg.AddRootPem( c.Value( ).CertPem ).IsOk( ) )
+    testing.ExpectEq( cfg.RootCount( ), 1 )
+    testing.ExpectEq( len( c.Value( ).LastDay ), 10 )
+end test

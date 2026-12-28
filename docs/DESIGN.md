@@ -1,7 +1,7 @@
 # SQLitening for tiko: design and implementation plan
 
-Status: **phases 0 to 3 done, 2026-12-28: the `sl*` calls work in local mode and through the new server.
-The server has no encryption and no accounts until phase 4, so use it on one machine only.**
+Status: **phases 0 to 4 built, 2026-12-28: the `sl*` calls work in local mode and through the new server,
+with encryption and accounts, and as a Windows service. The Linux service is untested (section 9, phase 4).**
 
 Section 2 records those decisions. The rest of the document follows them.
 
@@ -208,7 +208,9 @@ Only what the old API has no place for. Programs that do not call these behave a
 
 | Routine | Purpose |
 | --- | --- |
-| `slSetCredentials( user, password, [certificateFile] )` | Login for the next `slConnect`. `certificateFile` trusts a private certificate |
+| `slSetCredentials( user, password, [certificateFile] )` | Login for every later `slConnect` of the program, in all its threads. `certificateFile` trusts a private certificate |
+| ModChar `I` for `slConnect` | Connect to another computer without encryption, for a server with `insecure = true` |
+| ModChar `S` for `slConnect` | Encrypt on this computer too, for example through a tunnel or a container |
 | `slOnError( handler )` | Called in place of the message box when an error would be shown |
 | ModChar `A` for `slConvertDat` and `slBuildBindDat` | Encrypt in the stronger format (section 7.2) |
 
@@ -454,31 +456,42 @@ served in order. A connection's locks are released when it ends, for any reason.
 
 ### 5.9 Settings
 
-`sqlitening.toml`:
+`sqlitening.toml`, written by `sqlitening init`. File names are relative to its folder.
 
 ```toml
 [server]
 address = "127.0.0.1"
 port = 51235
 data = "data"
+createDatabases = false
 maxConnections = 0          # 0 = no limit
 idleMinutes = 30
 chunkKB = 500
-createDatabases = false
+loginAlways = false         # ask for a login on this computer too
+insecure = false            # allow the network without encryption
 
-[tls]
+[tls]                       # only for other names than these
 certificate = "server.pem"
 key = "server.key"
 
-[legacy]                    # the 1.70 protocol
+[log]
+file = "logs/sqlitening.log"
+maxKB = 1000
+keep = 5
+connections = true
+invalidMessages = false
+
+[files]
+"orders.db3" = { passwords = [ "secret" ], readOnly = [ "viewer" ] }
+
+[legacy]                    # the 1.70 protocol; phase 5, refused until then
 enabled = false
 address = "127.0.0.1"
 port = 51234
 allow = [ "192.168.1.0/24" ]
-
-[files]
-"orders.db3" = { passwords = [ "secret" ], readOnly = [ "viewer" ] }
 ```
+
+A name that is not known is an error. Users are in `accounts.toml`, which `sqlitening user` writes.
 
 `sqlitening import-config SQLiteningServer.cfg` converts an existing settings file, including the
 password table.
@@ -493,11 +506,13 @@ One program, `sqlitening`:
 | Command | Purpose |
 | --- | --- |
 | `serve` | Run in the console |
-| `service install`, `remove`, `start`, `stop` | Windows service. On Linux, `install` writes a systemd unit |
+| `init` | Write a settings file with every setting explained |
+| `service install`, `remove`, `start`, `stop` | Windows service, or a systemd unit on Linux. It runs under an account of its own that reads the server's files and writes only the data and log folders |
 | `user add`, `remove`, `list` | Accounts |
 | `cert create` | Make a private certificate |
 | `status`, `connections`, `locks`, `kill`, `reload` | Manage a running server. `--json` for scripts |
-| `import-config`, `check-db`, `convert-text` | Migration tools (section 8) |
+| `import-config` | Convert the settings of 1.70 |
+| `check-db`, `convert-text` | Migration tools of phase 6 (section 8) |
 
 `cert create` is needed because tiko's TLS module cannot make certificates [read]. One small routine
 builds the certificate itself. The key and signature come from Windows CNG, or OpenSSL on Linux.
@@ -513,8 +528,10 @@ The new protocol shares nothing with the original's.
   request number (uint32), reserved (uint32).
 - **Hello**: both sides send the protocol versions they support and pick the highest in common. The
   original demands the same version on both sides, so every upgrade must happen at once.
-- **Login** follows, and nothing else is accepted before it, including admin requests. (Phase 4. Until
-  then listing and ending connections works only from the server's own machine.)
+- **Login** follows when the answer to the hello asks for it, and nothing else is accepted before it,
+  including admin requests. Both must be done within 10 s, in messages of at most 4,096 bytes.
+- **One port** takes both kinds of connection. The first bytes show whether a client begins with TLS. A
+  client uses TLS for every address but its own computer's, and never falls back to clear text.
 - **Rows** are sent as each value's length and its bytes as text, because the `sl*` calls give text. NULL
   is distinct from empty. The typed API of phase 7 will need a second row format.
 - **Memory addresses never go over the network**, as they do in the original [ran]. Messages name a
@@ -536,9 +553,9 @@ The new protocol shares nothing with the original's.
 
 | Situation | Requirement |
 | --- | --- |
-| Same machine (`127.0.0.1`) | none |
+| Same machine (`127.0.0.1`) | none, and the rights of an administrator. `loginAlways = true` asks for a login here too |
 | Network address | TLS and at least one user account, or the server refuses to start |
-| Network address with `insecure = true` | allowed, with a warning in the log at every start |
+| Network address with `insecure = true` | allowed, with a warning in the log at every start. Without accounts every client is a `writer`; with them a login is still needed |
 | Legacy listener | off by default. Limited by address list. No encryption is possible |
 
 - A private certificate is trusted by giving clients a copy of it. Ten cases between Windows and Linux,
@@ -546,9 +563,16 @@ The new protocol shares nothing with the original's.
   7 to 37 ms, and a missing certificate, a different one, or a wrong host name is refused.
 - Passwords are stored as salted PBKDF2-SHA-256 hashes, computed by the operating system's library.
   600,000 rounds take about 90 ms on both systems [ran].
-- Users have a role: `reader`, `writer` or `admin`. Listing and killing connections needs `admin`. The
+- Users have a role: `reader`, `writer` or `admin`. A reader can open, read and download, and change
+  nothing. Listing and killing connections needs `admin`. The
   original lets a client that never logged in list all users and disconnect any of them [ran].
-- Repeated failed logins from one address are slowed down.
+- After three failed logins an address waits: 0.25 s, doubling to 8 s. An unknown user takes as long to
+  refuse as a wrong password. A correct password is remembered in memory as a salted hash, so connecting
+  again does not cost the 90 ms.
+- `reload` ends the connections of users who were removed or changed. Settings with a mistake are refused,
+  and the server keeps the ones it has.
+- The key and the accounts file are readable only by their owner and administrators, and the server refuses
+  to use them from inside the data folder.
 - The legacy listener refuses admin requests, so `slKill` from an old program returns -8.
 
 ### 7.2 Encrypted fields (D3)
@@ -702,6 +726,34 @@ met or revised with measurements.
 TLS, accounts, roles, settings, `import-config`, Windows service, systemd, admin commands, logs.
 
 *Done when:* a server can be installed on clean Windows and Linux machines from the written guide alone.
+
+**Built; the last condition is still open.** The guide is [SERVER.md](SERVER.md), but nobody has followed it
+on a clean machine. `tiko test` passes 82 tests on Windows
+(debug and release) and on Linux x86-64 [ran].
+
+- The commands were run by hand on Windows against a running server: settings, certificate, users, status,
+  connections, locks, reload, and the import of the original's own settings file. On Linux: settings,
+  certificate, users and the unit, which `systemd-analyze verify` accepts [ran].
+- A Windows client reached a Linux server (WSL) over TLS. It was refused without a login, without the
+  certificate, and without encryption [ran].
+- What TLS costs, on one Windows machine [ran]:
+
+| | Plain | TLS and login |
+| --- | --- | --- |
+| Single-row select | 0.084 ms | 0.100 ms |
+| 100,000 rows | 59 ms | 62 ms |
+| Connect | 0.5 ms | 10 ms |
+| Requests/s, 20 clients | 38,000 | 27,000 |
+
+- 20 clients writing, reading, locking and reconnecting over TLS for 15 s, twice: every count was right,
+  nothing failed, and memory stayed at about 85 MB.
+- As a Windows service, with `tests/service_windows.ps1` [ran]: installed under its own account and started in
+  0.5 s; TLS with the certificate's key, also after a new certificate and `reload`; ending a connection;
+  started again after a crash; stopped; removed while running; a mistake in the settings and a port in use,
+  each with the reason in the event log. Users of the computer can not read the key, and the service can not change its program.
+- After `service remove` the profile that Windows made for the account stays, and Windows keeps it in use for
+  a while [ran].
+- Not tested: the service on Linux; two physical machines; memory of many idle TLS connections; Ctrl+C on Windows; macOS.
 
 ### Phase 5: legacy protocol (D1)
 

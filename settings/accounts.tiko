@@ -1,0 +1,94 @@
+#module "settings"
+#import "std/config"
+#import "std/fs"
+#import "std/process"
+#import "std/os"
+#import "std/outcome"
+#import "sqlitening/server"
+#import "sqlitening/slerror"
+using outcome
+using slerror
+'' The accounts file:
+''
+''     "ann" = { role = "admin", hash = "pbkdf2-sha256$600000$..." }
+
+public function RoleName( byval role as server.AccountRole ) as string
+    select case role
+    case server.ROLE_READER : return "reader"
+    case server.ROLE_WRITER : return "writer"
+    case server.ROLE_ADMIN  : return "admin"
+    end select
+    return ""
+end function
+
+public function RoleOf( byref nm as const string ) as server.AccountRole
+    select case lcase( nm )
+    case "reader" : return server.ROLE_READER
+    case "writer" : return server.ROLE_WRITER
+    case "admin"  : return server.ROLE_ADMIN
+    end select
+    return server.ROLE_NONE
+end function
+
+'' No file means no accounts.
+public function LoadAccounts( byref path as const ustring, byref s as server.Settings ) as BoolResult
+    erase s.Accounts
+    if fs.Exists( path ) = false then return Done( )
+    dim as config.ConfigResultToml t = config.LoadToml( path )
+    if t.IsOk( ) = false then return Refuse( path & ": " & t.Failure( ).Message( ) )
+    dim as config.TomlValue root = t.Value( )
+    if root.Count( ) = 0 then return Done( )
+    redim s.Accounts( 0 to root.Count( ) - 1 )
+    for i as int32 = 0 to root.Count( ) - 1
+        dim as config.TomlValue v = root.Item( i )
+        dim as config.TomlValue ptr role = v.Find( "role" ), hash = v.Find( "hash" )
+        s.Accounts( i ).Name = root.KeyAt( i )
+        if role <> nullptr then s.Accounts( i ).Role = RoleOf( role->AsString( ).ValueOr( "" ) )
+        if hash <> nullptr then s.Accounts( i ).Hash = hash->AsString( ).ValueOr( "" )
+        if s.Accounts( i ).Role = server.ROLE_NONE orelse len( s.Accounts( i ).Hash ) = 0 then
+            return Refuse( path & ": the user """ & root.KeyAt( i ) & """ needs a role (reader, writer or admin) and a hash" )
+        end if
+        for k as int32 = 0 to i - 1
+            if lcase( s.Accounts( k ).Name ) = lcase( s.Accounts( i ).Name ) then return Refuse( path & ": the user """ & root.KeyAt( i ) & """ is there twice" )
+        next
+    next
+    return Done( )
+end function
+
+public function SaveAccounts( byref path as const ustring, byref s as const server.Settings ) as BoolResult
+    dim as ustring t = "# Users of the SQLitening server. Written by 'sqlitening user'." & chr( 10 )
+    for i as int32 = lbound( s.Accounts ) to ubound( s.Accounts )
+        t &= Quoted( s.Accounts( i ).Name ) & " = { role = """ & RoleName( s.Accounts( i ).Role ) & """, hash = """ & s.Accounts( i ).Hash & """ }" & chr( 10 )
+    next
+    return WritePrivate( path, t )
+end function
+
+'' Only the owner, administrators and the system may read the file.
+function MakePrivate( byref path as const ustring ) as boolean
+#ifdef TIKO_OS_WINDOWS
+    dim as process.Command c = process.Command( os.GetEnv( "SystemRoot" ).ValueOr( "C:\Windows" ) & "\System32\icacls.exe" )
+    '' By number, because the names are translated: the owner, the system, administrators.
+    c.Arg( path ).Arg( "/inheritance:r" ).Arg( "/grant:r" ).Arg( "*S-1-3-4:F" ).Arg( "*S-1-5-18:F" ).Arg( "*S-1-5-32-544:F" ).HideWindow( )
+    dim as process.ProcResultOutput r = process.Capture( c )
+    if r.IsOk( ) = false then return false
+    return cbool( r.Value( ).Status.Code( ) = 0 )
+#else
+    return fs.SetPosixMode( path, &o600 ).IsOk( )
+#endif
+end function
+
+'' Writes a file with a secret. A new one is made private before the secret is in it; one that
+'' exists keeps the rights it has, such as the right of a service to read it.
+public function WritePrivate( byref path as const ustring, byref text as const ustring ) as BoolResult
+    if fs.Exists( path ) = false then
+        dim as fs.FsResultBool e = fs.WriteAllText( path, "" )
+        if e.IsOk( ) = false then return Refuse( path & ": " & e.Failure( ).Message( ) )
+        if MakePrivate( path ) = false then
+            discard fs.RemoveFile( path )
+            return Refuse( "Can not limit who may read " & path )
+        end if
+    end if
+    dim as fs.FsResultBool w = fs.WriteAllText( path, text )
+    if w.IsOk( ) = false then return Refuse( path & ": " & w.Failure( ).Message( ) )
+    return Done( )
+end function

@@ -521,11 +521,3 @@ test "a client that goes away stops its query, and one that does not read does n
     discard RawSend( lazy, m )
     StopServer( )
 end test
-
-test "a network address needs 'insecure'"
-    dim as server.Settings s
-    s.Address = "0.0.0.0"
-    dim as server.BoolResult r = server.Run( s )
-    testing.ExpectFalse( r.IsOk( ) )
-    if r.IsOk( ) = false then testing.ExpectEq( r.Failure( ).Number( ), -8 )
-end test

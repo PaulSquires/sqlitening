@@ -21,7 +21,7 @@ public const FLAG_COMPRESSED = 1                '' the body is as codec.Compress
 public enum MessageKind
     MSG_NONE = 0
     '' Text magic, number lowest version, number highest version, text user, text computer, number
-    '' 1 if compression is wanted -> number version, number connection
+    '' 1 if compression is wanted -> number version, number connection, number 1 if MSG_LOGIN must follow
     MSG_HELLO = 1
     MSG_PING                                    '' -> nothing
     MSG_OPEN                                    '' text file name and password, number OPEN_* flags, number busy ms -> number database
@@ -47,6 +47,8 @@ public enum MessageKind
     MSG_LOCKS                                   '' text names as in slSetRelNamedLocks, number 1 to release all first, number wait ms -> nothing
     MSG_STATUS                                  '' number as in slGetStatus -> text
     MSG_KILL                                    '' number connection -> nothing
+    MSG_LOGIN                                   '' text user, text password -> number role
+    MSG_RELOAD                                  '' -> nothing
 
     MSG_DONE = 100
     MSG_FAILED                                  '' number error, text error

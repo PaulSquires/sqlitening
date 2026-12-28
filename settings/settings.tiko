@@ -1,0 +1,341 @@
+#module "settings"
+#import "std/config"
+#import "std/containers"
+#import "std/fs"
+#import "std/net"
+#import "std/outcome"
+#import "sqlitening/server"
+#import "sqlitening/slerror"
+using containers
+using outcome
+using slerror
+'' settings -- the server's settings file, its accounts file, and the settings file of 1.70
+''
+''     dim as settings.Loaded all = settings.Load( "sqlitening.toml" )?
+''     server.Run( all.Server )?
+''
+'' Names of files in a settings file are relative to its own folder. The certificate, its key and
+'' the accounts are used when they exist under their usual names, so that a new server needs no
+'' more than "cert create" and "user add".
+''
+''   settings.tiko   reading and writing the settings file
+''   accounts.tiko   the accounts file, and files that only the owner may read
+''   oldcfg.tiko     SQLiteningServer.cfg of 1.70
+
+public const FILE_NAME = "sqlitening.toml"
+
+'' Stands for an empty list, because an empty text is a list with the empty password. Nobody types it.
+const NO_PASSWORD = !"\x01"
+
+public type Loaded
+    as server.Settings Server
+    as ustring Folder                       '' where the settings file is, or would be
+    as ustring CertificateFile = "server.pem"
+    as ustring KeyFile = "server.key"
+    as ustring AccountsFile = "accounts.toml"
+    as ustring LogFile                      '' "" for none
+    as int32 LogMaxKB = 1000
+    as int32 LogKeep = 5
+end type
+
+public type LoadedResult as Result( of Loaded, SlFailure )
+public type BoolResult as Result( of boolean, SlFailure )
+
+function Done( ) as BoolResult
+    return Ok( of boolean, SlFailure )( true )
+end function
+
+function Refuse( byref why as const ustring ) as BoolResult
+    return Fail( of boolean, SlFailure )( SlFailure( SL_INVALID_STRING_OR_REQUEST, why ) )
+end function
+
+function NotLoaded( byval f as SlFailure ) as LoadedResult
+    return Fail( of Loaded, SlFailure )( f )
+end function
+
+'' The full name of a file that a settings file in this folder names.
+public function Below( byref folder as const ustring, byref nm as const ustring ) as ustring
+    if fs.PathIsAbsolute( nm ) then return nm
+    return fs.PathJoin( folder, nm )
+end function
+
+'' -------------------------------------------------------------- reading
+
+'' Reads one section and remembers the first thing that is wrong in it.
+type Reader
+    as config.TomlValue table
+    as ustring section
+    as ustring wrong
+    as ustring known                        '' " address port ..."
+    declare function Find( byref key as const ustring, byref v as config.TomlValue ) as boolean
+    declare sub Text( byref key as const ustring, byref into as ustring )
+    declare sub Number( byref key as const ustring, byref into as int32, byval low as int32, byval high as int32 )
+    declare sub YesNo( byref key as const ustring, byref into as boolean )
+    declare sub NoOthers( )
+    declare sub Bad( byref key as const ustring, byref what as const ustring )
+end type
+
+sub Reader.Bad( byref key as const ustring, byref what as const ustring )
+    if len( this.wrong ) = 0 then this.wrong = "[" & this.section & "] " & key & " " & what
+end sub
+
+function Reader.Find( byref key as const ustring, byref v as config.TomlValue ) as boolean
+    this.known &= " " & key & " "
+    dim as config.TomlValue ptr p = this.table.Find( key )
+    if p = nullptr then return false
+    v = *p
+    return true
+end function
+
+sub Reader.Text( byref key as const ustring, byref into as ustring )
+    dim as config.TomlValue v
+    if this.Find( key, v ) = false then exit sub
+    if v.AsString( ).HasValue( ) then into = v.AsString( ).ValueOr( "" ) else this.Bad( key, "must be a text in quotes" )
+end sub
+
+sub Reader.Number( byref key as const ustring, byref into as int32, byval low as int32, byval high as int32 )
+    dim as config.TomlValue v
+    if this.Find( key, v ) = false then exit sub
+    dim as int64 n = v.AsInt( ).ValueOr( cast( int64, low ) - 1 )
+    if n < low orelse n > high then this.Bad( key, "must be a number from " & low & " to " & high ) else into = n
+end sub
+
+sub Reader.YesNo( byref key as const ustring, byref into as boolean )
+    dim as config.TomlValue v
+    if this.Find( key, v ) = false then exit sub
+    if v.AsBool( ).HasValue( ) then into = v.AsBool( ).ValueOr( false ) else this.Bad( key, "must be true or false" )
+end sub
+
+sub Reader.NoOthers( )
+    for i as int32 = 0 to this.table.Count( ) - 1
+        if instr( this.known, " " & this.table.KeyAt( i ) & " " ) = 0 then this.Bad( this.table.KeyAt( i ), "is not a setting. There are:" & this.known )
+    next
+end sub
+
+'' "a, b" out of [ "a", "b" ].
+function PasswordList( byref r as Reader, byref file as const ustring, byref v as config.TomlValue, byref into as string ) as boolean
+    if v.Kind( ) <> config.TOML_ARRAY then return false
+    for i as int32 = 0 to v.Count( ) - 1
+        dim as config.TomlValue one = v.Item( i )
+        if one.AsString( ).HasValue( ) = false then return false
+        dim as string pw = one.AsString( ).ValueOr( "" )
+        if instr( pw, "," ) > 0 then return false
+        into &= iif( i > 0, ",", "" ) & pw
+    next
+    return true
+end function
+
+sub ReadFiles( byref r as Reader, byref s as server.Settings )
+    dim as int32 n = r.table.Count( )
+    if n = 0 then exit sub
+    redim s.Files( 0 to n - 1 )
+    for i as int32 = 0 to n - 1
+        dim as ustring nm = r.table.KeyAt( i )
+        dim as config.TomlValue v = r.table.Item( i )
+        s.Files( i ).Name = nm
+        dim as boolean good = cbool( v.Kind( ) = config.TOML_TABLE ), any_ = false
+        if good then
+            for k as int32 = 0 to v.Count( ) - 1
+                dim as config.TomlValue list = v.Item( k )
+                select case v.KeyAt( k )
+                case "passwords"
+                    if list.Count( ) > 0 then any_ = true
+                    good = cbool( good andalso PasswordList( r, nm, list, s.Files( i ).Passwords ) )
+                case "readOnly"
+                    good = cbool( good andalso PasswordList( r, nm, list, s.Files( i ).ReadOnly ) )
+                case else
+                    good = false
+                end select
+            next
+            '' An empty text would be the empty password.
+            if any_ = false then s.Files( i ).Passwords = iif( len( s.Files( i ).ReadOnly ) > 0, NO_PASSWORD, "!" )
+        end if
+        if good = false then
+            r.Bad( """" & nm & """", "must look like { passwords = [ ""secret"" ], readOnly = [ ""viewer"" ] }, and no password has a comma" )
+        end if
+    next
+end sub
+
+function FullPath( byref p as const ustring ) as ustring
+    dim as ustring same = p
+    return fs.CanonicalPath( p, true ).ValueOr( same )
+end function
+
+function IsInside( byref file as const ustring, byref folder as const ustring ) as boolean
+    dim as ustring a = FullPath( file ), b = FullPath( folder ) & fs.PathSeparator( )
+#ifdef TIKO_OS_WINDOWS
+    a = lcase( a ) : b = lcase( b )
+#endif
+    return cbool( left( a, len( b ) ) = b )
+end function
+
+'' Reads the certificate, the key and the accounts that 'all' names. mustBe: these files were
+'' named in the settings and so must exist.
+public function LoadSecrets( byref all as Loaded, byval mustBe as boolean = false ) as BoolResult
+    dim as ustring cert = Below( all.Folder, all.CertificateFile ), key = Below( all.Folder, all.KeyFile )
+    if mustBe orelse fs.Exists( cert ) orelse fs.Exists( key ) then
+        dim as fs.FsResultUStr c = fs.ReadAllText( cert ), k = fs.ReadAllText( key )
+        if c.IsOk( ) = false then return Refuse( "The certificate " & cert & ": " & c.Failure( ).Message( ) )
+        if k.IsOk( ) = false then return Refuse( "The certificate's key " & key & ": " & k.Failure( ).Message( ) )
+        all.Server.CertPem = c.Value( )
+        all.Server.KeyPem = k.Value( )
+    end if
+    dim as ustring data_ = Below( all.Folder, all.Server.DataFolder )
+    dim as ustring secret( 0 to 1 ) = { key, Below( all.Folder, all.AccountsFile ) }
+    for i as int32 = 0 to 1
+        if fs.Exists( secret( i ) ) andalso IsInside( secret( i ), data_ ) then
+            return Refuse( secret( i ) & " is in the data folder, where clients can read it. Move it out." )
+        end if
+    next
+    return LoadAccounts( Below( all.Folder, all.AccountsFile ), all.Server )
+end function
+
+'' The settings of a server without a settings file, with its other files in this folder.
+public function Defaults( byref folder as const ustring ) as Loaded
+    dim as Loaded all
+    all.Folder = folder
+    all.LogFile = "logs/sqlitening.log"             '' a folder of its own, because the server makes and renames files there
+    return all
+end function
+
+'' secrets: also read the certificate, its key and the accounts.
+public function Load( byref path as const ustring, byval secrets as boolean = true ) as LoadedResult
+    dim as ustring same = path
+    dim as Loaded all = Defaults( fs.PathParent( fs.AbsolutePath( path ).ValueOr( same ) ) )
+    dim as config.ConfigResultToml t = config.LoadToml( path )
+    if t.IsOk( ) = false then return NotLoaded( SlFailure( SL_INVALID_STRING_OR_REQUEST, path & ": " & t.Failure( ).Message( ) ) )
+    dim as config.TomlValue root = t.Value( )
+    dim as ustring wrong
+    dim as boolean namesCertificate = false
+    for i as int32 = 0 to root.Count( ) - 1
+        dim as Reader r
+        r.table = root.Item( i )
+        r.section = root.KeyAt( i )
+        if r.table.Kind( ) <> config.TOML_TABLE then
+            wrong = r.section & " stands before the first section"
+            exit for
+        end if
+        dim as ustring address = all.Server.Address, dataFolder = all.Server.DataFolder
+        select case r.section
+        case "server"
+            r.Text( "address", address )
+            r.Number( "port", all.Server.Port, 0, 65535 )
+            r.Text( "data", dataFolder )
+            r.YesNo( "createDatabases", all.Server.CreateDatabases )
+            r.Number( "maxConnections", all.Server.MaxConnections, 0, 1000000 )
+            r.Number( "idleMinutes", all.Server.IdleMinutes, -1, 1000000 )
+            r.Number( "chunkKB", all.Server.ChunkKB, 1, 65535 )
+            r.Number( "readAheadMB", all.Server.ReadAheadMB, 1, 100000 )
+            r.YesNo( "loginAlways", all.Server.LoginAlways )
+            r.YesNo( "insecure", all.Server.Insecure )
+            r.Text( "accounts", all.AccountsFile )
+            r.NoOthers( )
+            all.Server.Address = address
+            all.Server.DataFolder = dataFolder
+        case "tls"
+            r.Text( "certificate", all.CertificateFile )
+            r.Text( "key", all.KeyFile )
+            r.NoOthers( )
+            namesCertificate = cbool( r.table.Count( ) > 0 )
+        case "log"
+            r.Text( "file", all.LogFile )
+            r.Number( "maxKB", all.LogMaxKB, 10, 10000000 )
+            r.Number( "keep", all.LogKeep, 1, 1000 )
+            r.YesNo( "connections", all.Server.LogConnections )
+            r.YesNo( "invalidMessages", all.Server.LogInvalid )
+            r.NoOthers( )
+        case "files"
+            ReadFiles( r, all.Server )
+        case else
+            r.wrong = "[" & r.section & "] is not a section. There are: server tls log files"
+        end select
+        if len( r.wrong ) > 0 then
+            wrong = r.wrong
+            exit for
+        end if
+    next
+    if len( wrong ) > 0 then return NotLoaded( SlFailure( SL_INVALID_STRING_OR_REQUEST, path & ": " & wrong ) )
+    if secrets then
+        dim as BoolResult s = LoadSecrets( all, namesCertificate )
+        if s.IsOk( ) = false then return NotLoaded( s.Failure( ) )
+    end if
+    all.Server.DataFolder = Below( all.Folder, all.Server.DataFolder )
+    if len( all.LogFile ) > 0 then all.LogFile = Below( all.Folder, all.LogFile )
+    return Ok( of Loaded, SlFailure )( all )
+end function
+
+'' -------------------------------------------------------------- writing
+
+function Quoted( byref s as const ustring ) as ustring
+    dim as ustring r
+    for i as int32 = 1 to len( s )
+        dim as ustring c = mid( s, i, 1 )
+        if c = """" orelse c = "\" then
+            r &= "\" & c
+        elseif asc( c ) < 32 orelse asc( c ) = 127 then
+            r &= "\u" & right( "000" & hex( asc( c ) ), 4 )
+        else
+            r &= c
+        end if
+    next
+    return """" & r & """"
+end function
+
+function QuotedList( byref list as const string ) as ustring
+    dim as ustring r
+    dim as string rest = list & ","
+    do while len( rest ) > 0
+        dim as integer e = instr( rest, "," )
+        r &= iif( len( r ) > 0, ", ", "" ) & Quoted( trim( left( rest, e - 1 ) ) )
+        rest = mid( rest, e + 1 )
+    loop
+    return "[ " & r & " ]"
+end function
+
+function TrueFalse( byval b as boolean ) as ustring
+    if b then return "true"
+    return "false"
+end function
+
+'' A settings file with an explanation of every setting.
+public function ToText( byref all as const Loaded ) as ustring
+    dim as ustring n = chr( 10 ), t
+    t &= "# Settings of the SQLitening server. Names of files are relative to this file's folder." & n
+    t &= "# 'sqlitening reload' makes a running server read this again; address, port and data" & n
+    t &= "# need a new start." & n & n
+    t &= "[server]" & n
+    t &= "address = " & Quoted( all.Server.Address ) & "       # 127.0.0.1: programs on this computer only. 0.0.0.0: the network too," & n
+    t &= "                            # which needs a certificate and at least one user" & n
+    t &= "port = " & all.Server.Port & n
+    t &= "data = " & Quoted( all.Server.DataFolder ) & "                 # folder with the databases; clients see nothing else" & n
+    t &= "createDatabases = " & TrueFalse( all.Server.CreateDatabases ) & "       # may clients make new ones" & n
+    t &= "maxConnections = " & all.Server.MaxConnections & "            # 0: no limit" & n
+    t &= "idleMinutes = " & all.Server.IdleMinutes & "              # -1: no limit" & n
+    t &= "chunkKB = " & all.Server.ChunkKB & "                 # rows are sent in pieces of this size" & n
+    t &= "loginAlways = " & TrueFalse( all.Server.LoginAlways ) & "           # programs on this computer need a login too" & n
+    t &= "insecure = " & TrueFalse( all.Server.Insecure ) & "              # true: the network needs no encryption, and no login if there are no users" & n & n
+    t &= "[log]" & n
+    t &= "file = " & Quoted( all.LogFile ) & n
+    t &= "maxKB = " & all.LogMaxKB & "                  # then a new file begins" & n
+    t &= "keep = " & all.LogKeep & "                      # older ones" & n
+    t &= "connections = " & TrueFalse( all.Server.LogConnections ) & n
+    t &= "invalidMessages = " & TrueFalse( all.Server.LogInvalid ) & n & n
+    t &= "# server.pem, server.key and accounts.toml are used when they are in this folder. For others:" & n
+    t &= "#[tls]" & n
+    t &= "#certificate = ""other.pem""" & n
+    t &= "#key = ""other.key""" & n & n
+    t &= "# Rules for single files. ""*"" is any password, """" none, ""!"" refuses everybody. A file without" & n
+    t &= "# a rule can be opened, but slPutFile needs one." & n
+    t &= "[files]" & n
+    if ubound( all.Server.Files ) < lbound( all.Server.Files ) then t &= "#""orders.db3"" = { passwords = [ ""secret"" ], readOnly = [ ""viewer"" ] }" & n
+    for i as int32 = lbound( all.Server.Files ) to ubound( all.Server.Files )
+        t &= Quoted( all.Server.Files( i ).Name ) & " = { "
+        if all.Server.Files( i ).Passwords <> NO_PASSWORD then
+            t &= "passwords = " & QuotedList( all.Server.Files( i ).Passwords )
+            if len( all.Server.Files( i ).ReadOnly ) > 0 then t &= ", "
+        end if
+        if len( all.Server.Files( i ).ReadOnly ) > 0 then t &= "readOnly = " & QuotedList( all.Server.Files( i ).ReadOnly )
+        t &= " }" & n
+    next
+    return t
+end function

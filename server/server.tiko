@@ -3,6 +3,7 @@
 #import "std/aio"
 #import "std/net"
 #import "std/fs"
+#import "std/tls"
 #import "std/outcome"
 #import "sqlitening/slerror"
 using outcome
@@ -26,19 +27,40 @@ using slerror
 ''   sets.tiko       rows read ahead of the client
 ''   locks.tiko      named locks
 ''   access.tiko     which files a client may use
+''   accounts.tiko   users, passwords, and settings that change while it runs
 
 public type FileRule
     as string Name                              '' relative to DataFolder
     '' As in 1.70, separated by commas: * any password, ! nobody, empty for none; one with a %
     '' in it only reads.
     as string Passwords
+    as string ReadOnly                          '' more of them, that only read
 end type
+
+public enum AccountRole
+    ROLE_NONE
+    ROLE_READER                                 '' changes nothing
+    ROLE_WRITER
+    ROLE_ADMIN                                  '' also sees and ends connections, and reloads
+end enum
+
+public type Account
+    as string Name
+    as string Hash                              '' from security.HashPassword
+    as AccountRole Role
+end type
+
+public type BoolResult as Result( of boolean, SlFailure )
 
 public type Settings
     as string Address = "127.0.0.1"
     as int32 Port = 51235                       '' 0 lets the system choose: see Port( )
     as string DataFolder = "data"               '' made when it is not there
-    as boolean Insecure                         '' allow an address of the network without TLS and accounts
+    '' An address of the network needs these two:
+    as string CertPem, KeyPem
+    as Account Accounts( any )
+    as boolean Insecure                         '' allow it without them, and connections without TLS
+    as boolean LoginAlways                      '' also for programs on this computer
     as boolean CreateDatabases                  '' may clients make new ones
     as int32 MaxConnections                     '' 0: no limit
     as int32 IdleMinutes = 30                   '' -1: no limit
@@ -46,10 +68,12 @@ public type Settings
     as int32 ReadAheadMB = 64                   '' rows kept in memory for one connection; more go to a file
     as int32 Loops                              '' 0: chosen by the number of processors
     as sub( byref text as const string ) Log    '' nullptr: no log. Called from any thread
+    as boolean LogConnections = true            '' connecting and disconnecting
+    as boolean LogInvalid                       '' what is not from a SQLitening client
     as FileRule Files( any )
+    '' Gives the settings anew when an administrator asks for it. nullptr: they can not change.
+    as function( byref s as Settings ) as BoolResult Reload
 end type
-
-public type BoolResult as Result( of boolean, SlFailure )
 
 function Done( byval v as boolean = true ) as BoolResult
     return Ok( of boolean, SlFailure )( v )
@@ -74,9 +98,16 @@ dim shared as int32 loopCount
 dim shared as int32 state                       '' 0 not running, 1 starting, 2 running, 3 stopping
 dim shared as int32 listenPort
 dim shared as SlFailure startFailure
+dim shared as string startedAt, listenText
 
 sub LogLine( byref text as const string )
-    if config.Log <> nullptr then config.Log( text )
+    if config.Log = nullptr then exit sub
+    '' Parts come from clients: none may start a line of its own.
+    dim as string s = text
+    for i as integer = 0 to len( s ) - 1
+        if s[ i ] < 32 orelse s[ i ] = 127 then s[ i ] = 32
+    next
+    config.Log( s )
 end sub
 
 function StateNow( ) as int32
@@ -161,7 +192,8 @@ async function LoopMain( byval index as int32 ) as int32
         end if
         if started then
             listenPort = lis.LocalAddress( ).Value( ).Port
-            LogLine( "Listening on " & config.Address & ":" & listenPort & ", data in " & dataRoot )
+            listenText = config.Address & ":" & listenPort
+            LogLine( "Listening on " & listenText & ", data in " & dataRoot )
             __tko_atomic_store( @state, 2, 3 )
             accepting = async.StartSub( AcceptAll( lis ) )
             isAccepting = true
@@ -196,14 +228,13 @@ public function Run( byref s as const Settings ) as BoolResult
     if __tko_atomic_cas( @state, @idle, 1, 0, 3, 1 ) = 0 then return Refuse( SlFailure( SL_MISC_ERROR, "The server is already running" ) )
     defer __tko_atomic_store( @state, 0, 3 )
     config = s
-    dim as net.NetResultIp ip = net.ParseIp( s.Address )
-    if ip.IsOk( ) = false then return Refuse( SlFailure( SL_CAN_NOT_CONNECT, "Not an IP address: " & s.Address ) )
-    if ip.Value( ).IsLoopback( ) = false then
-        if s.Insecure = false then
-            return Refuse( SlFailure( SL_ACCESS_DENIED, "An address of the network needs TLS and accounts, which this version does not have yet; insecure allows it without" ) )
-        end if
-        LogLine( "WARNING: insecure: everybody who can reach this address can use the server, and nothing is encrypted" )
-    end if
+    dim as tls.TlsConfig ready
+    dim as BoolResult good = CheckSettings( s, ready )
+    if good.IsOk( ) = false then return good
+    identity = ready
+    ForgetLogins( )
+    startedAt = date( ) & " " & time( )
+    if s.Insecure then LogLine( "WARNING: insecure: connections need no encryption" & iif( HasAccounts( ), "", " and no login" ) )
     if fs.CreateDirAll( s.DataFolder ).IsOk( ) = false orelse fs.CanonicalPath( s.DataFolder ).IsOk( ) = false then
         return Refuse( SlFailure( SL_FILE_OPEN_GET_PUT_ERROR, "Can not use the data folder " & s.DataFolder ) )
     end if

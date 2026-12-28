@@ -3,6 +3,7 @@
 #import "std/aio"
 #import "std/containers"
 #import "std/net"
+#import "std/tls"
 #import "std/tasks"
 #import "std/outcome"
 #import "sqlitening/engine"
@@ -13,9 +14,10 @@ using outcome
 using slerror
 '' A connection's two tasks, and the list of connections.
 
-const HELLO_SECONDS = 10                '' to say hello after connecting
+const HELLO_SECONDS = 10                '' to say hello, and log in, after connecting
 const WRITE_SECONDS = 60                '' for one answer to go out
-const MOST_BEFORE_HELLO = 4096          '' bytes of a message
+const MOST_BEFORE_LOGIN = 4096          '' bytes of a message
+const LOGIN_SECONDS = 10                '' a login may be held back for so long
 
 type Request
     as int32 kind
@@ -25,12 +27,17 @@ end type
 
 type Conn
     as aio.TcpStream stream
+    as aio.TlsStream secure             '' over 'stream', when isTls
     as int64 number
     as int32 loopIndex
     as Conn ptr nextConn                '' on the same loop
     as Conn ptr nextOfAll
     as string address, user, computer, since
-    as boolean isLocal, greeted, mayCompress, refused
+    as boolean isLocal, isTls, greeted, mayCompress, refused
+    as boolean allowed                  '' logged in, or need not
+    as AccountRole role
+    as string account, accountHash      '' "" without a login
+    as float64 startTime
     '' The two tasks
     as wire.Splitter splitter
     as tasks.Channel( of Request ) inbox
@@ -78,6 +85,7 @@ sub ConnRegister( byval c as Conn ptr )
     mutexunlock( connMutex )
     c->since = date( ) & " " & time( )
     c->lastTime = timer
+    c->startTime = c->lastTime
     c->runMutex = mutexcreate( )
     c->inbox = tasks.Channel( of Request )( 4 )
 end sub
@@ -137,8 +145,8 @@ sub Sweep( byval c as Conn ptr )
             InterruptJob( c )                   '' again: the first time may have been too early
         elseif c->isWriting then
             if quiet > WRITE_SECONDS then ConnDrop( c )
-        elseif c->greeted = false then
-            if quiet > HELLO_SECONDS then ConnDrop( c )
+        elseif c->allowed = false then
+            if c->isWorking = false andalso timer - c->startTime > HELLO_SECONDS then ConnDrop( c )
         elseif c->isWorking = false andalso config.IdleMinutes >= 0 andalso quiet > config.IdleMinutes * 60.0 then
             LogLine( "Connection " & c->number & " was idle for too long" )
             ConnDrop( c )
@@ -198,6 +206,18 @@ function StatusText( byval what as int64 ) as string
             c = c->nextOfAll
         loop
         mutexunlock( connMutex )
+    case 100
+        dim as int32 locks = 0
+        mutexlock( lockMutex )
+        dim as LockEntry ptr e = firstLock
+        do while e <> nullptr
+            locks += 1
+            e = e->nextEntry
+        loop
+        mutexunlock( lockMutex )
+        r = "address" & b & listenText & chr( 11 ) & "data" & b & dataRoot & chr( 11 ) _
+            & "started" & b & startedAt & chr( 11 ) & "connections" & b & ConnCount( ) & chr( 11 ) & "locks" & b & locks & chr( 11 ) _
+            & "sqlite" & b & engine.SqliteVersion( )
     case 6
         r = "1.70" & chr( 11 ) & engine.SqliteVersion( )
     end select
@@ -206,17 +226,70 @@ end function
 
 '' -------------------------------------------------------------- reading
 
+'' A TLS connection begins with these bytes. As the size of a first message they are too many, so
+'' one port can take both kinds.
+function LooksLikeTls( byval b as const ubyte ptr ) as boolean
+    return cbool( b[ 0 ] = &h16 andalso b[ 1 ] = 3 andalso b[ 2 ] <= 4 andalso b[ 2 ] > 0 )
+end function
+
+'' The handshake, when its first bytes have been read already.
+async function StartTls( byval c as Conn ptr, byval first as Array( of ubyte ) ) as boolean
+    dim as tls.TlsConfig cfg = TlsIdentity( )
+    if cfg.HasIdentity( ) = false then
+        if config.LogInvalid then LogLine( "Connection " & c->number & " from " & c->address & " wants TLS, but there is no certificate" )
+        return false
+    end if
+    '' What aio.TlsStream.Accept does, with bytes to begin with.
+    dim as tls.TlsResultBool r = tls.TlsCoreOpen( c->secure.hCore, cfg, "Accept", true, "" )
+    if r.IsOk( ) then
+        c->secure.Tcp = c->stream
+        tls.TlsCoreFeed( c->secure.hCore, first.Data( ), first.Count( ) )
+        r = await c->secure.hHandshake( "Accept" )
+    end if
+    if r.IsOk( ) = false then
+        if config.LogInvalid then LogLine( "Connection " & c->number & " from " & c->address & ": " & r.Failure( ).Message( ) )
+        return false
+    end if
+    c->isTls = true
+    return true
+end function
+
+async function ReadSome( byval c as Conn ptr, byval b as Array( of ubyte ) ) as aio.BufResult
+    if c->isTls then return await c->secure.Read( move( b ) )
+    return await c->stream.Read( move( b ) )
+end function
+
 '' Reads messages and passes them on. Its end closes the inbox, which ends Serve.
 async sub ReadAll( byval c as Conn ptr )
     dim as Array( of ubyte ) b
     b.Reserve( 65536 )
+    dim as Array( of ubyte ) first
+    dim as boolean isFirst = true
     do
-        dim as aio.BufResult r = await c->stream.Read( move( b ) )
+        dim as aio.BufResult r = await ReadSome( c, move( b ) )
         if r.IsOk( ) = false then exit do
         b = r.Value( )
         if b.Count( ) = 0 then exit do
         c->lastTime = timer
-        c->splitter.Add( b.Data( ), b.Count( ) )
+        if isFirst then
+            for i as integer = 0 to b.Count( ) - 1
+                first.Push( b[ i ] )
+            next
+            if first.Count( ) < 3 then
+                b.SetCount( 0 )
+                continue do
+            end if
+            isFirst = false
+            if LooksLikeTls( first.Data( ) ) then
+                dim as boolean good = await StartTls( c, move( first ) )
+                if good = false then exit do
+                b.SetCount( 0 )
+                continue do
+            end if
+            c->splitter.Add( first.Data( ), first.Count( ) )
+        else
+            c->splitter.Add( b.Data( ), b.Count( ) )
+        end if
         b.SetCount( 0 )
         dim as wire.Header h
         dim as string body
@@ -229,7 +302,7 @@ async sub ReadAll( byval c as Conn ptr )
             if sent = false then exit do, do
         loop
         if c->splitter.IsBad( ) then
-            LogLine( "Connection " & c->number & " from " & c->address & " sent something that is not a message" )
+            if config.LogInvalid then LogLine( "Connection " & c->number & " from " & c->address & " sent something that is not a message" )
             exit do
         end if
     loop
@@ -296,9 +369,16 @@ function PatienceOf( byval c as Conn ptr ) as int32
 end function
 
 async function WriteAll( byval c as Conn ptr, byval b as Array( of ubyte ) ) as boolean
-    dim as aio.BufResult r = await c->stream.WriteAll( move( b ) )
-    if r.IsOk( ) = false then c->gone = true
-    return r.IsOk( )
+    dim as boolean good
+    if c->isTls then
+        dim as aio.BufResult s = await c->secure.WriteAll( move( b ) )
+        good = s.IsOk( )
+    else
+        dim as aio.BufResult r = await c->stream.WriteAll( move( b ) )
+        good = r.IsOk( )
+    end if
+    if good = false then c->gone = true
+    return good
 end function
 
 async sub Send( byval c as Conn ptr, byval m as string )
@@ -323,6 +403,39 @@ function FailedMessage( byval c as Conn ptr, byval id as uint32, byval f as SlFa
     return wire.Frame( wire.MSG_FAILED, id, a.Bytes( ), c->mayCompress )
 end function
 
+sub Allow( byval c as Conn ptr )
+    c->allowed = true
+    c->splitter.MaxSize = 268435456
+end sub
+
+'' False: the connection ends. A guess costs a connection each, and time after the first few.
+async function Login( byval c as Conn ptr ) as boolean
+    if c->request.kind <> wire.MSG_LOGIN then
+        await Send( c, FailedMessage( c, c->request.id, SlFailure( SL_ACCESS_DENIED, "Access denied. This server needs a login." ) ) )
+        return false
+    end if
+    dim as float64 t = timer
+    do until CheckBegins( c->address )
+        if timer - t > LOGIN_SECONDS orelse c->gone then
+            await Send( c, FailedMessage( c, c->request.id, SlFailure( SL_ACCESS_DENIED, "Access denied. Too many failed logins; try again later." ) ) )
+            return false
+        end if
+        await async.Delay( 25 )
+    loop
+    dim as boolean good = await async.Offload( of boolean, Conn ptr )( @LoginJob, c )
+    CheckEnds( c->address, good )
+    if good = false then
+        await Send( c, FailedMessage( c, c->request.id, SlFailure( SL_ACCESS_DENIED, "Access denied. Wrong user or password." ) ) )
+        return false
+    end if
+    Allow( c )
+    if config.LogConnections then LogLine( "Connection " & c->number & " logged in as " & c->account )
+    dim as wire.Packer a
+    a.Number( c->role )
+    await Send( c, wire.Frame( wire.MSG_DONE, c->request.id, a.Bytes( ) ) )
+    return true
+end function
+
 '' The first message. False: the connection ends.
 async function Greet( byval c as Conn ptr ) as boolean
     dim as wire.Unpacker u
@@ -331,11 +444,14 @@ async function Greet( byval c as Conn ptr ) as boolean
     dim as string magic = u.Text( )
     dim as int64 low = u.Number( )
     dim as int64 high = u.Number( )
-    c->user = u.Text( )
-    c->computer = u.Text( )
+    dim as string user = u.Text( ), computer = u.Text( )
+    mutexlock( connMutex )              '' lists of connections are made on other threads
+    c->user = user
+    c->computer = computer
+    mutexunlock( connMutex )
     c->mayCompress = cbool( u.Number( ) = 1 )
     if c->request.kind <> wire.MSG_HELLO orelse u.IsWhole( ) = false orelse magic <> wire.MAGIC then
-        LogLine( "Connection " & c->number & " from " & c->address & " did not say hello" )
+        if config.LogInvalid then LogLine( "Connection " & c->number & " from " & c->address & " did not say hello" )
         return false
     end if
     dim as int32 number = 0
@@ -345,11 +461,25 @@ async function Greet( byval c as Conn ptr ) as boolean
         await Send( c, FailedMessage( c, c->request.id, SlFailure( number ) ) )
         return false
     end if
+    if c->isTls = false andalso c->isLocal = false andalso config.Insecure = false then
+        await Send( c, FailedMessage( c, c->request.id, SlFailure( SL_ACCESS_DENIED, "Access denied. This server takes only encrypted connections from here." ) ) )
+        return false
+    end if
+    dim as boolean mustLogin = config.LoginAlways
+    if c->isLocal = false andalso ( config.Insecure = false orelse HasAccounts( ) ) then mustLogin = true
     a.Number( wire.PROTOCOL_VERSION )
     a.Number( c->number )
+    a.Number( iif( mustLogin, 1, 0 ) )
     c->greeted = true
-    c->splitter.MaxSize = 268435456
-    LogLine( "Connection " & c->number & " from " & c->address & ": " & c->user & " " & c->computer )
+    if mustLogin = false then
+        c->role = iif( c->isLocal, ROLE_ADMIN, ROLE_WRITER )
+        Allow( c )
+    end if
+    if config.LogConnections then
+        dim as string how
+        if c->isTls then how = " (" & c->secure.Protocol( ) & ")"
+        LogLine( "Connection " & c->number & " from " & c->address & how & ": " & c->user & " " & c->computer )
+    end if
     await Send( c, wire.Frame( wire.MSG_DONE, c->request.id, a.Bytes( ) ) )
     return true
 end function
@@ -402,8 +532,8 @@ async sub CarryOut( byval c as Conn ptr )
         dim as int64 n = u.Number( )
         if u.IsWhole( ) = false then
             r = Refuse( SlFailure( SL_INVALID_STRING_OR_REQUEST ) )
-        elseif c->isLocal = false andalso ( kind = wire.MSG_KILL orelse n < 6 ) then
-            r = Refuse( SlFailure( SL_ACCESS_DENIED ) )         '' until there are accounts: only on this computer
+        elseif c->role <> ROLE_ADMIN andalso ( kind = wire.MSG_KILL orelse n <> 6 ) then
+            r = Refuse( SlFailure( SL_ACCESS_DENIED ) )
         elseif kind = wire.MSG_STATUS then
             quick.Text( StatusText( n ) )
             c->answer = quick.Bytes( )
@@ -444,7 +574,7 @@ end function
 
 '' One connection, from its first message to its last.
 async sub Serve( byval c as Conn ptr )
-    c->splitter.MaxSize = MOST_BEFORE_HELLO
+    c->splitter.MaxSize = MOST_BEFORE_LOGIN
     if StateNow( ) = 3 then ConnDrop( c )
     if c->gone = false then
         c->isReading = true
@@ -465,8 +595,10 @@ async sub Serve( byval c as Conn ptr )
         dim as boolean goOn = true
         if c->gone then
             goOn = false
-        elseif c->greeted then
+        elseif c->allowed andalso c->request.kind <> wire.MSG_LOGIN then
             await CarryOut( c )
+        elseif c->greeted then
+            goOn = await Login( c )
         else
             goOn = await Greet( c )
         end if
@@ -478,7 +610,8 @@ async sub Serve( byval c as Conn ptr )
     ConnDrop( c )
     LocksReleaseAll( c )
     if c->dbs <> nullptr orelse c->sets <> nullptr then discard await async.Offload( of boolean, Conn ptr )( @CleanUpJob, c )
-    if c->greeted then LogLine( "Connection " & c->number & " ended" )
+    if c->greeted andalso config.LogConnections then LogLine( "Connection " & c->number & " ended" )
+    if c->isTls then c->secure.Abort( )
     c->stream.Close( )
     ConnForget( c )
 end sub

@@ -11,6 +11,9 @@ out/
 *.db3-shm
 *.pem
 *.key
+accounts.toml
+sqlitening.toml
+logs/
 
 # Internal planning notes, never published
 REFACTOR_PLAN*.md

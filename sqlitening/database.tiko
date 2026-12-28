@@ -9,10 +9,26 @@ using outcome
 using slerror
 '' Connecting, opening, attaching, copying, pushing.
 
+dim shared as any ptr loginLock
+dim shared as string loginUser, loginPassword, loginCertificate
+loginLock = mutexcreate( )
+
+'' Not in 1.70. For every slConnect from now on, of every thread: the user and the password of an
+'' account at the server, and the file with the server's certificate when that is a private one.
+'' "" for each of them takes it back.
+public sub slSetCredentials( byref user as const string, byref password as const string, byref certificateFile as const string = "" )
+    mutexlock( loginLock )
+    loginUser = user
+    loginPassword = password
+    loginCertificate = certificateFile
+    mutexunlock( loginLock )
+end sub
+
 '' Connects this thread to a server; slOpen and the file calls then go there. "" is this computer,
 '' port 0 the default one. A server name of slNUL means local mode, as does never calling slConnect.
 '' ModChars: Tn milliseconds to wait for the server, u and c do not send the user's and the
-'' computer's name, E and e as everywhere. outData gets the number of the connection.
+'' computer's name, E and e as everywhere. Another computer's server must have a certificate:
+'' I connects without encryption, S encrypts to this computer too. See slSetCredentials. outData gets the number of the connection.
 public function slConnect overload ( byref server as const string, byval port as int32, byref mods as const string, byref outData as string ) as int32
     dim byref as ThreadState s = Mine( )
     ClearError( s )
@@ -23,9 +39,21 @@ public function slConnect overload ( byref server as const string, byval port as
         return 0
     end if
     DropLink( s )
+    dim as client.Options o
+    mutexlock( loginLock )
+    o.User = loginUser
+    o.Password = loginPassword
+    o.CertificateFile = loginCertificate
+    mutexunlock( loginLock )
+    o.Server = server
+    o.Port = port
+    o.WaitMs = ModNumber( mods, "T", client.DEFAULT_WAIT_MS )
+    o.SendUser = cbool( Has( mods, "u" ) = false )
+    o.SendComputer = cbool( Has( mods, "c" ) = false )
+    o.Plain = Has( mods, "I" )
+    o.Encrypt = Has( mods, "S" )
     dim as client.Link ptr c = new client.Link
-    dim as BoolResult r = c->Connect( server, port, ModNumber( mods, "T", client.DEFAULT_WAIT_MS ), cbool( Has( mods, "u" ) = false ), _
-        cbool( Has( mods, "c" ) = false ) )
+    dim as BoolResult r = c->Connect( o )
     if r.IsOk( ) = false then
         delete c
         return Handle( s, r.Failure( ), "Connect -- Server=" & iif( len( server ) > 0, server, "LocalHost" ) & " Port=" & port, mods )
