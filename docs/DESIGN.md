@@ -1,0 +1,766 @@
+# SQLitening for tiko: design and implementation plan
+
+Status: **decisions made and phase 0 tests done, 2026-12-28. No product code has been written.**
+
+Section 2 records those decisions. The rest of the document follows them.
+
+Facts are marked by how they were established:
+
+- **[ran]**: compiled and run for this document, against tiko 0.2.4 or the original 1.70 DLLs.
+- **[read]**: read in the original source, its documentation or tiko's sources, but not run.
+
+Results for the original server come from its 1.70 source, compiled unchanged except for its start-up
+routine, so that it runs without being installed as a Windows service. Server and client were on one
+machine.
+
+---
+
+## 1. Summary
+
+SQLitening gives a program one small set of `sl*` calls that work the same on a local SQLite file
+and on a server shared by many users. This project writes it again in tiko, with the same calls.
+
+| | Original 1.70 | This project |
+| --- | --- | --- |
+| Language | PowerBASIC, 32-bit Windows | tiko, 64-bit Windows and Linux |
+| SQLite | 3.7.13 (2012) [ran] | 3.54.0 [ran] |
+| Server | one thread per connection, polling | event loops, with SQL on a worker pool |
+| Network | clear text, no real login | TLS and user accounts |
+| Client | DLLs | a tiko package compiled into the program |
+| API | `slOpen`, `slSel`, `slGetRow`, `slFN` … | the same |
+
+What a migrated program looks like (this call style compiles against generated stubs [ran]):
+
+```freebasic
+#import "sqlitening/sqlitening"
+using sqlitening
+
+slConnect( "dbserver" )
+slOpen( "orders.db3", "C" )
+slSel( "select id, name from customer order by name" )
+do while slGetRow( )
+    print slFN( "id" ); " "; slFN( "name" )
+loop
+slDisconnect( )
+```
+
+### The one hard limit
+
+tiko builds 64-bit programs only. PowerBASIC builds 32-bit programs only. **A PowerBASIC program
+can therefore never load a client library written in tiko.** Existing users have two routes, and
+the design supports both:
+
+1. **Keep the PowerBASIC program, replace the server.** The new server can also speak the original
+   1.70 network protocol. The program and its `SQLitening.dll` stay as they are.
+2. **Port the program to tiko.** The `sl*` calls keep their names, arguments and results.
+
+A PowerBASIC program using SQLitening in local mode, with no server, has only the second route.
+
+### Goals
+
+- Same `sl*` names, parameter order, ModChars, error numbers and results.
+- Databases, encrypted fields and compressed fields written by 1.70 remain readable, except FTS3 and
+  R-Tree tables (section 4.3).
+- Safe by default on a network. No setup needed on one machine.
+- Much lower time per request, and hundreds of idle connections at little cost.
+
+### Not goals
+
+- Loading old 32-bit proc, exit or custom encryption DLLs.
+- Replication, clustering, or a database engine other than SQLite.
+- A graphical admin program in the first release.
+
+### Clean room
+
+The code is new. The original documentation and source were read to record *behaviour*: calls,
+formats, error numbers. No original code is copied or translated. The original is in the public
+domain, so this is a design choice and not a legal need.
+
+---
+
+## 2. Decisions
+
+Decided by the author on 2026-12-28.
+
+| # | Question | Decision |
+| --- | --- | --- |
+| D1 | Can unmodified PowerBASIC programs use the new server? | **Yes**, through a separate 1.70 listener that is off by default |
+| D2 | What is required to connect over a network? | **TLS and a user account.** Neither is needed on the same machine |
+| D3 | How does `N` (encrypt) write new data? | **As 1.70 does.** A new ModChar `A` writes a stronger format (section 7.2) |
+| D4 | What happens on an error when the program did not ask for errors? | **As 1.70**: show the message, then exit with code 8. Console programs print it |
+| D5 | Which platforms are in the first release? | **Windows and Linux x86-64**, server and client. Linux arm64 and macOS clients follow |
+| D6 | Is there a second, typed, async API? | **Yes, last**: phase 7, after 1.0, over the same engine |
+| D7 | Which SQLite build is used? | **tiko's `vendor/sqlite3` as it is.** FTS3 and R-Tree are not supported (section 4.3) |
+| D8 | Licence | **Public domain** like the original, written as the Unlicense |
+| D9 | What does `slPutFile` do without a position? | **Replaces the whole file** (section 3.5) |
+
+---
+
+## 3. The API
+
+### 3.1 Rules for the translation
+
+| PowerBASIC | tiko | Why |
+| --- | --- | --- |
+| `STRING` in | `byref as const string` | A `ustring` argument converts to UTF-8 automatically [ran] |
+| `STRING` returned | `string` | A `string` holds any bytes, including NUL. Returning `ustring` would damage blobs and non-UTF-8 text [ran] |
+| `LONG` | `int32` | Same size |
+| `QUAD` | `int64` | Same size |
+| `DWORD` handle | `uinteger` | A handle is 64 bits wide now |
+| `STRING ()` | `name( ) as string` | Two-dimensional resizing works through a parameter [ran] |
+| `OPTIONAL` in | default value | |
+| `OPTIONAL` out | overload | `slConnect`, `slPushDatabase` and `slPushSet` each get two forms [ran] |
+
+- There are 52 routines. 51 were generated as tiko stubs with these rules, and compile together with
+  ported-style calls [ran]. The other, `slGetDatabaseAndFileNames`, takes no parameters.
+- The original's three APIs (`sl*`, `sls*`, `slu*`) become one. `sls*` and `slu*` existed so that
+  other languages could call the DLL.
+- `$NUL`, `$BS` and `$VT` are provided as `slNUL`, `slBS` and `slVT`.
+- `%SQLitening_…` and `%SQLite_…` constants keep their names without the `%`. The SQLite binding
+  defines the same names as macros, so the public module must not import the binding. The engine
+  lives in its own module, and this split works [ran].
+
+### 3.2 Routines
+
+Square brackets mark optional parameters. "out" marks parameters written by the call.
+
+**Connection and database**
+
+| Routine | Returns |
+| --- | --- |
+| `slConnect( [server, port, mods, out outData] )` | int32 |
+| `slDisconnect( )` | |
+| `slOpen( [fileName, mods] )` | int32 |
+| `slClose( )` | |
+| `slAttach( fileName, asName, [mods] )` | int32 |
+| `slCopyDatabase( destination, [mods, database] )` | int32 |
+| `slIsOpen( )` | int32 |
+| `slGetHandle( [mods, set] )` | uinteger |
+| `slSetProcessMods( mods )` | |
+| `slPushDatabase( [out save] )`, `slPopDatabase( [save] )` | |
+
+**Running SQL**
+
+| Routine | Returns |
+| --- | --- |
+| `slExe( statement, [mods] )` | int32 |
+| `slExeBind( statement, bindDats, [mods] )` | int32 |
+| `slSel( statement, [set, mods] )` | int32 |
+| `slSelBind( statement, bindDats, [set, mods] )` | int32 |
+| `slSelAry( statement, out array( ), [mods] )` | int32 |
+| `slSelStr( statement, [mods] )` | string |
+| `slGetChangeCount( [mods] )` | int32 |
+| `slGetInsertID( )` | int64 |
+
+**Rows and fields**
+
+| Routine | Returns |
+| --- | --- |
+| `slGetRow( [set, mods] )` | int32 |
+| `slF( column, [set] )`, `slFN( name, [set] )` | string |
+| `slFX( column, [mods, set] )`, `slFNX( name, [mods, set] )` | string |
+| `slIsFieldNull( column, [set] )` | int32 |
+| `slGetColumnCount( [set] )`, `slGetColumnNumber( name, [set] )` | int32 |
+| `slGetColumnName( [column, set] )` | string |
+| `slCloseSet( [set] )` | |
+| `slGetUnusedSetNumber( )`, `slIsSetNumberValid( [set] )` | int32 |
+| `slPushSet( [set, out save] )`, `slPopSet( [set, save] )` | |
+
+**Building and converting**
+
+| Routine | Returns |
+| --- | --- |
+| `slBuildBindDat( data, [mods] )` | string |
+| `slBuildInsertOrUpdate( table, values, [columns, where] )` | string |
+| `slConvertDat( data, [mods] )` | string |
+
+**Information**
+
+| Routine | Returns |
+| --- | --- |
+| `slGetError( )` | string |
+| `slGetErrorNumber( )` | int32 |
+| `slGetStatus( request )` | string |
+| `slGetTableNames( [database] )`, `slGetTableColumnNames( table )` | string |
+| `slGetFieldDataTypes( statement )`, `slGetDatabaseAndFileNames( )` | string |
+| `slIsTableNameValid( table, [database] )`, `slIsDatabaseNameValid( [database] )` | int32 |
+| `slIsColumnNameValid( name, [set] )`, `slIsColumnNumberValid( column, [set] )` | int32 |
+
+**Server features**
+
+| Routine | Returns |
+| --- | --- |
+| `slSetRelNamedLocks( names, [mods, statement, set, selMods] )` | int32 |
+| `slGetFile( fileName, out data, [mods] )`, `slPutFile( fileName, data, [mods] )` | int32 |
+| `slRunProc( name, parm1, parm2, parm3, parm4, [mods] )` (all four parameters in and out) | int32 |
+| `slKill( connectionNumber )` | int32 |
+
+`slGetFile` and `slPutFile` also keep their special forms: INI sections and entries, reading or writing
+part of a file, and the `:LogNote:` name that writes to the server log.
+
+`AuxRutsA`, the separate encryption and compression entry point, is also kept.
+
+### 3.3 Additions
+
+Only what the old API has no place for. Programs that do not call these behave as before.
+
+| Routine | Purpose |
+| --- | --- |
+| `slSetCredentials( user, password, [certificateFile] )` | Login for the next `slConnect`. `certificateFile` trusts a private certificate |
+| `slOnError( handler )` | Called in place of the message box when an error would be shown |
+| ModChar `A` for `slConvertDat` and `slBuildBindDat` | Encrypt in the stronger format (section 7.2) |
+
+### 3.4 Behaviour that stays
+
+Golden values were captured from the original DLL for many of these [ran]. They become the first tests.
+
+- Error numbers -7 to -23, and positive SQLite codes.
+- `slGetError` text: `-7 = No open database`, `1 = near "selec": syntax error`.
+- `slOpen` turns foreign keys **on** unless `f` is given, and waits 10 seconds for a lock.
+- Set 0 closes itself before reuse. Duplicate column names give -13 unless `D` is given.
+- `C` on `slExe` gives -12 when no row changed.
+- `slFN` ignores case. An empty result makes `slSelAry` return an array with bounds `0:-1`.
+- `slSelStr` separates fields with character 8 and records with character 11.
+- State belongs to the calling thread: each thread has its own connection, database and sets.
+
+tiko has no `threadlocal` keyword [ran], so that state is held in an operating system thread slot
+and freed when the thread ends. A program using tiko's `spawn` or async tasks must keep a series of
+`sl*` calls on one thread, because a task may move between threads.
+
+### 3.5 Behaviour that changes
+
+Each of these goes in the migration guide.
+
+| Change | Reason |
+| --- | --- |
+| Remote change counts above 32,767 are correct | The original sends them in 16 bits. After updating 131,072 rows it returned 0 [ran] |
+| Remote `slExeBind` with several rows reports the first row that fails | The original returned 0 although the first row broke a primary key. Local mode returned 19 [ran] |
+| `slPutFile` without a position replaces the whole file | Decision D9. Writing `abc` over `0123456789` left `abc3456789` in local mode, but `abc` in remote mode [ran], so only local mode changes. To overwrite only the start, pass position 1 |
+| FTS3 and R-Tree tables do not work | Decision D7 (section 4.3) |
+| `REAL` values read as text show up to 17 digits | A third is `0.33333333333333332` in SQLite 3.54.0 and was `0.333333333333333` in 3.7.13 [ran] |
+| `slGetFile` refuses a database that is open in write-ahead mode | The copy could miss recent changes (section 5.5) |
+| Table names are always checked and quoted in internal SQL | The original builds some internal SQL from client text [read] |
+| `slSetProcessMods "L0"` and `"L1"` switch mode but load no DLL | Both modes are compiled in |
+| `slGetError` after a success is always `0 = No error` | The original gives several texts, depending on the call before [ran] |
+| Connection lists show the address the server sees | The original shows whatever the client sends [ran] |
+| "Retry?" boxes appear only in programs with a window | Console programs and services return the error |
+
+### 3.6 Errors shown to the user (D4)
+
+| Setting | Program with a window | Console program |
+| --- | --- | --- |
+| `e` (default) | message box, then exit with code 8 | print to stderr, then exit with code 8 |
+| `E` or `E0` | return the error | return the error |
+| `E1` | message box, then return | print to stderr, then return |
+| `E2` | OK/Cancel box; Cancel exits | ask if a person is at the console, otherwise return |
+
+The server never uses these paths. It always handles errors itself.
+
+---
+
+## 4. Structure
+
+### 4.1 Modules
+
+```
+   ported program          new program
+        |                       |
+   sl* API               typed async API (phase 7)
+        \                       /
+         +----- session -------+        one interface, two implementations
+         |                     |
+   local engine          network client
+         |                     |  TLS
+         |               network server ---- legacy 1.70 listener
+         |                     |
+         +------ engine -------+
+                   |
+              SQLite 3.54.0
+```
+
+| Module | Contents |
+| --- | --- |
+| `sqlitening` | The `sl*` routines, ModChar parsing, per-thread state, error display |
+| `engine` | Databases, statements, statement cache, binding, row encoding, file access |
+| `codec` | Compression, both encryption formats, BindDat, hexadecimal |
+| `wire` | Protocol messages and framing, shared by client and server |
+| `client` | Connecting, TLS, login, requests |
+| `server` | Listeners, sessions, locks, permissions, procs, admin, logging |
+| `legacy` | The 1.70 protocol, translated to the same server calls |
+
+Local and remote mode sit behind one `Session` interface. The `sl*` layer does not know which it is
+using. The server runs the same `engine` as local mode, so the two cannot drift apart.
+
+### 4.2 tiko features used
+
+| Feature | Where |
+| --- | --- |
+| `async` / `await`, `std/aio`, `async.RunLoops` | Server connections |
+| `async.Offload` | SQL and file work, off the event loops |
+| `Result` from `std/outcome` | Every internal error. Only the `sl*` layer turns one into a number |
+| Interfaces, generics, ownership and moves | `Session`; handles that close themselves; row buffers passed without copying |
+| `std/net`, `std/tls` | Client and server transport |
+| `std/config`, `std/logs`, `std/cli`, `std/json` | Settings, logs, command line, admin output |
+| `vendor/sqlite3`, `vendor/compression` | Database and zlib |
+| `tiko build`, `tiko test`, `tiko doc`, strict mode | Project tooling |
+
+### 4.3 SQLite features (D7)
+
+The project uses tiko's static `vendor/sqlite3` unchanged, so the server and clients are single files
+with no DLL beside them.
+
+The original's SQLite also had full-text search (FTS3) and R-Tree. tiko's static library has neither,
+and creating an FTS3, FTS4, FTS5 or R-Tree table fails [ran]. **These features are dropped.** A
+database made by the original DLL with both kinds of table was opened with tiko's SQLite [ran]:
+
+- It opens, and its ordinary tables work.
+- Statements that use an FTS3 or R-Tree table fail with `no such module: fts3` or `no such module: rtree`.
+- An insert into an ordinary table also fails if its trigger writes to such a table.
+- `pragma integrity_check` reports nothing wrong, so `check-db` must look for these tables itself.
+
+`check-db` lists the affected tables and triggers, so the owner finds out before switching.
+
+The original's build also had column metadata enabled. Its source never calls those functions [read], so
+no routine is affected.
+
+### 4.4 Package layout
+
+One package holds all the modules and the server program. This was built and run [ran]:
+
+```
+sqlitening/
+    tiko.toml               one package, with the server as a build target
+    sqlitening/             the public sl* module
+    engine/  codec/  wire/  client/  server/  legacy/
+    main/                   the sqlitening program
+```
+
+- A program lists the package under `[dependencies]` and imports `sqlitening/sqlitening`.
+- A plain `#import "sqlitening"` looks for source in the package's top folder, whose name must match the
+  module [ran]. The package store names that folder by version [read], so the short form cannot work.
+- SQLite's own names do not leak into the program that imports the package [ran].
+
+---
+
+## 5. Server
+
+### 5.1 Handling connections
+
+- A few event loops own all sockets. An idle connection costs memory, not a thread.
+- Each request runs as **one job** on the worker pool, and its connection waits for the result. A
+  connection has one job at a time, so its database handle is never used by two threads at once.
+- A hop to the pool and back takes about **9.5 µs**. A cached single-row lookup takes about 0.15 µs
+  [ran]. So the server never hops per row: one job fills a whole chunk.
+- The pool is limited to 256 threads [read]. The server sets its own lower limit on running jobs.
+- When a client disconnects or a time limit passes, `sqlite3_interrupt` stops the running query.
+
+### 5.2 Waiting for a locked database
+
+A worker thread must not sit waiting for a lock, or enough waiting clients could block everyone,
+including the client that holds the lock. So:
+
+1. SQLite's own wait time is set to zero on the server.
+2. A statement that returns "busy" gives its worker back.
+3. The connection waits without a thread, with growing delays, and tries again until its timeout.
+4. Statements in one `slExe` run one at a time, so only the blocked one is repeated.
+5. `B` on `slSel` starts again from the `Begin`, as documented for the original.
+6. Cases where waiting cannot help (`SQLITE_BUSY_SNAPSHOT`) fail at once.
+
+### 5.3 Returning rows
+
+The original sends the first chunk at once. It then writes the rest to a temporary file while holding a
+lock shared by **all** connections. With a result of about 117 MB [ran]:
+
+| Request | Idle | While another client's result is written |
+| --- | --- | --- |
+| Small select | 15 ms | 11 ms |
+| New connection | 15.5 ms | 1,252 ms |
+| Second chunk of the large result | | 1,293 ms |
+
+Reading the result to the end does have one benefit: a slow client does not keep the database locked.
+
+The new server keeps that benefit and removes the cost:
+
+- The first chunk is sent as soon as it is full.
+- The worker keeps reading ahead into memory, up to a limit per connection.
+- Past that limit it uses that connection's own temporary file, with no shared lock.
+- The database is released when the query finishes, however slowly the client reads.
+
+### 5.4 Speed
+
+The original measured on this machine, against the new targets:
+
+| Measure, server and client on one machine | Original [ran] | Target |
+| --- | --- | --- |
+| Single-row `slSel` and `slGetRow`, remote | 18 ms | under 0.25 ms |
+| The same in local mode | 0.09 ms | no slower |
+| 100,000 rows of 5 columns, remote | 0.36 s | under 0.15 s |
+| The same in local mode | 0.038 s | no slower |
+| Requests per second, 1 connection, without the client's delays | 63 | 4,000 |
+| Requests per second, 20 connections, without the client's delays | 259 | 20,000 |
+| 1,000 idle connections | not measured | under 100 MB |
+
+The delay is waiting, not work. The client sleeps 15 ms before it collects a reply, and the server
+sleeps between checks for the next request. The server alone takes 15.7 ms per request, so unmodified
+programs on the new server lose the server's share but keep the client's. They will gain little on
+single requests. Ported programs gain the full amount.
+
+These are targets, not results. Each connection also caches prepared statements (64 by default).
+
+### 5.5 Database settings
+
+- Databases **created** by the new server use write-ahead logging, so readers and a writer do not
+  block each other.
+- Existing databases keep the mode they have. The setting is stored in the file, and other programs
+  may be using it. An admin command converts them.
+- `slGetFile` refuses a database that is open in this mode, because recent changes may be in a second file.
+  `slCopyDatabase`, which uses SQLite's backup function, is the right call.
+
+### 5.6 Files and permissions
+
+- All paths stay below one data folder. The original rejects `:`, `..` and a leading `\`. The new
+  check resolves the full path first, so links and Linux paths are covered too.
+- The per-file password table (FACT) keeps its rules: `*`, `!`, blank, `%` for read-only and `>` for
+  procs. `slPutFile` still works only on listed files.
+- The server's settings, key and account files are kept outside the data folder, so no client can read them.
+- `ATTACH` inside SQL is stopped by SQLite's own authorizer, not by searching the text. This caught
+  an `ATTACH` hidden behind a comment, and `VACUUM INTO` as well [ran].
+- `load_extension` is off unless the administrator names the allowed libraries. The original enables
+  it for every client [read].
+
+### 5.7 Named locks
+
+Same rules and waiting behaviour, held in memory rather than in SQL tables. Waiting clients are
+served in order. A connection's locks are released when it ends, for any reason.
+
+### 5.8 Procs and exits
+
+- `slRunProc` calls a 64-bit library (`.dll` or `.so`) with a small C interface. A tiko helper module
+  hides the details. Existing PowerBASIC proc and exit DLLs must be ported.
+- The naming stays: one letter for the library, then the entry name.
+- Exits stay: connect, disconnect, access, open, start, stop.
+- Libraries must be listed in the settings file. They run inside the server, so a crash in one stops
+  it. The guide will say this plainly.
+
+### 5.9 Settings
+
+`sqlitening.toml`:
+
+```toml
+[server]
+address = "127.0.0.1"
+port = 51235
+data = "data"
+maxConnections = 0          # 0 = no limit
+idleMinutes = 30
+chunkKB = 500
+createDatabases = false
+
+[tls]
+certificate = "server.pem"
+key = "server.key"
+
+[legacy]                    # the 1.70 protocol
+enabled = false
+address = "127.0.0.1"
+port = 51234
+allow = [ "192.168.1.0/24" ]
+
+[files]
+"orders.db3" = { passwords = [ "secret" ], readOnly = [ "viewer" ] }
+```
+
+`sqlitening import-config SQLiteningServer.cfg` converts an existing settings file, including the
+password table.
+
+**Ports.** The new protocol uses 51235, and the old one keeps 51234. Unmodified programs then need no
+change. A ported program that passes 51234 explicitly must change it, and the error message will say so.
+
+### 5.10 Running and administering
+
+One program, `sqlitening`:
+
+| Command | Purpose |
+| --- | --- |
+| `serve` | Run in the console |
+| `service install`, `remove`, `start`, `stop` | Windows service. On Linux, `install` writes a systemd unit |
+| `user add`, `remove`, `list` | Accounts |
+| `cert create` | Make a private certificate |
+| `status`, `connections`, `locks`, `kill`, `reload` | Manage a running server. `--json` for scripts |
+| `import-config`, `check-db`, `convert-text` | Migration tools (section 8) |
+
+`cert create` is needed because tiko's TLS module cannot make certificates [read]. One small routine
+builds the certificate itself. The key and signature come from Windows CNG, or OpenSSL on Linux.
+Certificates made this way on both systems pass OpenSSL's checks and work with tiko's TLS [ran].
+
+---
+
+## 6. Network protocol
+
+The new protocol shares nothing with the original's.
+
+- **Header**, 16 bytes, little-endian: length (uint32), message type (uint16), flags (uint16),
+  request number (uint32), reserved (uint32).
+- **Hello**: both sides send the protocol versions they support and pick the highest in common. The
+  original demands the same version on both sides, so every upgrade must happen at once.
+- **Login** follows, and nothing else is accepted before it, including admin requests.
+- **Rows** are sent in SQLite's own types, not all as text. NULL is distinct from empty.
+- **Database handles never go over the network.** Messages use small numbers that belong to the
+  connection. The original sends raw memory addresses [ran]. In remote mode `slGetHandle` returns such a
+  number, which `slOpen` accepts from another thread of the same program, as before.
+- **Compression** is used only above a size limit, and only when it makes the message smaller.
+- **Writes** repeat until everything is sent. On Windows, one TLS write sends at most 16,384 bytes and
+  reports how many [ran].
+- **Limits** on message size are checked before memory is reserved.
+- `slOpen`'s work, a `Begin` and a first select can share one round trip.
+- If a connection drops, the call returns -18. It does not reconnect silently, because the open
+  transaction and the locks are gone.
+
+---
+
+## 7. Security
+
+### 7.1 Connections (D2)
+
+| Situation | Requirement |
+| --- | --- |
+| Same machine (`127.0.0.1`) | none |
+| Network address | TLS and at least one user account, or the server refuses to start |
+| Network address with `insecure = true` | allowed, with a warning in the log at every start |
+| Legacy listener | off by default. Limited by address list. No encryption is possible |
+
+- A private certificate is trusted by giving clients a copy of it. Ten cases between Windows and Linux,
+  with the server on each side, all behaved correctly [ran]: matching certificates connect with TLS 1.3 in
+  7 to 37 ms, and a missing certificate, a different one, or a wrong host name is refused.
+- Passwords are stored as salted PBKDF2-SHA-256 hashes, computed by the operating system's library.
+  600,000 rounds take about 90 ms on both systems [ran].
+- Users have a role: `reader`, `writer` or `admin`. Listing and killing connections needs `admin`. The
+  original lets a client that never logged in list all users and disconnect any of them [ran].
+- Repeated failed logins from one address are slowed down.
+- The legacy listener refuses admin requests, so `slKill` from an old program returns -8.
+
+### 7.2 Encrypted fields (D3)
+
+The original's format is AES in ECB mode with no integrity check. OpenSSL and zlib reproduce its
+output exactly [ran], so nothing about it is uncertain. It has two weaknesses: equal values encrypt to
+equal bytes, and tampering goes unnoticed.
+
+The first weakness is also a feature people may rely on. `Where Code = <encrypted value>` works only
+because equal values match. So:
+
+| ModChar | Writes | Read by 1.70 | Searchable |
+| --- | --- | --- | --- |
+| `N` (unchanged) | original format | yes | yes |
+| `A` (new) | AES-GCM with a random nonce and an 8-byte marker | no | no |
+| `D` (unchanged) | reads both, using the marker | | |
+
+A field with the new marker that fails its integrity check returns -17. It is never retried as the old
+format.
+
+All encryption comes from the operating system (Windows CNG) or OpenSSL. None is written here. AES-GCM
+and PBKDF2 gave the published test values on both systems, and an altered message was refused [ran]. On Linux
+that needs OpenSSL 3 at run time, which tiko's TLS already needs.
+
+---
+
+## 8. Migration
+
+### 8.1 Keeping a PowerBASIC program (D1)
+
+1. Install the new server and run `import-config`.
+2. Set `enabled = true` under `[legacy]`, and list the allowed addresses.
+3. Stop the old service and start the new one on port 51234.
+
+The legacy listener answers everything a 1.70 client can ask: selects, statements, binds, files, locks,
+procs and status. The protocol was captured, decoded and replayed from a separate client [ran].
+Appendix C describes it. Tests will run original clients against both servers and compare the results.
+
+Programs using clients older than 1.70 must first update to 1.70, as the original already requires.
+
+### 8.2 Porting a program to tiko
+
+| Step | Notes |
+| --- | --- |
+| `#INCLUDE "SQLitening.inc"` → `#import "sqlitening/sqlitening"` and `using sqlitening` | A dependency is always imported as package, then module (section 4.4) |
+| `$BS`, `$VT`, `$NUL` → `slBS`, `slVT`, `slNUL` | |
+| `%SQLitening_…` → the same name without `%` | |
+| Join strings with `&` | |
+| The rest of the program | Ordinary PowerBASIC to tiko work, outside this project |
+
+The four original examples (A to D) will be ported and shipped side by side with their originals.
+
+### 8.3 Existing databases
+
+- SQLite 3.54.0 opens files made by 3.7.13. `check-db` runs an integrity check and lists anything that
+  needs attention, including FTS3 and R-Tree tables, which no longer work (section 4.3).
+- **Text encoding is the main risk.** PowerBASIC strings are usually Windows ANSI, and SQLite stores
+  whatever bytes it receives. A name stored as ANSI is not valid UTF-8. `slF` returns it unchanged, but
+  converting it to `ustring` replaces each accented letter with `�` [ran].
+- `convert-text` finds such columns, shows samples, and converts a **copy** of the database. It must not
+  run while old programs still use the database, since they expect ANSI.
+
+---
+
+## 9. Implementation plan
+
+Each phase ends with something that works and can be reviewed. Later phases do not start until the
+"done when" line is met.
+
+### Phase 0: settle the unknowns
+
+| Item | Result |
+| --- | --- |
+| Original in remote mode: behaviour, speed, protocol | Done: sections 3.5, 5.3, 5.4 and appendix C |
+| TLS with private certificates, Windows and Linux | Done: section 7.1 |
+| Certificates, AES-GCM and password hashing from system libraries | Done: sections 5.10, 7.1 and 7.2 |
+| One package with several modules | Done: section 4.4. The publishing check still needs the real GitHub address |
+| Create the repository: Unlicense, `.gitignore`, `.gitattributes`, `tiko.toml`, scripts | **Open.** Waits for the author |
+
+Not covered: the original's server exits, procs and named-lock waiting, the shipped server program
+itself, and connections between two physical machines.
+
+### Phase 1: engine and codecs
+
+`engine` and `codec`, tested directly.
+
+*Done when:* golden values from the original match for encryption, compression and BindDat.
+
+### Phase 2: `sl*` in local mode
+
+All routines, ModChars, error handling, per-thread state. Examples A to D ported.
+
+*Done when:* the same script of calls gives the same results from the original DLL and the new package,
+except for the differences in section 3.5. **This is the first usable release.**
+
+### Phase 3: server and network client
+
+Protocol, event loops, worker pool, lock waiting, row streaming, named locks, files, permissions.
+
+*Done when:* the phase 2 script passes unchanged in remote mode, and the targets in section 5.4 are
+met or revised with measurements.
+
+### Phase 4: security and operation
+
+TLS, accounts, roles, settings, `import-config`, Windows service, systemd, admin commands, logs.
+
+*Done when:* a server can be installed on clean Windows and Linux machines from the written guide alone.
+
+### Phase 5: legacy protocol (D1)
+
+*Done when:* the original example programs, unmodified, run against the new server and give the same
+results as against the original server.
+
+### Phase 6: procs, exits, migration tools, documentation
+
+Includes the API reference, migration guide and server guide. *Done when:* version 1.0 is ready.
+
+### Phase 7: typed async API (D6)
+
+Connections, statements and rows as objects, with typed columns and `await`.
+
+---
+
+## 10. Testing
+
+| Kind | What it does |
+| --- | --- |
+| Comparison | One list of calls runs through the original DLL (a PowerBASIC program) and the new package. Results are compared as text |
+| Golden files | Recorded original results, so everyday tests need no PowerBASIC |
+| Protocol | Truncated, oversized and random messages. The server must refuse them and keep running |
+| Concurrency | Many clients reading, writing, locking and disconnecting mid-query, followed by an integrity check |
+| Security | Path escapes, requests before login, read-only passwords, role limits |
+| Speed | A short benchmark, compared with the phase 0 baseline |
+
+Tests use only databases they create themselves.
+
+---
+
+## 11. Risks
+
+| Risk | Response |
+| --- | --- |
+| The legacy protocol has details the source does not make obvious | Basic traffic is captured and decoded (appendix C). Procs, exits and lock waiting are not. Keep phase 5 separate, so it cannot delay the rest |
+| tiko is before 1.0 and may change | Pin the compiler version. Report problems upstream |
+| A user's database depends on FTS3 or R-Tree | `check-db` reports it. The migration guide says so at the start |
+| Users rely on behaviour nobody wrote down | Comparison tests, and an early local-mode release for feedback |
+| A proc library crashes the server | Only listed libraries load. A separate process is possible later |
+
+---
+
+## Appendix A: stored formats
+
+**BindDat**, repeated per value: length of data plus one (uint32, little-endian), a type letter, the
+data. Types: `B` blob, `T` text, `i` integer, `I` 64-bit integer, `D` double, `Z` null. Numbers are
+stored as text.
+
+| Input | Bytes |
+| --- | --- |
+| `abc`, `T` | `04000000 54 616263` |
+| `12`, `i` | `03000000 69 3132` |
+| null, `Z` | `01000000 5A` |
+
+**Encryption**: AES-ECB, PKCS#7 padding, key of 16, 24 or 32 raw bytes. With key `0123456789ABCDEF`,
+`hello world` gives `FE06BA86F7520BEA8B80318E1A4CD76C`.
+
+**Compression**: original length (uint32, little-endian), then a zlib stream.
+`hello hello hello hello` gives `17000000 789CCB48CDC9C957C8402701680308B1`.
+
+**Both**: compressed first, then encrypted.
+
+## Appendix B: error numbers
+
+| No. | Meaning | No. | Meaning |
+| --- | --- | --- | --- |
+| -7 | No open database | -16 | Cannot connect |
+| -8 | Access denied | -17 | Invalid key, or not found |
+| -9 | File does not exist | -18 | Send or receive error |
+| -10 | File open, get or put error | -19 | Invalid string or request |
+| -11 | Lock timeout | -20 | Error at server |
+| -12 | No changed rows | -21 | Miscellaneous error |
+| -13 | Invalid column name or number | -22 | Too many connections |
+| -14 | Invalid set number | -23 | Version conflict |
+| -15 | Attach is invalid | above 0 | SQLite's own code |
+
+## Appendix C: the 1.70 network protocol
+
+Captured between the original client and server, and replayed from a separate program [ran], except where
+marked. All numbers are little-endian.
+
+**Request**: total length (uint32), flags (uint8), request code (int16), value 1 (uint32), value 2
+(uint32), data. The fixed part is 15 bytes.
+
+**Reply**: total length (uint32), flags (uint8), result (int16), and then, only if there is something to
+return, value 1 (uint32) and data. The shortest reply is 7 bytes.
+
+**Flag 1** means compressed: original length (uint32), then a zlib stream. A request compresses its data
+only [read]. A reply compresses everything after the flags, including the result.
+
+**Connect** (16) sends `17000` as value 1, and `user`, `computer` and `address` separated by character 8.
+The result was 0 both for success and for a wrong version, so value 1 decides: -1 for success, -23 for a
+different version. The data is the
+connection number as text.
+
+**Open** (17) returns the database handle as value 1. Later requests send it as value 1.
+
+**Select** (0) sends the set number as value 2, then the statement and the ModChars, each with a uint32
+length in front. The reply holds:
+
+1. length of the column names (uint32), then the names, separated by NUL
+2. length of the chunk (uint32), then the rows
+3. a uint32: 0 for the last chunk, otherwise the position of the next one
+
+Each row is its length (uint32), then for each column a length byte and the value as text. 254 means NULL.
+255 means that a uint32 length follows [read].
+
+**Get chunk** (3) sends the handle, the set number and the position. Its result is -1 when it succeeds.
+
+**Bind** (2) sends the number of values per row, then the statement length, the statement with a NUL, and
+the BindDats.
+
+**Admin** (23) sends 1 reload [read], 2 list, 3 kill or 4 versions as value 1. Kill sends the connection
+number as data. The victim is disconnected the next time the server checks its connection.
+
+**Before connecting**, any request other than connect or admin gets -18, and the server closes the
+connection.
+
+The client asks for the error text separately (request 6), which costs a second round trip.

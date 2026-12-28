@@ -1,0 +1,16 @@
+# Build output
+out/
+*.exe
+*.o
+*.log
+
+# Databases and keys made by tests or by a local server
+*.db3
+*.db3-journal
+*.db3-wal
+*.db3-shm
+*.pem
+*.key
+
+# Internal planning notes, never published
+REFACTOR_PLAN*.md

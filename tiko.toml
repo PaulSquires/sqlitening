@@ -1,0 +1,11 @@
+[package]
+name = "sqlitening"
+version = "0.1.0"
+description = "Client/server access to SQLite databases with the sl* calls of SQLitening"
+license = "Unlicense"
+repository = "https://github.com/PaulSquires/sqlitening"
+keywords = ["sqlite", "database", "client-server"]
+tiko = "0.2.4"
+
+[lang]
+strict = true
