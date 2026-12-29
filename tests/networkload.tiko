@@ -1,0 +1,162 @@
+#cmdline "-mt"
+#import "std/async"
+#import "std/containers"
+#import "sqlitening/sldb"
+#import "sqlitening/sqlitening"
+using containers
+using sqlitening
+'' Many clients at a server on another computer, and an exact count of what they did:
+''
+''     networkload SERVER USER CERTIFICATE PORT SECONDS      the password is in SQLITENING_PASSWORD
+''
+'' Half of them are threads with sl* calls, half are tasks of the typed API. It makes load.db3 anew.
+
+const CLIENTS = 10                      '' of each kind
+dim shared as float64 finish
+dim shared as int32 problems
+dim shared as int64 done( 0 to 2 * CLIENTS - 1 ), moved( 0 to 2 * CLIENTS - 1 ), requests( 0 to 2 * CLIENTS - 1 )
+dim shared as any ptr guard
+
+sub Problem( byref what as const string )
+    mutexlock( guard )
+    problems += 1
+    if problems <= 10 then print "FAILED  " & what
+    mutexunlock( guard )
+end sub
+
+function Connected( ) as boolean
+    slSetCredentials( command( 2 ), environ( "SQLITENING_PASSWORD" ), command( 3 ) )
+    if slConnect( command( 1 ), valint( command( 4 ) ), "S" ) <> 0 orelse slOpen( "load.db3", "C" ) <> 0 then
+        Problem( "connect: " & slGetError( ) )
+        return false
+    end if
+    return true
+end function
+
+'' Three kinds of work: a row of its own, a big text there and back, and a sum moved inside a transaction.
+sub Thread( byval number as any ptr )
+    dim as int32 me_ = cint( cast( integer, number ) )
+    if Connected( ) = false then exit sub
+    dim as int64 n = 0
+    do while timer < finish
+        n += 1
+        if slExe( "insert into L values( " & me_ & ", " & n & " )" ) = 0 then done( me_ ) += 1 else Problem( "insert: " & slGetError( ) )
+        dim as string big = string( 1000 + ( n * 7919 ) mod 60000, 65 + n mod 26 )
+        if slSelStr( "select '" & big & "'" ) <> big then Problem( "text: " & slGetError( ) )
+        requests( me_ ) += 2
+        if n mod 5 = 0 then
+            if slExe( "begin immediate" ) <> 0 then
+                Problem( "begin: " & slGetError( ) )
+            else
+                dim as int64 a = vallng( slSelStr( "select a from S" ) )
+                dim as int32 e = slExe( "update S set a = " & a + 1 & ", b = b - 1" )
+                if e = 0 then e = slExe( "commit" )
+                if e = 0 then moved( me_ ) += 1 else Problem( "transaction: " & slGetError( ) )
+            end if
+            requests( me_ ) += 4
+        end if
+        if n mod 50 = 0 then
+            slDisconnect( )
+            if Connected( ) = false then exit sub
+        end if
+    loop
+    slDisconnect( )
+end sub
+
+function Opt( ) as sldb.Options
+    dim as sldb.Options o
+    o.Server = command( 1 )
+    o.Port = valint( command( 4 ) )
+    o.User = command( 2 )
+    o.Password = environ( "SQLITENING_PASSWORD" )
+    o.CertificateFile = command( 3 )
+    o.Encrypt = true
+    return o
+end function
+
+async sub TypedClient( byval me_ as int32 )
+    dim as sldb.DatabaseResult d = await sldb.OpenDatabase( "load.db3", Opt( ) )
+    if d.IsOk( ) = false then
+        Problem( "typed open: " & d.Failure( ).Message( ) )
+        return
+    end if
+    dim as sldb.Database db = d.Value( )
+    dim as int64 n = 0
+    do while timer < finish
+        n += 1
+        dim as sldb.ExecResult e = await db.Exec( "insert into L values( ?, ? )", sldb.Params( ).Add( me_ ).Add( n ) )
+        if e.IsOk( ) then done( me_ ) += 1 else Problem( "typed insert: " & e.Failure( ).Message( ) )
+        dim as ustring big = string( 1000 + ( n * 7919 ) mod 60000, 65 + n mod 26 )
+        dim as sldb.OneResult r = await db.QueryOne( "select ?, ?", sldb.Params( ).Add( big ).Add( n / 7 ) )
+        dim as boolean same = false
+        if r.IsOk( ) andalso r.Value( ).HasValue( ) then
+            dim as sldb.Row w = r.Value( ).Value( )
+            same = cbool( w.AsText( 0 ) = big andalso w.AsFloat64( 1 ) = n / 7 )
+        end if
+        if same = false then Problem( "typed text" )
+        requests( me_ ) += 2
+        if n mod 5 = 0 then
+            dim as sldb.TransactionResult t = await db.Begin( )
+            if t.IsOk( ) = false then
+                Problem( "typed begin: " & t.Failure( ).Message( ) )
+            else
+                dim as sldb.Transaction tx = t.Value( )
+                dim as sldb.OneResult s = await tx.QueryOne( "select a from S" )
+                dim as int64 a = -1
+                if s.IsOk( ) andalso s.Value( ).HasValue( ) then a = s.Value( ).Value( ).AsInt64( 0 )
+                e = await tx.Exec( "update S set a = ?, b = b - 1", sldb.Params( ).Add( a + 1 ) )
+                dim as sldb.BoolResult c = await tx.Commit( )
+                if e.IsOk( ) andalso c.IsOk( ) then moved( me_ ) += 1 else Problem( "typed transaction" )
+            end if
+            requests( me_ ) += 4
+        end if
+        if n mod 7 = 0 then                                 '' given up at any moment; the database stays usable
+            discard await async.WithTimeout( 1 + n mod 9, db.QueryOne( "with recursive N( i ) as ( select 1 union all select i + 1 from N ) select count(*) from N" ) )
+        end if
+    loop
+end sub
+
+async sub AllTyped( )
+    dim as async.TaskGroup g
+    for i as int32 = CLIENTS to 2 * CLIENTS - 1
+        g.Start( TypedClient( i ) )
+    next
+    await g.JoinAll( )
+end sub
+
+sub Main( )
+    guard = mutexcreate( )
+    slSetProcessMods( "E0" )
+    if Connected( ) = false then exit sub
+    slExe( "pragma journal_mode = wal" )
+    if slExe( "drop table if exists L; drop table if exists S; create table L( who, n ); create table S( a, b ); insert into S values( 0, 0 )" ) <> 0 then
+        Problem( "tables: " & slGetError( ) )
+        exit sub
+    end if
+    dim as float64 started = timer
+    finish = started + valint( command( 5 ) )
+    dim as any ptr threads( 0 to CLIENTS - 1 )
+    for i as integer = 0 to CLIENTS - 1
+        threads( i ) = threadcreate( @Thread, cast( any ptr, i ), 1000000 )
+    next
+    async.RunSub( AllTyped( ) )
+    for i as integer = 0 to CLIENTS - 1
+        threadwait( threads( i ) )
+    next
+    dim as float64 took = timer - started
+
+    dim as int64 rows, sums, asked
+    for i as int32 = 0 to 2 * CLIENTS - 1
+        if vallng( slSelStr( "select count(*) from L where who = " & i ) ) <> done( i ) then Problem( "rows of client " & i )
+        if done( i ) = 0 then Problem( "client " & i & " did nothing" )
+        rows += done( i ) : sums += moved( i ) : asked += requests( i )
+    next
+    if slSelStr( "select a from S" ) <> str( sums ) orelse slSelStr( "select b from S" ) <> str( -sums ) then Problem( "the sum" )
+    if slSelStr( "pragma integrity_check" ) <> "ok" then Problem( "integrity check" )
+    slDisconnect( )
+    print 2 * CLIENTS & " clients, " & cint( took ) & " s: " & asked & " requests, " & cint( asked / took ) & " a second; " & rows & " rows, " & sums & " transactions"
+end sub
+
+Main( )
+print iif( problems = 0, "Every total is right.", problems & " FAILED" )
+end iif( problems = 0, 0, 1 )

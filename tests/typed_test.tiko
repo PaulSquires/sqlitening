@@ -354,6 +354,22 @@ end sub
 
 const FOREVER = "with recursive S( n ) as ( select 1 union all select n + 1 from S ) select count(*) from S"
 
+'' A statement that would run for ever, given up in every phase of being started.
+private async sub CheckEarlyCancels( byval given as sldb.Options )
+    dim as sldb.Options o = given
+    o.WaitMs = 3000
+    dim as sldb.Database db = await OpenOne( o, "early.db3" )
+    dim as float64 started = timer
+    for i as int32 = 1 to 150
+        dim as async.Task( of sldb.OneResult ) t = async.Start( db.QueryOne( FOREVER ) )
+        if i mod 5 > 0 then await async.Delay( i mod 5 - 1 )
+        t.Cancel( )
+        if timer - started > 20 then exit for
+    next
+    testing.ExpectEq( await One( db, "select 5" ), 5 )
+    testing.Expect( timer - started < 10 )
+end sub
+
 private async sub CheckCancelling( byval o as sldb.Options )
     dim as sldb.Database db = await OpenOne( o, "cancel.db3" )
     testing.ExpectEq( WhyExec( await db.Exec( "create table T( n )" ) ), 0 )
@@ -523,6 +539,7 @@ private sub CheckAll( byref o as const sldb.Options )
     async.RunSub( CheckTransactions( o ) )
     async.RunSub( CheckCancelling( o ) )
     async.RunSub( CheckCrowd( o ) )
+    async.RunSub( CheckEarlyCancels( o ) )
     async.RunSub( CheckStorm( o ) )
     async.RunSub( CheckEnds( o ) )
     async.RunSub( LeaveAMess( o ) )

@@ -59,7 +59,8 @@ type Conn
     as integer at                       '' where an SQL text or BindDats go on after a wait
     as int64 changed                    '' rows, by the request
     as boolean waitHelps
-    as boolean cancelled                '' the client no longer wants the answer
+    as int64 cancelId                   '' the last request that the client no longer wants
+    as boolean cancelled                '' it is this one
     as boolean isWorking
     '' What the client has open
     as ServerDb ptr dbs
@@ -166,8 +167,8 @@ sub Sweep( byval c as Conn ptr )
     loop
 end sub
 
-sub KillPosted( byval p as any ptr )
-    dim as int64 n = cast( int64, p )
+'' The connection with a number, on the loop this runs on.
+function ConnHere( byval n as int64 ) as Conn ptr
     dim as Conn ptr c
     dim as async.EventLoop ptr lp = async.CurrentLoop( )
     for i as int32 = 0 to loopCount - 1
@@ -176,7 +177,25 @@ sub KillPosted( byval p as any ptr )
     do while c <> nullptr andalso c->number <> n
         c = c->nextConn
     loop
+    return c
+end function
+
+sub KillPosted( byval p as any ptr )
+    dim as Conn ptr c = ConnHere( cast( int64, p ) )
     if c <> nullptr then ConnDrop( c )
+end sub
+
+'' Until the request has ended: SQLite forgets an interrupt that comes before its statement runs.
+async sub KeepInterrupting( byval number as int64, byval id as uint32 )
+    dim as int32 pause = 1
+    do
+        dim as Conn ptr c = ConnHere( number )
+        if c = nullptr then return
+        if c->isWorking = false orelse c->request.id <> id then return
+        InterruptJob( c )
+        await async.Delay( pause )
+        pause = iif( pause < 25, pause * 2, 50 )
+    loop
 end sub
 
 function KillNumber( byval n as int64 ) as boolean
@@ -271,14 +290,17 @@ async function ReadSome( byval c as Conn ptr, byval b as Array( of ubyte ) ) as 
     return await c->stream.Read( move( b ) )
 end function
 
-'' Only the request that is being carried out. It is still answered, as every request is.
+'' The request is still answered, as every request is. It may be waiting in the inbox: the two
+'' messages often come together. CarryOut then finds the number here.
 sub CancelRequest( byval c as Conn ptr, byref body as string )
     dim as wire.Unpacker q
     q.Load( body )
     dim as int64 id = q.Number( )
-    if c->isWorking = false orelse c->isLegacy orelse id <> c->request.id then exit sub
+    if q.IsWhole( ) = false orelse id <= 0 then exit sub
+    c->cancelId = id
+    if c->isWorking = false orelse id <> c->request.id then exit sub
     c->cancelled = true
-    InterruptJob( c )
+    discard async.StartSub( KeepInterrupting( c->number, c->request.id ) )
 end sub
 
 '' Reads messages and passes them on. Its end closes the inbox, which ends Serve.
@@ -588,7 +610,7 @@ async sub CarryOut( byval c as Conn ptr )
     c->isFramed = false
     c->at = 0
     c->changed = 0
-    c->cancelled = false
+    c->cancelled = cbool( c->request.id <> 0 andalso c->cancelId = c->request.id )
     c->answer = ""
     dim as BoolResult r = Done( )
     dim as wire.Packer quick
@@ -612,7 +634,13 @@ async sub CarryOut( byval c as Conn ptr )
             r = Refuse( SlFailure( SL_INVALID_KEY_OR_NOT_FOUND ) )
         end if
     case else
-        r = await RunJob( c, @RequestJob )
+        if c->cancelled andalso kind <> wire.MSG_FETCH then
+            r = Refuse( SlFailure( SQLITE_INTERRUPT_CODE, "interrupted" ) )
+        else
+            '' The client counts on a set being dropped when a fetch fails, so that one has to run.
+            if c->cancelled then discard async.StartSub( KeepInterrupting( c->number, c->request.id ) )
+            r = await RunJob( c, @RequestJob )
+        end if
         if kind = wire.MSG_EXEC orelse kind = wire.MSG_EXEC_BIND orelse kind = wire.MSG_SELECT then
             if c->hasLocks andalso WantsRelease( c->request.body ) then LocksReleaseAll( c )
         end if

@@ -10,6 +10,7 @@ using slerror
 '' What each message does. These run on the thread pool, one at a time for each connection.
 
 const SQLITE_BUSY_CODE = 5
+const SQLITE_INTERRUPT_CODE = 9
 const SQLITE_READ_ONLY_CODE = 8
 
 '' -------------------------------------------------------------- open databases

@@ -839,7 +839,7 @@ tested: a library as part of the Windows service, `convert-text` on a real datab
 
 Connections, statements and rows as objects, with typed columns and `await`. [TYPED.md](TYPED.md) is the guide.
 
-**Built 2026-12-28**, before 1.0 is released, at the author's wish. `tiko test` passes 108 tests on Windows (debug
+**Built 2026-12-28**, before 1.0 is released, at the author's wish. `tiko test` passes 109 tests on Windows (debug
 and release) and on Linux x86-64 [ran]. The typed API's own checks run three times: on a file, at a server, and at
 one with encryption and a login.
 
@@ -863,8 +863,21 @@ one with encryption and a login.
 | Insert 100,000 rows with `ExecMany` | 0.11 s | 0.14 s | 0.09 s | 0.11 s |
 | Selects per second, 20 databases in one thread | 55,000 | 48,000 | 70,000 | 44,000 |
 
-Named locks, files, Procs and column encryption have no typed calls. Not tested: two physical machines, a pulled
-cable, macOS.
+Named locks, files, Procs and column encryption have no typed calls. Not tested: a pulled cable, a server on macOS.
+
+**A client on another computer.** `tests/network_mac.sh` runs a server on Windows and the clients on a Mac:
+`tests/networkcheck.tiko`, and `tests/networkload.tiko` with ten threads of `sl*` calls and ten typed tasks. It ran
+through an ssh tunnel and then directly over the network, with TLS and a login [ran]. The direct way needs a rule in the
+Windows firewall. The clients compile on macOS unchanged.
+
+- It found a fault that one machine never showed: a cancel message that came together with its request, or just
+  before the statement ran, had no effect. The statement went on for ever, and the client gave up after 30 s. The
+  server now remembers such a message and repeats the interrupt until the request ends; so does the typed API on
+  files. `tests/server_test.tiko` sends both messages in one piece.
+- After that, 20 clients directly for 30 s: 6,160 requests, and every total was right. A stopped server was noticed at
+  the next request.
+- The times were those of the network, which had a round trip of 32 to 168 ms by `ping`: 10.5 ms for a small select,
+  0.24 s for 100,000 rows.
 
 ---
 

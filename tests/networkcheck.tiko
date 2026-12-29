@@ -1,5 +1,11 @@
 #cmdline "-mt"
+#import "std/async"
+#import "std/containers"
+#import "std/outcome"
+#import "sqlitening/sldb"
 #import "sqlitening/sqlitening"
+using containers
+using outcome
 using sqlitening
 '' The client of docs/CHECK-1.0.md:
 ''
@@ -9,6 +15,7 @@ using sqlitening
 '' "" for USER and CERTIFICATE: no login. The server must allow new databases, or have a check.db3.
 
 dim shared as int32 mistakes
+dim shared as string password
 
 sub Tell( byref what as const string, byval good as boolean, byref more as const string = "" )
     if good = false then mistakes += 1
@@ -19,6 +26,62 @@ function Ms( byval since as double, byval times as int32 = 1 ) as string
     dim as int64 hundredths = clngint( ( timer - since ) * 100000 / times )
     return hundredths \ 100 & "." & right( "0" & ( hundredths mod 100 ), 2 ) & " ms"
 end function
+
+async function Selects( byval db as sldb.Database, byval count as int32 ) as int32
+    dim as int32 good = 0
+    for i as int32 = 1 to count
+        dim as sldb.OneResult r = await db.QueryOne( "select ?", sldb.Params( ).Add( i ) )
+        if r.IsOk( ) andalso r.Value( ).HasValue( ) then if r.Value( ).Value( ).AsInt64( 0 ) = i then good += 1
+    next
+    return good
+end function
+
+'' The same server through the typed API.
+async sub Typed( )
+    dim as sldb.Options o
+    o.Server = command( 1 )
+    o.Port = valint( command( 4 ) )
+    o.User = command( 2 )
+    o.Password = password
+    o.CertificateFile = command( 3 )
+    o.Encrypt = cbool( len( command( 2 ) ) > 0 )
+    dim as float64 t = timer
+    dim as async.TaskGroup( of int32 ) g
+    dim as sldb.Database db
+    for i as int32 = 1 to 5
+        dim as sldb.DatabaseResult d = await sldb.OpenDatabase( "check.db3", o )
+        if d.IsOk( ) = false then
+            Tell( "typed: open", false, d.Failure( ).Message( ) )
+            return
+        end if
+        db = d.Value( )
+        g.Start( Selects( db, 200 ) )
+    next
+    Tell( "typed: open 5 databases", true, Ms( t ) )
+    t = timer
+    await g.JoinAll( )
+    dim as int32 good = 0
+    for i as int32 = 0 to g.Count( ) - 1
+        good += g.Item( i ).Result( )
+    next
+    Tell( "typed: 1000 selects, 5 at a time", cbool( good = 1000 ), Ms( t ) )
+
+    '' Left without Commit: rolled back.
+    scope
+        dim as sldb.TransactionResult x = await db.Begin( )
+        if x.IsOk( ) then discard await x.Value( ).Exec( "delete from T" )
+    end scope
+    dim as sldb.OneResult r = await db.QueryOne( "select count(*) from T" )
+    dim as boolean kept = false
+    if r.IsOk( ) andalso r.Value( ).HasValue( ) then kept = cbool( r.Value( ).Value( ).AsInt64( 0 ) > 0 )
+    Tell( "typed: a transaction is rolled back", kept )
+
+    t = timer
+    dim as Optional( of sldb.OneResult ) late = await async.WithTimeout( 200, db.QueryOne( _
+        "with recursive N( i ) as ( select 1 union all select i + 1 from N ) select count(*) from N" ) )
+    dim as int32 after = await Selects( db, 1 )
+    Tell( "typed: an endless query is interrupted", cbool( late.HasValue( ) = false andalso after = 1 andalso timer - t < 5 ), Ms( t ) )
+end sub
 
 if len( command( 1 ) ) = 0 then
     print "networkcheck SERVER [USER CERTIFICATE] [PORT] [wait]"
@@ -32,6 +95,7 @@ if len( command( 2 ) ) > 0 then
     open cons for input as #f
     if eof( f ) = false then line input #f, pw
     close #f
+    password = pw
     slSetCredentials( command( 2 ), pw, command( 3 ) )
 end if
 
@@ -69,6 +133,8 @@ if e = SQLitening_InvalidStringOrRequest then
 else
     Tell( "a Proc", cbool( e = 0 andalso a = 88 ), slGetError( ) )
 end if
+
+async.RunSub( Typed( ) )
 
 if command( 5 ) = "wait" then
     print "Now stop the server or pull the cable. Asking every second ..."

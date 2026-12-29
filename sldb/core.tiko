@@ -26,6 +26,7 @@ using slerror
 '' still in the queue is then forgotten; one being carried out is interrupted.
 
 const SQLITE_BUSY_CODE = 5
+const SQLITE_INTERRUPT_CODE = 9
 const FIRST_BLOCK = 32000               '' bytes: small, so that the first rows are there soon
 const NEXT_BLOCK = 256000
 
@@ -73,6 +74,7 @@ type Op
     as boolean more
     '' Its owner
     as boolean done, abandoned, hasWaiter
+    as boolean undoing                  '' must not be interrupted any more
     as async.Resumer waiter
 end type
 
@@ -229,6 +231,9 @@ function LocalJob( byval op as SharedPtr( of Op ) ) as BoolResult
     dim as DbCore ptr c = o->core.Get( )
     dim as BoolResult r = Done( )
     o->waitHelps = false
+    if o->abandoned andalso o->stage = 0 andalso ( o->kind = OP_EXEC orelse o->kind = OP_MANY orelse o->kind = OP_SELECT ) then
+        return Refuse( SlFailure( SQLITE_INTERRUPT_CODE, "interrupted" ) )
+    end if
     select case o->kind
     case OP_OPEN
         dim as int32 flags = engine.OPEN_NEVER_WAIT
@@ -286,6 +291,7 @@ async function RunLocal( byval op as SharedPtr( of Op ) ) as BoolResult
     loop
     if r.IsOk( ) = false andalso o->kind = OP_MANY andalso o->stage > 0 then
         '' Its own op: this one's owner may be gone.
+        o->undoing = true
         dim as SharedPtr( of Op ) undo = NewOp( o->core, OP_EXEC )
         undo.Get( )->sql = "rollback to sldb_many; release sldb_many"
         discard await async.Offload( of BoolResult, SharedPtr( of Op ) )( @LocalJob, undo )
@@ -552,6 +558,23 @@ sub StartPump( byref core as const SharedPtr( of DbCore ) )
     discard async.StartSub( Pump( held ) )
 end sub
 
+'' Until the op has ended: SQLite forgets an interrupt that comes before its statement runs.
+'' It keeps nothing alive: a task that is started while its loop ends is never destroyed.
+async sub KeepInterrupting( byval weak as WeakPtr( of Op ) )
+    dim as int32 pause = 1
+    do
+        scope
+            dim as SharedPtr( of Op ) op = weak.Lock( )
+            if op.IsNull( ) then return
+            dim as DbCore ptr c = op.Get( )->core.Get( )
+            if c->running.Get( ) <> op.Get( ) orelse op.Get( )->undoing then return
+            c->db.Interrupt( )
+        end scope
+        await async.Delay( pause )
+        pause = iif( pause < 25, pause * 2, 50 )
+    loop
+end sub
+
 '' The owner of an op has been cancelled.
 sub Abandon( byval o as Op ptr )
     dim as DbCore ptr c = o->core.Get( )
@@ -572,13 +595,16 @@ sub Abandon( byval o as Op ptr )
         if cu <> o->cur.Get( ) andalso cu->finished = false andalso cu->unwanted = false then exit sub
     next
     if IsRemote( c->opt ) = false then
-        c->db.Interrupt( )
+        c->db.Interrupt( )                      '' now, because the loop may be ending
+        discard async.StartSub( KeepInterrupting( WeakPtr( of Op )( c->running ) ) )
     elseif c->link.isOpen then
-        if c->link.isWriting then c->link.cancelAsked = true else discard async.StartSub( SendCancel( o->core, c->link.lastId ) )
+        if c->link.isWriting then c->link.cancelAsked = true else discard async.StartSub( SendCancel( WeakPtr( of DbCore )( o->core ), c->link.lastId ) )
     end if
 end sub
 
-async sub SendCancel( byval core as SharedPtr( of DbCore ), byval id as uint32 )
+async sub SendCancel( byval weak as WeakPtr( of DbCore ), byval id as uint32 )
+    dim as SharedPtr( of DbCore ) core = weak.Lock( )
+    if core.IsNull( ) then return
     dim as Link ptr k = @core.Get( )->link
     if k->isOpen = false orelse k->lastId <> id then return         '' answered meanwhile
     if k->isWriting then

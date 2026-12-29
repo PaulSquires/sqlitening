@@ -477,6 +477,53 @@ test "junk ends its own connection and nothing else"
     StopServer( )
 end test
 
+test "a cancel message stops its request at every moment, also when both come together"
+    StartServer( )
+    dim as wire.Packer o
+    o.Text( ":memory:" ) : o.Text( "" ) : o.Number( 0 ) : o.Number( 1000 )
+    dim as net.TcpStream s
+    testing.Require( RawConnect( s ) )
+    discard s.SetReadTimeout( 3000 )
+    testing.Expect( RawSend( s, Hello( ) & wire.Frame( wire.MSG_OPEN, 2, o.Bytes( ) ) ) )
+    dim as wire.Splitter sp
+    dim as wire.Header h
+    dim as string body
+    dim as ubyte b( 0 to 4095 )
+    dim as int64 db = 0
+    for i as uint32 = 2 to 200
+        if i > 2 then
+            dim as wire.Packer q, x
+            q.Number( db )
+            q.Text( "with recursive c(x) as (select 1 union all select x+1 from c) select count(*) from c" )
+            q.Number( 0 )
+            x.Number( i )
+            dim as string request = wire.Frame( wire.MSG_EXEC, i, q.Bytes( ) ), cancel = wire.Frame( wire.MSG_CANCEL, 0, x.Bytes( ) )
+            if i mod 2 = 0 then
+                testing.Expect( RawSend( s, request & cancel ) )
+            else
+                testing.Expect( RawSend( s, request ) )
+                dim as float64 t = timer + ( i mod 40 ) / 20000
+                do while timer < t : loop
+                testing.Expect( RawSend( s, cancel ) )
+            end if
+        end if
+        do until h.Id = i
+            dim as int64 n = s.Read( @b( 0 ), 4096 ).ValueOr( 0 )
+            testing.Require( cbool( n > 0 ) )
+            sp.Add( @b( 0 ), n )
+            do while sp.TakeMessage( h, body ) : loop
+        loop
+        testing.ExpectEq( cast( int32, h.Kind ), cast( int32, iif( i = 2, wire.MSG_DONE, wire.MSG_FAILED ) ) )
+        if i = 2 then
+            dim as wire.Unpacker u
+            u.Load( body )
+            db = u.Number( )
+        end if
+    next
+    discard s.Close( )
+    StopServer( )
+end test
+
 test "a client that goes away stops its query, and one that does not read does not hold up stopping"
     StartServer( )
     dim as wire.Packer o
