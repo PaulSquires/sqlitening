@@ -3,7 +3,7 @@
 Status: **all phases built, 2026-12-28: the `sl*` calls work in local mode and through the new server,
 with encryption and accounts, Procs and exits, and as a Windows service. Unmodified programs can use it with
 the 1.70 DLLs. It also runs as a systemd service.
-New programs have a second, typed API with `await`. Before version 1.0 the guides need a test on clean machines (section 9).**
+New programs have a second, typed API with `await`. Version 1.0 does not wait for the tests that are left (section 9).**
 
 Section 2 records those decisions. The rest of the document follows them.
 
@@ -816,7 +816,7 @@ Not tested: two physical machines, clients on Windows versions before 11.
 
 Includes the API reference, migration guide and server guide. *Done when:* version 1.0 is ready.
 
-**Built 2026-12-28; version 1.0 waits for the tests below.** `tiko test` passes 103 tests on Windows (debug and
+**Built 2026-12-28.** `tiko test` passes 103 tests on Windows (debug and
 release) and on Linux x86-64 [ran].
 
 - **The original's samples**, SQLiteningProcsA and B, are ported. An unmodified PowerBASIC program called both the
@@ -832,8 +832,10 @@ release) and on Linux x86-64 [ran].
 - **`import-config`** converts the passwords of Procs too.
 - [API.md](API.md), [MIGRATING.md](MIGRATING.md) and [SERVER.md](SERVER.md) are written.
 
-Before 1.0: the list in [CHECK-1.0.md](CHECK-1.0.md), with clean machines and two physical ones. Also not
-tested: a library as part of the Windows service, `convert-text` on a real database of a user, macOS.
+The author decided on 2026-12-28 that version 1.0 does not wait for the rest of [CHECK-1.0.md](CHECK-1.0.md). So these
+are not tested: the guides on clean machines, a server on a physical Linux computer, a database and a PowerBASIC program
+that are in real use. Two physical computers were tested with a Mac, as phase 7 tells. Also not
+tested: a library as part of the Windows service.
 
 ### Phase 7: typed async API (D6)
 

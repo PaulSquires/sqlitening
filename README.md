@@ -4,7 +4,11 @@ SQLitening gives a program one small set of `sl*` calls that work the same on a 
 database and on a server shared by many users. This is a new implementation, written in
 [tiko](https://tiko-lang.net), of the original SQLitening for PowerBASIC by Fred Meier.
 
-**Status: in development.** The `sl*` calls work on local databases and through the new server, on
+**Status: 1.0 beta.** Everything planned for 1.0 is there, and its tests pass. What is missing is experience with
+databases and programs in real use: please try yours, **on a copy of the database**, and
+[report](https://github.com/PaulSquires/sqlitening/issues) what goes wrong.
+
+The `sl*` calls work on local databases and through the new server, on
 Windows and on Linux x86-64. Connections over a network are encrypted and need a login.
 Unmodified PowerBASIC programs can use the server with their old DLLs, if it is told to allow them. Procs and
 exits work, written in tiko. The server runs as a Windows service or under systemd on Linux. The design and the plan are in
@@ -25,7 +29,24 @@ loop
 slClose( )
 ```
 
-To use a server, start one, and connect before `slOpen`. The rest of the program stays the same.
+## Install
+
+**The server** needs no compiler. Take the package for Windows or Linux from the
+[releases](https://github.com/PaulSquires/sqlitening/releases) and follow [docs/SERVER.md](docs/SERVER.md). Programs in
+PowerBASIC can use it [as they are](docs/MIGRATING.md).
+
+**For a program in tiko** (0.2.4 or later), add the package in the folder with the program's `tiko.toml`:
+
+```
+tiko add --git https://github.com/PaulSquires/sqlitening --tag v1.0.0-beta.1 --as sqlitening
+```
+
+Build it with `-mt`, or put `#cmdline "-mt"` in its first line.
+
+## With a server
+
+Start one, and connect before `slOpen`. The rest of the program stays the same. To build the server yourself,
+use the first line here; the packages have it ready.
 
 ```
 tiko -O2 main/main.tiko -x sqlitening.exe

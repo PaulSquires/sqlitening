@@ -1,5 +1,7 @@
 # Checks before version 1.0
 
+**Version 1.0 no longer waits for this list** (2026-12-28). It stays for whoever wants to do it.
+
 What is left to test needs clean machines, and a person who follows the guide. Part 1 takes most of the time; do it
 once on Windows and once on Linux.
 
@@ -68,4 +70,4 @@ On a **copy** of a database that is in use, with [MIGRATING.md](MIGRATING.md), s
 - The times from lines 9, 12 and 13.
 - `logs/sqlitening.log` of a server that did not work. It has names of users and addresses, but no passwords.
 
-Version 1.0 is ready when every line is ticked and no guide needs a guess.
+The list is done when every line is ticked and no guide needs a guess.
