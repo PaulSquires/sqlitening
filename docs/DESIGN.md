@@ -863,7 +863,7 @@ one with encryption and a login.
 | Insert 100,000 rows with `ExecMany` | 0.11 s | 0.14 s | 0.09 s | 0.11 s |
 | Selects per second, 20 databases in one thread | 55,000 | 48,000 | 70,000 | 44,000 |
 
-Named locks, files, Procs and column encryption have no typed calls. Not tested: a pulled cable, a server on macOS.
+Named locks, files, Procs and column encryption have no typed calls. Not tested: a server on macOS.
 
 **A client on another computer.** `tests/network_mac.sh` runs a server on Windows and the clients on a Mac:
 `tests/networkcheck.tiko`, and `tests/networkload.tiko` with ten threads of `sl*` calls and ten typed tasks. It ran
@@ -878,6 +878,23 @@ Windows firewall. The clients compile on macOS unchanged.
   the next request.
 - The times were those of the network, which had a round trip of 32 to 168 ms by `ping`: 10.5 ms for a small select,
   0.24 s for 100,000 rows.
+
+**A cable pulled out.** `tests/network_cut.sh` cuts the network between two private networks on Linux, and
+`tests/network_mac.sh ... cut` turns the WLAN of a Mac off for 75 seconds, with the server on Windows [ran].
+
+- It found that the server never noticed. It kept the open transaction and the named locks of a client that was cut
+  off until `idleMinutes`, 30 at first, and nobody else could write to that database. Now the system asks a client that
+  has been quiet for 15 s for a sign of life, and the connection fails after 30 s without one (`server/lost.tiko`).
+- `std/aio` has no call for this, so `server/lost.tiko` relies on how it lays out a socket. When a new tiko changes
+  that, the server says at its first connection that it can not notice a loss, or the two tests above fail.
+- A shorter loss does no harm: after 17 s the transaction went on and was committed [ran].
+
+| After the cut [ran] | Linux to Linux | Mac to Windows |
+| --- | --- | --- |
+| Others can write, and set the lost client's named lock | 28 s | 27 s |
+| The server has let go of all lost connections | 30 s | 30 s |
+| A client that asks every second gets error -18 | 41 s | 19 s |
+| A client in the middle of rows gets it | 30 s | 30 s |
 
 ---
 

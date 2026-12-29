@@ -168,6 +168,8 @@ sub Adopt( byval p as any ptr )
     discard async.StartSub( Serve( c ) )
 end sub
 
+dim shared as boolean toldLoss
+
 async sub AcceptAll( byval lis as aio.TcpListener, byval isLegacy as boolean )
     dim as int32 turn = 0
     do
@@ -184,6 +186,10 @@ async sub AcceptAll( byval lis as aio.TcpListener, byval isLegacy as boolean )
             continue do
         end if
         discard c->stream.SetNoDelay( true )
+        if NoticeLoss( c->stream ) = false andalso toldLoss = false then
+            toldLoss = true
+            LogLine( "This system does not tell when a client is cut off; its locks then stay until idleMinutes" )
+        end if
         dim as net.NetResultAddr a = c->stream.PeerAddress( )
         if a.IsOk( ) then
             c->address = a.Value( ).Ip.ToString( )

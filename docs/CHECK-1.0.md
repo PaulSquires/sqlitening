@@ -42,7 +42,7 @@ again with the server on Linux. Follow step 4 of the guide, but use `networkchec
 | 10 | The same with a wrong password | "Access denied" | ☐ | ☐ |
 | 11 | `networkcheck SERVER` | It can not connect, because it does not know the certificate | ☐ | ☐ |
 | 12 | `networkcheck SERVER ann server.pem 51235 wait`. When it says so, stop the service | It notices the broken connection. Write down after how long | ☐ | ☐ |
-| 13 | The same, but cut the network: pull the cable, or turn off the WLAN. Wait up to 20 minutes | The same. This may take long; the time is what we want to know | ☐ | ☐ |
+| 13 | The same, but cut the network: pull the cable, or turn off the WLAN. Leave it so for a minute | The same, within a minute. Then the network again, and line 9 works | ☐ | ☐ |
 
 ## 3. A real database of version 1.70
 

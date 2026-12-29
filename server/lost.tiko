@@ -1,0 +1,50 @@
+#module "server"
+#import "std/aio"
+#import "std/async"
+'' A client whose cable was pulled says nothing, and so does one that is just idle. Without this the
+'' server would keep the locks and the open transaction of the first until it has been idle for too
+'' long, and nobody else could write. So the system asks a quiet client's system for a sign of life.
+
+const LOST_QUIET = 15                   '' seconds without anything before it asks
+const LOST_EVERY = 5                    '' then every so often
+const LOST_TIMES = 3                    '' and after so many without an answer the connection fails
+const LOST_UNSENT = 30                  '' seconds that sent data may be without a receipt
+
+#ifdef TIKO_OS_WINDOWS
+extern "Windows"
+    declare function OsSetSocket alias "setsockopt" ( byval s as uinteger, byval level as int32, byval nm as int32, byval v as const any ptr, byval cb as int32 ) as int32
+end extern
+#else
+extern "c"
+    declare function OsSetSocket alias "setsockopt" ( byval s as int32, byval level as int32, byval nm as int32, byval v as const any ptr, byval cb as uint32 ) as int32
+end extern
+#endif
+
+'' std/aio has no call for this and does not tell the socket. This is how its record begins.
+type SocketRecord
+    as async.ReactorOp rop
+    as integer fd
+end type
+
+function SetOne( byval fd as integer, byval level as int32, byval nm as int32, byval v as int32 ) as boolean
+    return cbool( OsSetSocket( fd, level, nm, @v, 4 ) = 0 )
+end function
+
+'' False: the system refused, and only the idle limit is left.
+function NoticeLoss( byref s as const aio.TcpStream ) as boolean
+    if s.s = nullptr then return false
+    dim as integer fd = cast( const SocketRecord ptr, s.s )->fd
+#if defined( TIKO_OS_WINDOWS )
+    '' SO_KEEPALIVE, TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_KEEPCNT, TCP_MAXRT
+    return cbool( SetOne( fd, &hffff, 8, 1 ) andalso SetOne( fd, 6, 3, LOST_QUIET ) andalso SetOne( fd, 6, 17, LOST_EVERY ) _
+        andalso SetOne( fd, 6, 16, LOST_TIMES ) andalso SetOne( fd, 6, 5, LOST_UNSENT ) )
+#elseif defined( TIKO_OS_MACOS )
+    '' SO_KEEPALIVE, TCP_KEEPALIVE, TCP_KEEPINTVL, TCP_KEEPCNT, TCP_RXT_CONNDROPTIME
+    return cbool( SetOne( fd, &hffff, 8, 1 ) andalso SetOne( fd, 6, &h10, LOST_QUIET ) andalso SetOne( fd, 6, &h101, LOST_EVERY ) _
+        andalso SetOne( fd, 6, &h102, LOST_TIMES ) andalso SetOne( fd, 6, &h80, LOST_UNSENT ) )
+#else
+    '' SO_KEEPALIVE, TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_KEEPCNT, TCP_USER_TIMEOUT in milliseconds
+    return cbool( SetOne( fd, 1, 9, 1 ) andalso SetOne( fd, 6, 4, LOST_QUIET ) andalso SetOne( fd, 6, 5, LOST_EVERY ) _
+        andalso SetOne( fd, 6, 6, LOST_TIMES ) andalso SetOne( fd, 6, 18, LOST_UNSENT * 1000 ) )
+#endif
+end function

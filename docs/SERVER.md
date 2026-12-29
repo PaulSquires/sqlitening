@@ -119,6 +119,12 @@ Windows made for the service's account, in `C:\Windows\ServiceProfiles`.
 - To back up a database while the server runs, use `slCopyDatabase`. Copying the file itself can miss
   recent changes.
 
+## Clients that are cut off
+
+When a client's network fails or its computer is switched off, the server notices after about 30 seconds. It then rolls
+back that client's open transaction and releases its locks, so that others can go on. A shorter failure does no harm. The
+client gets error -18 at its next call, and has to connect again.
+
 ## Procs and exits
 
 Procs are functions of your own that clients call with `slRunProc`. Exits are asked when clients connect and use files.

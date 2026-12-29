@@ -1,0 +1,156 @@
+#cmdline "-mt"
+#import "std/async"
+#import "sqlitening/sldb"
+#import "sqlitening/sqlitening"
+using sqlitening
+'' What happens when the network between a client and its server is cut:
+''
+''     networkcut hold SERVER USER CERTIFICATE PORT     the client; the password is in SQLITENING_PASSWORD
+''     networkcut watch PORT SECONDS                    at the server, started when the network is cut
+''
+'' "hold" says READY when it has everything open. It must then be cut off. It tells how long after the
+'' last answer each kind of client got an error. "watch" tells when the server has let go of the locks.
+
+dim shared as any ptr guard
+guard = mutexcreate( )
+dim shared as int32 readyCount, wrong
+
+sub Say( byref what as const string )
+    mutexlock( guard )
+    print time( ) & "  " & what
+    mutexunlock( guard )
+end sub
+
+function Seconds( byval since as float64 ) as string
+    return str( cint( ( timer - since ) * 10 ) / 10 ) & " s"
+end function
+
+sub Ready( )
+    mutexlock( guard )
+    readyCount += 1
+    if readyCount = 4 then print "READY"
+    mutexunlock( guard )
+end sub
+
+function Connected( ) as boolean
+    slSetCredentials( command( 3 ), environ( "SQLITENING_PASSWORD" ), command( 4 ) )
+    if slConnect( command( 2 ), valint( command( 5 ) ), "S" ) = 0 andalso slOpen( "cut.db3", "C" ) = 0 then return true
+    Say( "FAILED  connect: " & slGetError( ) )
+    wrong += 1
+    return false
+end function
+
+'' Asks every second.
+sub Polls( byval unused as any ptr )
+    if Connected( ) = false then exit sub
+    Ready( )
+    dim as float64 t = timer
+    do while slSelStr( "select 1" ) = "1"
+        t = timer
+        sleep 1000, 1
+    loop
+    Say( "sl* client: error " & Seconds( t ) & " after the last answer: " & slGetError( ) )
+    if slGetErrorNumber( ) <> SQLitening_SendOrReceiveError then wrong += 1
+end sub
+
+'' Is in the middle of an answer, most of the time.
+sub Loads( byval unused as any ptr )
+    if Connected( ) = false then exit sub
+    Ready( )
+    dim as float64 t = timer
+    do
+        dim as int64 rows = 0
+        if slSel( "with recursive c( n ) as ( select 1 union all select n + 1 from c where n < 100000 ) select n, hex( randomblob( 50 ) ) from c" ) <> 0 then exit do
+        do while slGetRow( )
+            rows += 1
+            if rows mod 1000 = 0 then t = timer
+        loop
+        if rows < 100000 then exit do
+    loop
+    Say( "sl* client in the middle of rows: error " & Seconds( t ) & " after the last rows: " & slGetError( ) )
+    if slGetErrorNumber( ) <> SQLitening_SendOrReceiveError then wrong += 1
+end sub
+
+async sub TypedPolls( )
+    dim as sldb.Options o
+    o.Server = command( 2 )
+    o.User = command( 3 )
+    o.Password = environ( "SQLITENING_PASSWORD" )
+    o.CertificateFile = command( 4 )
+    o.Port = valint( command( 5 ) )
+    o.Encrypt = true
+    dim as sldb.DatabaseResult d = await sldb.OpenDatabase( "cut.db3", o )
+    if d.IsOk( ) = false then
+        Say( "FAILED  typed connect: " & d.Failure( ).Message( ) )
+        wrong += 1
+        return
+    end if
+    dim as sldb.Database db = d.Value( )
+    Ready( )
+    dim as float64 t = timer
+    do
+        dim as sldb.OneResult r = await db.QueryOne( "select 1" )
+        if r.IsOk( ) = false then
+            Say( "typed client: error " & Seconds( t ) & " after the last answer: " & r.Failure( ).Message( ) )
+            if r.Failure( ).Number( ) <> SQLitening_SendOrReceiveError then wrong += 1
+            return
+        end if
+        t = timer
+        await async.Delay( 1000 )
+    loop
+end sub
+
+sub Hold( )
+    if Connected( ) = false then exit sub
+    slExe( "pragma journal_mode = wal; create table if not exists T( n )" )
+    dim as any ptr a = threadcreate( @Polls, nullptr, 1000000 ), b = threadcreate( @Loads, nullptr, 1000000 )
+    if slSetRelNamedLocks( "+Cut" ) <> 0 orelse slExe( "begin immediate; insert into T values( 1 )" ) <> 0 then
+        Say( "FAILED  locks: " & slGetError( ) )
+        wrong += 1
+    end if
+    Ready( )
+    async.RunSub( TypedPolls( ) )
+    threadwait( a )
+    threadwait( b )
+    '' The holder of the locks slept all the time. It must not believe that it still has them.
+    dim as float64 t = timer
+    dim as int32 e = slExe( "commit" )
+    Say( "holder of the locks: commit gives " & e & " after " & Seconds( t ) )
+    if e <> SQLitening_SendOrReceiveError then wrong += 1
+    slDisconnect( )
+end sub
+
+sub Watch( )
+    if slConnect( "localhost", valint( command( 2 ) ) ) <> 0 orelse slOpen( "cut.db3", "T100" ) <> 0 then
+        Say( "FAILED  watch: " & slGetError( ) )
+        wrong += 1
+        exit sub
+    end if
+    dim as boolean lockFree, writeFree, alone
+    dim as float64 t = timer
+    do while timer - t < valint( command( 3 ) ) andalso ( lockFree andalso writeFree andalso alone ) = false
+        if lockFree = false andalso slSetRelNamedLocks( "+Cut", "T1" ) = 0 then
+            lockFree = true
+            Say( "server: the named lock is free after " & Seconds( t ) )
+            slSetRelNamedLocks( "-Cut" )
+        end if
+        if writeFree = false andalso slExe( "begin immediate" ) = 0 then
+            writeFree = true
+            Say( "server: others can write after " & Seconds( t ) & "; rows of the lost transaction: " & slSelStr( "select count(*) from T" ) )
+            slExe( "rollback" )
+        end if
+        if alone = false andalso instr( slGetStatus( 2 ), slVT ) = 0 then
+            alone = true
+            Say( "server: all lost connections are gone after " & Seconds( t ) )
+        end if
+        sleep 250, 1
+    loop
+    if lockFree = false then Say( "FAILED  the named lock is still held after " & Seconds( t ) ) : wrong += 1
+    if writeFree = false then Say( "FAILED  nobody else can write after " & Seconds( t ) ) : wrong += 1
+    if alone = false then Say( "FAILED  lost connections are still there after " & Seconds( t ) ) : wrong += 1
+    slDisconnect( )
+end sub
+
+slSetProcessMods( "E0" )
+if command( 1 ) = "hold" then Hold( ) else Watch( )
+end iif( wrong = 0, 0, 1 )
