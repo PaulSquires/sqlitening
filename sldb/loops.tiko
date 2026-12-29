@@ -1,0 +1,103 @@
+#module "sldb"
+#import "std/async"
+#import "std/memory"
+using memory
+'' Which event loop is this? A loop's address does not tell: the next async.Run may have the same.
+'' So every loop that opens a database gets a mark, and a task that does nothing but sleep; when
+'' the loop ends it destroys the task, and that ends the mark.
+
+type LoopMark
+    as async.EventLoop ptr lp
+    as boolean alive
+end type
+
+type MarkEntry
+    as SharedPtr( of LoopMark ) mark
+    as MarkEntry ptr nextEntry
+end type
+
+dim shared as any ptr marksMutex
+dim shared as MarkEntry ptr firstMark
+marksMutex = mutexcreate( )
+
+'' Goes when the sleeping task does.
+type MarkKeeper
+    as SharedPtr( of LoopMark ) mark
+    declare destructor( )
+end type
+
+destructor MarkKeeper( )
+    mutexlock( marksMutex )
+    this.mark.Get( )->alive = false
+    dim as MarkEntry ptr ptr p = @firstMark
+    do while *p <> nullptr
+        if ( *p )->mark.Get( ) = this.mark.Get( ) then
+            dim as MarkEntry ptr gone = *p
+            *p = gone->nextEntry
+            delete gone
+            exit do
+        end if
+        p = @( *p )->nextEntry
+    loop
+    mutexunlock( marksMutex )
+end destructor
+
+type SleepForEver
+    as boolean unused
+    declare function GetAwaiter( ) as SleepForEver
+    declare function IsReady( ) as boolean
+    declare function Suspend( byref k as async.Resumer ) as boolean
+    declare sub Result( )
+end type
+
+function SleepForEver.GetAwaiter( ) as SleepForEver
+    return this
+end function
+
+function SleepForEver.IsReady( ) as boolean
+    return false
+end function
+
+function SleepForEver.Suspend( byref k as async.Resumer ) as boolean
+    return true
+end function
+
+sub SleepForEver.Result( )
+end sub
+
+async sub KeepMark( byval keeper as SharedPtr( of MarkKeeper ) )
+    dim as SleepForEver s
+    await s
+end sub
+
+'' The mark of the loop that is running here; a null pointer without one.
+function MarkOfLoop( ) as SharedPtr( of LoopMark )
+    dim as async.EventLoop ptr lp = async.CurrentLoop( )
+    dim as SharedPtr( of LoopMark ) r
+    if lp = nullptr then return r
+    mutexlock( marksMutex )
+    dim as MarkEntry ptr e = firstMark
+    do while e <> nullptr
+        if e->mark.Get( )->lp = lp then r = e->mark : exit do
+        e = e->nextEntry
+    loop
+    if r.IsNull( ) then
+        r = SharedPtr( of LoopMark )( new LoopMark )
+        r.Get( )->lp = lp
+        r.Get( )->alive = true
+        e = new MarkEntry
+        e->mark = r
+        e->nextEntry = firstMark
+        firstMark = e
+        dim as SharedPtr( of MarkKeeper ) keeper = SharedPtr( of MarkKeeper )( new MarkKeeper )
+        keeper.Get( )->mark = r
+        discard async.StartSub( KeepMark( keeper ) )
+    end if
+    mutexunlock( marksMutex )
+    return r
+end function
+
+function IsLoopOf( byref mark as SharedPtr( of LoopMark ) ) as boolean
+    if mark.IsNull( ) then return false
+    return cbool( mark.Get( )->alive andalso mark.Get( )->lp = async.CurrentLoop( ) )
+end function

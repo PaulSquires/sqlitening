@@ -99,6 +99,8 @@ public type Statement nomove
     '' Binds BindDats from byte position 'at' on, and moves 'at' past them: 'count' of them, or
     '' with count = 0 all there are. Parameters without one are null; one too many is a failure.
     declare function Bind( byref dats as const string, byref at as integer, byval count as int32 = 0 ) as BoolResult
+    '' The same with the bytes of a ValueWriter.
+    declare function BindValues( byref values as const string, byref at as integer, byval count as int32 = 0 ) as BoolResult
 
     '' Read these after the first NextRow: if the tables have changed since the SQL was prepared,
     '' that is when SQLite compiles it again, and "select *" may have other columns.

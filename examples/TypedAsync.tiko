@@ -1,0 +1,87 @@
+#cmdline "-mt"
+#import "std/async"
+#import "std/containers"
+#import "std/outcome"
+#import "sqlitening/sldb"
+using containers
+using outcome
+'' The typed API: many tasks on one thread, sharing one database.
+''
+'' From the folder that holds tiko.toml:   tiko -O2 examples/TypedAsync.tiko
+'' With a server on this computer, started with --create, give its name: TypedAsync localhost
+
+type Part
+    derive fields
+    as int64 id
+    as ustring description
+    as float64 price
+    as int32 stock
+    as sldb.OptionalText note           '' may be null
+end type
+
+'' One customer: takes a part when there is one left. False when there is none.
+async function Buy( byval db as sldb.Database, byval customer as int32, byval part as int64 ) as boolean
+    dim as sldb.TransactionResult t = await db.Begin( )
+    if t.IsOk( ) = false then print t.Failure( ).Message( ) : return false
+    dim as sldb.Transaction tx = t.Value( )
+    dim as sldb.OneResult r = await tx.QueryOne( "select stock from Parts where id = ?", sldb.Params( ).Add( part ) )
+    if r.IsOk( ) = false orelse r.Value( ).HasValue( ) = false then return false
+    '' Leaving without Commit rolls back, here and when this task is cancelled.
+    if r.Value( ).Value( ).AsInt64( "stock" ) = 0 then return false
+    await async.Delay( 1 )              '' other tasks run now, but none gets between these statements
+    dim as sldb.ExecResult e = await tx.Exec( "update Parts set stock = stock - 1 where id = ?", sldb.Params( ).Add( part ) )
+    if e.IsOk( ) then e = await tx.Exec( "insert into Orders( customer, part ) values( ?, ? )", sldb.Params( ).Add( customer ).Add( part ) )
+    if e.IsOk( ) = false then return false
+    dim as sldb.BoolResult c = await tx.Commit( )
+    return c.IsOk( )
+end function
+
+async function Main( ) as int32
+    dim as sldb.Options o
+    o.Create = true
+    o.Server = command( 1 )             '' "" opens a file here
+    dim as sldb.DatabaseResult opened = await sldb.OpenDatabase( "TypedAsync.db3", o )
+    if opened.IsOk( ) = false then print opened.Failure( ).Message( ) : return 1
+    dim as sldb.Database db = opened.Value( )
+
+    '' Without parameters one text may hold several statements.
+    dim as sldb.ExecResult e = await db.Exec( "drop table if exists Parts; drop table if exists Orders;" _
+        & " create table Parts( id integer primary key, description text, price real, stock integer, note text );" _
+        & " create table Orders( id integer primary key, customer integer, part integer )" )
+    if e.IsOk( ) = false then print e.Failure( ).Message( ) : return 1
+
+    dim as Array( of sldb.Params ) rows
+    rows.Push( sldb.Params( ).Add( "Truck tire" ).Add( 387.5 ).Add( 3 ).AddNull( ) )
+    rows.Push( sldb.Params( ).Add( "Oil filter" ).Add( 12.95 ).Add( 40 ).Add( "until May" ) )
+    e = await db.ExecMany( "insert into Parts( description, price, stock, note ) values( ?, ?, ?, ? )", rows )
+    if e.IsOk( ) = false then print e.Failure( ).Message( ) : return 1
+
+    '' Ten customers want one of three tires.
+    dim as async.TaskGroup( of boolean ) customers
+    for i as int32 = 1 to 10
+        customers.Start( Buy( db, i, 1 ) )
+    next
+    await customers.JoinAll( )
+    dim as int32 served = 0
+    for i as int32 = 0 to customers.Count( ) - 1
+        if customers.Item( i ).Result( ) then served += 1
+    next
+    print served; " of 10 got a tire"
+
+    '' Rows as they come, each into a type of this program.
+    for each await r in db.Query( "select * from Parts where price > ? order by id", sldb.Params( ).Add( 1.0 ) )
+        if r.IsOk( ) = false then print r.Failure( ).Message( ) : return 1
+        dim as Part p
+        dim as sldb.BoolResult filled = r.Value( ).Into( p )
+        if filled.IsOk( ) = false then print filled.Failure( ).Message( ) : return 1
+        print p.id; " "; p.description; p.price; ", in stock:"; p.stock; ", note: "; p.note.ValueOr( "none" )
+    next
+
+    '' A query that would never end is interrupted after 100 ms.
+    dim as Optional( of sldb.OneResult ) late = await async.WithTimeout( 100, db.QueryOne( _
+        "with recursive N( i ) as ( select 1 union all select i + 1 from N ) select count(*) from N" ) )
+    print iif( late.HasValue( ), "finished", "given up" )
+    return 0
+end function
+
+end async.Run( Main( ) )

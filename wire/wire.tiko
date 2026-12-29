@@ -11,7 +11,10 @@
 '' request has its number, and is MSG_DONE or MSG_FAILED. Nothing is trusted: a body is read with
 '' an Unpacker, which cannot go past its end.
 
-public const PROTOCOL_VERSION = 1
+'' Version 2 has typed rows and parameters, counts of changes in the answer, and MSG_CANCEL. A server
+'' takes both.
+public const PROTOCOL_VERSION = 2
+public const LOWEST_VERSION = 1
 public const DEFAULT_PORT = 51235
 public const HEADER_SIZE = 16
 public const MAGIC = "SQLitening"
@@ -27,10 +30,11 @@ public enum MessageKind
     MSG_OPEN                                    '' text file name and password, number OPEN_* flags, number busy ms -> number database
     MSG_OPEN_HANDLE                             '' number database of any connection, number busy ms or -1 -> number database
     MSG_CLOSE                                   '' number database; not answered
-    MSG_EXEC                                    '' number database, text SQL, number EXEC_* flags -> nothing
+    MSG_EXEC                                    '' number database, text SQL, number EXEC_* flags -> nothing, or with EXEC_COUNT as below
+    '' With EXEC_COUNT -> number rows changed, number last insert id
     MSG_EXEC_BIND                               '' number database, text SQL, text BindDats, number per row, number flags -> nothing
     '' Number database, number set (the client's choice, new each time), text SQL, text BindDats,
-    '' number begin (-1 none, 0 deferred, 1 immediate, 2 exclusive), number first chunk's bytes or 0, number flags
+    '' number begin (-1 none, 0 deferred, 1 immediate, 2 exclusive), number first chunk's bytes or 0, number EXEC_* flags
     '' -> number 1 if the SQL held a statement, number columns, each name, number 1 if more follows, text chunk
     MSG_SELECT
     MSG_FETCH                                   '' number set -> number 1 if more follows, text chunk
@@ -52,6 +56,7 @@ public enum MessageKind
     '' Number database or 0, text library, entry and password as in slRunProc, number parm1, number
     '' parm2, text parm3, text parm4 -> number the Proc's result, then the four parameters
     MSG_RUN_PROC
+    MSG_CANCEL                                  '' number request: interrupts it if it is being carried out; not answered
 
     MSG_DONE = 100
     MSG_FAILED                                  '' number error, text error
@@ -59,6 +64,9 @@ end enum
 
 public const EXEC_MUST_CHANGE = 1               '' no changed row is SL_NO_CHANGED_ROWS
 public const EXEC_RELEASE_LOCKS = 2             '' release named locks afterwards, also when it failed
+
+public const EXEC_TYPED = 4                     '' parameters, and rows, are typed values (engine/values.tiko)
+public const EXEC_COUNT = 8                     '' answer with the rows changed and the last insert id
 
 public const PUT_CREATE = 1
 public const PUT_CUT_OFF = 2

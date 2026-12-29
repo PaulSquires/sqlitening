@@ -1,0 +1,182 @@
+#module "engine"
+#import "vendor/sqlite3" link static
+#import "std/outcome"
+#import "sqlitening/slerror"
+using outcome
+using slerror
+'' Typed values as bytes: the rows and parameters of the typed API, here and on the network.
+''
+'' One byte says what a value is, with the numbers of ColumnKind. An integer follows as zigzag in
+'' groups of seven bits, lowest first; a float64 as its eight bytes; a text or blob as its length
+'' (groups of seven bits) and its bytes; nothing after null. No number goes through text, so a
+'' float64 arrives bit for bit.
+
+public type ValueWriter
+    declare sub AddNull( )
+    declare sub AddInt64( byval v as int64 )
+    declare sub AddFloat64( byval v as float64 )
+    declare sub AddText( byref utf8 as const string )
+    declare sub AddBlob( byval p as const any ptr, byval n as integer )
+    declare const function Bytes( ) as string
+    declare const function Count( ) as int32
+    declare sub Clear( )
+    '' For the engine itself
+    declare sub Need_( byval n as integer )
+    declare sub Unsigned_( byval v as uint64 )
+    declare sub Put_( byval kind as ColumnKind, byval p as const any ptr, byval n as integer )
+    declare const function Size_( ) as integer
+private:
+    as string m_buf                     '' larger than what is in it
+    as integer m_used
+    as int32 m_count
+end type
+
+public type Value
+    as ColumnKind Kind = COLUMN_NULL
+    as int64 Whole                      '' of an int64
+    as float64 Real                     '' of a float64
+    as integer First, Size              '' of a text or blob: where its bytes are, from 0
+end type
+
+sub ValueWriter.Need_( byval n as integer )
+    if this.m_used + n <= len( this.m_buf ) then exit sub
+    dim as integer size = iif( len( this.m_buf ) = 0, 64, len( this.m_buf ) * 2 )
+    if size < this.m_used + n then size = this.m_used + n
+    dim as string larger = space( size )
+    if this.m_used > 0 then fb_memcopy( larger[ 0 ], this.m_buf[ 0 ], this.m_used )
+    swap this.m_buf, larger
+end sub
+
+sub ValueWriter.Unsigned_( byval v as uint64 )
+    dim as ubyte ptr q = strptr( this.m_buf ) + this.m_used
+    do while v > 127
+        *q = ( v and 127 ) or 128
+        q += 1 : v shr= 7
+    loop
+    *q = v
+    this.m_used = q + 1 - cast( ubyte ptr, strptr( this.m_buf ) )
+end sub
+
+sub ValueWriter.Put_( byval kind as ColumnKind, byval p as const any ptr, byval n as integer )
+    this.Need_( n + 11 )
+    this.m_buf[ this.m_used ] = kind
+    this.m_used += 1
+    this.Unsigned_( n )
+    if n > 0 then fb_memcopy( this.m_buf[ this.m_used ], *cast( const ubyte ptr, p ), n )
+    this.m_used += n
+    this.m_count += 1
+end sub
+
+sub ValueWriter.AddNull( )
+    this.Need_( 1 )
+    this.m_buf[ this.m_used ] = COLUMN_NULL
+    this.m_used += 1
+    this.m_count += 1
+end sub
+
+sub ValueWriter.AddInt64( byval v as int64 )
+    this.Need_( 11 )
+    this.m_buf[ this.m_used ] = COLUMN_INT64
+    this.m_used += 1
+    this.Unsigned_( ( cast( uint64, v ) shl 1 ) xor cast( uint64, v shr 63 ) )
+    this.m_count += 1
+end sub
+
+sub ValueWriter.AddFloat64( byval v as float64 )
+    this.Need_( 9 )
+    this.m_buf[ this.m_used ] = COLUMN_FLOAT64
+    fb_memcopy( this.m_buf[ this.m_used + 1 ], v, 8 )
+    this.m_used += 9
+    this.m_count += 1
+end sub
+
+sub ValueWriter.AddText( byref utf8 as const string )
+    this.Put_( COLUMN_TEXT, strptr( utf8 ), len( utf8 ) )
+end sub
+
+sub ValueWriter.AddBlob( byval p as const any ptr, byval n as integer )
+    this.Put_( COLUMN_BLOB, p, n )
+end sub
+
+const function ValueWriter.Bytes( ) as string
+    return left( this.m_buf, this.m_used )
+end function
+
+const function ValueWriter.Count( ) as int32
+    return this.m_count
+end function
+
+const function ValueWriter.Size_( ) as integer
+    return this.m_used
+end function
+
+sub ValueWriter.Clear( )
+    this.m_used = 0
+    this.m_count = 0
+end sub
+
+'' The value at byte position 'at', which moves past it. False when the bytes are damaged.
+public function NextValue( byref b as const string, byref at as integer, byref v as Value ) as boolean
+    dim as integer total = len( b )
+    if at < 0 orelse at >= total then return false
+    dim as ubyte kind = b[ at ]
+    at += 1
+    select case kind
+    case COLUMN_NULL
+        v.Kind = COLUMN_NULL
+        return true
+    case COLUMN_FLOAT64
+        if total - at < 8 then return false
+        fb_memcopy( v.Real, b[ at ], 8 )
+        at += 8
+        v.Kind = COLUMN_FLOAT64
+        return true
+    case COLUMN_INT64, COLUMN_TEXT, COLUMN_BLOB
+    case else
+        return false
+    end select
+    dim as uint64 u = 0
+    dim as int32 shift = 0
+    dim as ubyte c
+    do
+        if at >= total orelse shift > 63 then return false
+        c = b[ at ]
+        at += 1
+        u or= culngint( c and 127 ) shl shift
+        shift += 7
+    loop while c > 127
+    v.Kind = cast( ColumnKind, kind )
+    if kind = COLUMN_INT64 then
+        dim as int64 half = cast( int64, u shr 1 )
+        v.Whole = iif( ( u and 1 ) = 1, not half, half )
+        return true
+    end if
+    if u > total - at then return false
+    v.First = at
+    v.Size = u
+    at += u
+    return true
+end function
+
+function Statement.BindValues( byref values as const string, byref at as integer, byval count as int32 ) as BoolResult
+    if this.m_p = nullptr then return Refuse( SL_NO_OPEN_DATABASE )
+    dim as sub cdecl( byval p as any ptr ) copyIt = cast( any ptr, -1 )       '' SQLITE_TRANSIENT
+    dim as int32 n = 0
+    do while at < len( values ) andalso ( count = 0 orelse n < count )
+        dim as Value v
+        if NextValue( values, at, v ) = false then return Refuse( SL_INVALID_STRING_OR_REQUEST )
+        n += 1
+        dim as int32 rc
+        dim as const zstring ptr p = strptr( values ) + v.First
+        select case v.Kind
+        case COLUMN_INT64   : rc = api.sqlite3_bind_int64( this.m_p->h, n, v.Whole )
+        case COLUMN_FLOAT64 : rc = api.sqlite3_bind_double( this.m_p->h, n, v.Real )
+        case COLUMN_TEXT    : rc = api.sqlite3_bind_text( this.m_p->h, n, p, v.Size, copyIt )
+        case COLUMN_BLOB    : rc = api.sqlite3_bind_blob( this.m_p->h, n, p, v.Size, copyIt )
+        case else           : rc = api.sqlite3_bind_null( this.m_p->h, n )
+        end select
+        if rc <> SQLITE_OK then return ConnRefuse( *this.m_conn, rc )
+    loop
+    if count > 0 andalso n < count andalso n > 0 then return Refuse( SL_INVALID_STRING_OR_REQUEST )   '' an unfinished row
+    return Done( )
+end function

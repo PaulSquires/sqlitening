@@ -1,8 +1,9 @@
 # SQLitening for tiko: design and implementation plan
 
-Status: **phases 0 to 6 built, 2026-12-28: the `sl*` calls work in local mode and through the new server,
+Status: **all phases built, 2026-12-28: the `sl*` calls work in local mode and through the new server,
 with encryption and accounts, Procs and exits, and as a Windows service. Unmodified programs can use it with
-the 1.70 DLLs. It also runs as a systemd service. Before version 1.0 the guides need a test on clean machines (section 9).**
+the 1.70 DLLs. It also runs as a systemd service.
+New programs have a second, typed API with `await`. Before version 1.0 the guides need a test on clean machines (section 9).**
 
 Section 2 records those decisions. The rest of the document follows them.
 
@@ -276,7 +277,7 @@ The server never uses these paths. It always handles errors itself.
 ```
    ported program          new program
         |                       |
-   sl* API               typed async API (phase 7)
+   sl* API                   sldb               typed and awaited: its own queue and client
         \                       /
          +----- session -------+        one interface, two implementations
          |                     |
@@ -292,6 +293,7 @@ The server never uses these paths. It always handles errors itself.
 | Module | Contents |
 | --- | --- |
 | `sqlitening` | The `sl*` routines, ModChar parsing, per-thread state, error display |
+| `sldb` | The typed API: rows, parameters, transactions, the queue of a database, an awaited client |
 | `engine` | Databases, statements, statement cache, binding, row encoding, file access |
 | `codec` | Compression, both encryption formats, BindDat, hexadecimal |
 | `slerror` | The one failure type of these modules: a number and its text |
@@ -310,6 +312,7 @@ using. The server runs the same `engine` as local mode, so the two cannot drift 
 | --- | --- |
 | `async` / `await`, `std/aio`, `async.RunLoops` | Server connections |
 | `async.Offload` | SQL and file work, off the event loops |
+| Async generators, `for each await`, awaitables of one's own, `derive fields` | `sldb` |
 | `Result` from `std/outcome` | Every internal error. Only the `sl*` layer turns one into a number |
 | Interfaces, generics, ownership and moves | `Session`; handles that close themselves; row buffers passed without copying |
 | `std/net`, `std/tls` | Client and server transport |
@@ -550,7 +553,10 @@ The new protocol shares nothing with the original's.
 - **One port** takes both kinds of connection. The first bytes show whether a client begins with TLS. A
   client uses TLS for every address but its own computer's, and never falls back to clear text.
 - **Rows** are sent as each value's length and its bytes as text, because the `sl*` calls give text. NULL
-  is distinct from empty. The typed API of phase 7 will need a second row format.
+  is distinct from empty.
+- **Version 2** adds what the typed API needs: rows and parameters whose values carry their type, with
+  numbers in binary (`engine/values.tiko`); the count of changes in the answer; and a message that
+  interrupts the request being carried out. A server takes versions 1 and 2. The `sl*` client needs only 1.
 - **Memory addresses never go over the network**, as they do in the original [ran]. Messages name a
   database by a random 63-bit number. In remote mode `slGetHandle` returns it, and `slOpen` accepts it
   from another connection, as before: knowing the number is the right to use the database.
@@ -831,7 +837,34 @@ tested: a library as part of the Windows service, `convert-text` on a real datab
 
 ### Phase 7: typed async API (D6)
 
-Connections, statements and rows as objects, with typed columns and `await`.
+Connections, statements and rows as objects, with typed columns and `await`. [TYPED.md](TYPED.md) is the guide.
+
+**Built 2026-12-28**, before 1.0 is released, at the author's wish. `tiko test` passes 108 tests on Windows (debug
+and release) and on Linux x86-64 [ran]. The typed API's own checks run three times: on a file, at a server, and at
+one with encryption and a login.
+
+- **One `Database` for both.** `OpenDatabase` takes a path, and `Options.Server` when it is at a server.
+- **A queue per database.** One task carries out what the others ask, in order. SQL runs on the thread pool; the
+  network client is awaited and uses no thread of its own. A wait for a locked database holds no thread either.
+- **A transaction is an object** that keeps other tasks out and rolls back when it goes. So a cancelled task can
+  leave nothing half done.
+- **Cancelling** interrupts the statement, here or at the server, unless another query is half read: SQLite
+  interrupts all statements of a connection together.
+- **Under load:** 15 tasks on 5 databases were started and cancelled at random for 12 seconds, about 4,800 tasks,
+  on files and at a server, on both systems. Every transaction was whole, and nothing stayed locked [ran]. This
+  found two faults, now fixed and in the tests: a task cancelled in the moment after its transaction began left it
+  open, and a cancel message could make the client wait in a busy loop.
+- **Memory** of client and server stays level over 40,000 to 140,000 requests of each kind, on Windows [ran].
+
+| One machine, `-O2` [ran] | File, Windows | Server, Windows | File, Linux (WSL) | Server, Linux (WSL) |
+| --- | --- | --- | --- | --- |
+| One row by its key | 0.05 ms | 0.07 ms | 0.06 ms | 0.13 ms |
+| Walk over 100,000 rows of 4 columns | 68 to 81 ms | 49 to 54 ms | 50 ms | 36 ms |
+| Insert 100,000 rows with `ExecMany` | 0.11 s | 0.14 s | 0.09 s | 0.11 s |
+| Selects per second, 20 databases in one thread | 55,000 | 48,000 | 70,000 | 44,000 |
+
+Named locks, files, Procs and column encryption have no typed calls. Not tested: two physical machines, a pulled
+cable, macOS.
 
 ---
 

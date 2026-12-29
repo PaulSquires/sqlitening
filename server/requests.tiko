@@ -186,7 +186,7 @@ function DoSelect( byval c as Conn ptr, byref q as wire.Unpacker, byref a as wir
     dim as string sql = q.Text( ), dats = q.Text( )
     dim as int32 begin = q.Number( )
     dim as int64 firstSize = q.Number( )
-    discard q.Number( )
+    dim as boolean typed = cbool( ( q.Number( ) and wire.EXEC_TYPED ) <> 0 )
     if q.IsWhole( ) = false orelse FindSet( c, id ) <> nullptr then return Refuse( SlFailure( SL_INVALID_STRING_OR_REQUEST ) )
     if d = nullptr then return Refuse( SlFailure( SL_NO_OPEN_DATABASE ) )
     if firstSize <= 0 then firstSize = FIRST_CHUNK
@@ -203,9 +203,10 @@ function DoSelect( byval c as Conn ptr, byref q as wire.Unpacker, byref a as wir
     d->users += 1
     mutexunlock( dbMutex )
     s->failure = SlFailure( 0 )
+    s->writer.Typed = typed
     dim as engine.BoolResult r = d->db.Prepare( s->st, sql )
     dim as integer at = 0
-    if r.IsOk( ) andalso len( dats ) > 0 then r = s->st.Bind( dats, at )
+    if r.IsOk( ) andalso len( dats ) > 0 then r = iif( typed, s->st.BindValues( dats, at ), s->st.Bind( dats, at ) )
     dim as boolean isEmpty = s->st.IsEmpty( )
     '' One that changes data waits until the other sets have their rows, like any other change.
     if r.IsOk( ) andalso isEmpty = false andalso s->st.IsReadOnly( ) = false then ReadAllSets( c )
@@ -275,7 +276,7 @@ function DoFetch( byval c as Conn ptr, byref q as wire.Unpacker, byref a as wire
     return r
 end function
 
-function DoExec( byval c as Conn ptr, byval bind as boolean, byref q as wire.Unpacker ) as BoolResult
+function DoExec( byval c as Conn ptr, byval bind as boolean, byref q as wire.Unpacker, byref a as wire.Packer ) as BoolResult
     dim as ServerDb ptr d = DbOf( c, q.Number( ) )
     dim as string sql = q.Text( ), dats
     dim as int32 perRow
@@ -289,9 +290,17 @@ function DoExec( byval c as Conn ptr, byval bind as boolean, byref q as wire.Unp
     ReadAllSets( c )
     '' c->at is where a run that was busy goes on, so that nothing is done twice.
     dim as engine.BoolResult r
-    if bind then r = d->db.ExecBind( sql, dats, perRow, @c->at ) else r = d->db.Exec( sql, @c->at )
+    if bind then
+        r = d->db.ExecBind( sql, dats, perRow, @c->at, cbool( ( flags and wire.EXEC_TYPED ) <> 0 ), @c->changed )
+    else
+        r = d->db.Exec( sql, @c->at, @c->changed )
+    end if
     if r.IsOk( ) = false then return Refuse( r.Failure( ) )
     if ( flags and wire.EXEC_MUST_CHANGE ) <> 0 andalso d->db.Changes( ) = 0 then return Refuse( SlFailure( SL_NO_CHANGED_ROWS ) )
+    if ( flags and wire.EXEC_COUNT ) <> 0 then
+        a.Number( c->changed )
+        a.Number( d->db.LastInsertId( ) )
+    end if
     return Done( )
 end function
 
@@ -428,8 +437,8 @@ function DoRequest( byval c as Conn ptr ) as BoolResult
     case wire.MSG_OPEN        : r = DoOpen( c, q, a )
     case wire.MSG_OPEN_HANDLE : r = DoOpenHandle( c, q, a )
     case wire.MSG_CLOSE       : DbClose( c, q.Number( ) )
-    case wire.MSG_EXEC        : r = DoExec( c, false, q )
-    case wire.MSG_EXEC_BIND   : r = DoExec( c, true, q )
+    case wire.MSG_EXEC        : r = DoExec( c, false, q, a )
+    case wire.MSG_EXEC_BIND   : r = DoExec( c, true, q, a )
     case wire.MSG_SELECT      : r = DoSelect( c, q, a )
     case wire.MSG_FETCH       : r = DoFetch( c, q, a )
     case wire.MSG_CLOSE_SET   : DropSet( c, q.Number( ) )

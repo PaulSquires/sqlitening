@@ -28,12 +28,14 @@ public type Database nomove
 
     '' Runs every statement in the SQL, in order, and stops at the first that fails. Rows are ignored.
     '' *at is then the byte position of that statement, from which a second call can go on.
-    declare function Exec( byref sql as const string, byval at as integer ptr = nullptr ) as BoolResult
+    '' *changed goes up by the rows changed, without those that triggers changed.
+    declare function Exec( byref sql as const string, byval at as integer ptr = nullptr, byval changed as int64 ptr = nullptr ) as BoolResult
     '' Runs one statement with BindDats. With perRow = 0 they are all for one run; otherwise the
     '' statement runs once for every perRow of them. Stops at the first run that fails: *at is then
     '' the byte position of that run's first BindDat, from which a second call can go on.
+    '' typed: dats has the bytes of a ValueWriter, not BindDats.
     declare function ExecBind( byref sql as const string, byref dats as const string, byval perRow as int32 = 0, _
-        byval at as integer ptr = nullptr ) as BoolResult
+        byval at as integer ptr = nullptr, byval typed as boolean = false, byval changed as int64 ptr = nullptr ) as BoolResult
     '' Makes st ready to step. SQL after the first statement is ignored.
     declare function Prepare( byref st as Statement, byref sql as const string ) as BoolResult
 
@@ -219,7 +221,13 @@ const function Database.IsOpen( ) as boolean
     return cbool( this.m_conn <> nullptr )
 end function
 
-function Database.Exec( byref sql as const string, byval at as integer ptr ) as BoolResult
+'' Before and after a statement: SQLite's own count stays as it was when a statement changes nothing.
+function ChangedBy( byref c as Connection, byval before as int64 ) as int64
+    if api.sqlite3_total_changes64( c.db ) = before then return 0
+    return api.sqlite3_changes64( c.db )
+end function
+
+function Database.Exec( byref sql as const string, byval at as integer ptr, byval changed as int64 ptr ) as BoolResult
     if this.m_conn = nullptr then return Refuse( SL_NO_OPEN_DATABASE )
     dim as const zstring ptr p = strptr( sql )
     dim as const zstring ptr start = p, finish = p + len( sql )
@@ -234,6 +242,7 @@ function Database.Exec( byref sql as const string, byval at as integer ptr ) as 
         if tail <= p then exit do                       '' SQL ends at a NUL, as in SQLite
         p = tail
         if h = nullptr then continue do                 '' a comment, or nothing between two ';'
+        dim as int64 before = api.sqlite3_total_changes64( this.m_conn->db )
         do
             rc = api.sqlite3_step( h )
         loop while rc = SQLITE_ROW
@@ -243,12 +252,14 @@ function Database.Exec( byref sql as const string, byval at as integer ptr ) as 
             return Fail( of boolean, SlFailure )( f )
         end if
         discard api.sqlite3_finalize( h )
+        if changed <> nullptr then *changed += ChangedBy( *this.m_conn, before )
         ran = true
     loop
     return Done( ran )
 end function
 
-function Database.ExecBind( byref sql as const string, byref dats as const string, byval perRow as int32, byval at as integer ptr ) as BoolResult
+function Database.ExecBind( byref sql as const string, byref dats as const string, byval perRow as int32, byval at as integer ptr, _
+                            byval typed as boolean, byval changed as int64 ptr ) as BoolResult
     if perRow < 0 then return Refuse( SL_INVALID_STRING_OR_REQUEST )
     dim as Statement st
     dim as BoolResult r = this.Prepare( st, sql )
@@ -257,12 +268,14 @@ function Database.ExecBind( byref sql as const string, byref dats as const strin
     if at = nullptr then at = @here
     do
         dim as integer nxt = *at
-        r = st.Bind( dats, nxt, perRow )
+        r = iif( typed, st.BindValues( dats, nxt, perRow ), st.Bind( dats, nxt, perRow ) )
         if r.IsOk( ) = false then return r
+        dim as int64 before = api.sqlite3_total_changes64( this.m_conn->db )
         do
             r = st.NextRow( )
             if r.IsOk( ) = false then return r
         loop while r.Value( )
+        if changed <> nullptr then *changed += ChangedBy( *this.m_conn, before )
         st.Reset( )
         *at = nxt
     loop while *at < len( dats )

@@ -1,0 +1,410 @@
+#module "sldb"
+#import "std/async"
+#import "std/containers"
+#import "std/memory"
+#import "std/outcome"
+#import "sqlitening/slerror"
+using containers
+using memory
+using outcome
+using slerror
+'' sldb -- typed, awaited access to SQLite databases, in a file or at a SQLitening server
+''
+''     #cmdline "-mt"
+''     #import "std/async"
+''     #import "sqlitening/sldb"
+''
+''     async function Main( ) as int32
+''         dim as sldb.DatabaseResult opened = await sldb.OpenDatabase( "orders.db3" )
+''         if opened.IsOk( ) = false then print opened.Failure( ).Message( ) : return 1
+''         dim as sldb.Database db = opened.Value( )
+''         for each await r in db.Query( "select Item, Price from Orders where Price > ?", sldb.Params( ).Add( 9.99 ) )
+''             if r.IsOk( ) = false then print r.Failure( ).Message( ) : exit for
+''             print r.Value( ).AsText( "Item"), r.Value( ).AsFloat64( "Price" )
+''         next
+''         return 0
+''     end function
+''
+'' Nothing runs until it is awaited or started. While one task waits the others go on; SQLite's own
+'' work is done on the thread pool, so a program needs -mt.
+''
+'' A Database is one connection. Tasks may share it: what they ask is done one after another, in
+'' the order of asking. To have things done at the same time, open more than one.
+''
+'' CANCELLING a task, as async.WithTimeout does, withdraws what it waits for. A statement that is
+'' being carried out is interrupted, and changes nothing; but it may just have finished. What a
+'' transaction has changed is rolled back when its last Transaction goes.
+
+public type Options
+    '' "" opens a file on this computer. A name or address connects to that server; "localhost" to
+    '' one on this computer.
+    as ustring Server
+    as int32 Port                               '' 0 is the default one
+    as ustring User, Password                   '' "" without a login
+    '' PEM file with a private certificate to trust; "" trusts what the system trusts.
+    as ustring CertificateFile
+    '' A connection to another computer is encrypted, or fails; one to this computer is not.
+    as boolean Plain                            '' do not encrypt, for a server that runs 'insecure'
+    as boolean Encrypt                          '' encrypt to this computer too
+    as int32 WaitMs = 30000                     '' for a server's answer; 0 waits for ever
+    as boolean SendUser = true, SendComputer = true
+    as ustring DatabasePassword                 '' of a file that the server gives one
+
+    as boolean Create                           '' make the file when it is not there
+    as boolean ReadOnly
+    as boolean ForeignKeys = true
+    as int32 BusyMs = 10000                     '' how long to wait for a lock that somebody else holds
+end type
+
+public type Changed
+    as int64 Rows                               '' without those that triggers changed
+    as int64 LastInsertId
+end type
+
+public enum TransactionKind
+    TRANSACTION_IMMEDIATE                       '' the right to write at once: it can not fail halfway for a lock
+    TRANSACTION_DEFERRED                        '' for reading; writing may then find the database locked
+    TRANSACTION_EXCLUSIVE
+end enum
+
+public type ExecResult as Result( of Changed, SlFailure )
+public type RowResult as Result( of Row, SlFailure )
+public type RowsResult as Result( of Array( of Row ), SlFailure )
+public type OneResult as Result( of Optional( of Row ), SlFailure )
+
+'' An SQL text to run again and again. SQLite prepares it once.
+public type Statement
+    declare const function Exec( byref p as const Params = Params( ) ) as async.Task( of ExecResult )
+    declare const function ExecMany( byref rows as const Array( of Params ) ) as async.Task( of ExecResult )
+    declare const function Query( byref p as const Params = Params( ) ) as async.AsyncStream( of RowResult )
+    declare const function QueryAll( byref p as const Params = Params( ) ) as async.Task( of RowsResult )
+    declare const function QueryOne( byref p as const Params = Params( ) ) as async.Task( of OneResult )
+    declare sub Set_( byref core as const SharedPtr( of DbCore ), byval tx as int64, byref sql as const ustring )     '' for this module
+private:
+    as SharedPtr( of DbCore ) m_core
+    as int64 m_tx
+    as string m_sql
+end type
+
+'' What a Transaction's copies share. The last one going rolls back what was not committed.
+type TxHold
+    as SharedPtr( of DbCore ) core
+    as int64 id
+    declare destructor( )
+end type
+
+'' An open transaction. Until it ends, what other tasks ask of the Database waits, up to BusyMs.
+'' So does this task when it asks the Database and not the Transaction.
+public type Transaction
+    declare const function Exec( byref sql as const ustring, byref p as const Params = Params( ) ) as async.Task( of ExecResult )
+    declare const function ExecMany( byref sql as const ustring, byref rows as const Array( of Params ) ) as async.Task( of ExecResult )
+    declare const function Query( byref sql as const ustring, byref p as const Params = Params( ) ) as async.AsyncStream( of RowResult )
+    declare const function QueryAll( byref sql as const ustring, byref p as const Params = Params( ) ) as async.Task( of RowsResult )
+    declare const function QueryOne( byref sql as const ustring, byref p as const Params = Params( ) ) as async.Task( of OneResult )
+    declare const function Prepare( byref sql as const ustring ) as Statement
+    '' When it fails because the database is locked the transaction is still open.
+    declare const function Commit( ) as async.Task( of BoolResult )
+    declare const function RollBack( ) as async.Task( of BoolResult )
+    declare sub Set_( byref core as const SharedPtr( of DbCore ), byval id as int64 )                 '' for this module
+private:
+    declare const function CoreOf( ) as SharedPtr( of DbCore )
+    as SharedPtr( of TxHold ) m_hold
+    as const TxHold ptr m_h
+end type
+
+public type TransactionResult as Result( of Transaction, SlFailure )
+
+'' An open database. Copies are the same one; it is closed when the last is gone, or by Close.
+public type Database
+    '' Without parameters the text may hold several statements; the first that fails ends it.
+    declare const function Exec( byref sql as const ustring, byref p as const Params = Params( ) ) as async.Task( of ExecResult )
+    '' One statement for each of the rows, all with the same number of values: all of them or none.
+    declare const function ExecMany( byref sql as const ustring, byref rows as const Array( of Params ) ) as async.Task( of ExecResult )
+    '' The rows as they are read, for 'for each await'. A failure is the last one. Leaving the walk
+    '' ends the query.
+    declare const function Query( byref sql as const ustring, byref p as const Params = Params( ) ) as async.AsyncStream( of RowResult )
+    declare const function QueryAll( byref sql as const ustring, byref p as const Params = Params( ) ) as async.Task( of RowsResult )
+    '' The first row, or None. What follows it is not read.
+    declare const function QueryOne( byref sql as const ustring, byref p as const Params = Params( ) ) as async.Task( of OneResult )
+    declare const function Prepare( byref sql as const ustring ) as Statement
+    declare const function Begin( byval kind as TransactionKind = TRANSACTION_IMMEDIATE ) as async.Task( of TransactionResult )
+    '' Rolls back an open transaction. Whatever is asked afterwards fails.
+    declare const function Close( ) as async.Task( of BoolResult )
+    declare sub Set_( byref core as const SharedPtr( of DbCore ) )                                    '' for this module
+private:
+    as SharedPtr( of DbCore ) m_core
+end type
+
+public type DatabaseResult as Result( of Database, SlFailure )
+
+'' ":memory:" is a database in memory. At a server, path is the file's name in its data folder.
+public async function OpenDatabase( byval path as ustring, byval o as Options = Options( ) ) as DatabaseResult
+    dim as SharedPtr( of DbCore ) core = SharedPtr( of DbCore )( new DbCore )
+    dim as DbCore ptr c = core.Get( )
+    c->mark = MarkOfLoop( )
+    c->opt = o
+    c->path = path
+    dim as BoolResult r = await Perform( NewOp( core, OP_OPEN ) )
+    if r.IsOk( ) = false then return Fail( of Database, SlFailure )( r.Failure( ) )
+    dim as Database db
+    db.Set_( core )
+    return Ok( of Database, SlFailure )( db )
+end function
+
+'' -------------------------------------------------------------- what the three types share
+
+async function DoExec( byval core as SharedPtr( of DbCore ), byval tx as int64, byval sql as string, byval values as string ) as ExecResult
+    dim as SharedPtr( of Op ) op = NewOp( core, OP_EXEC, tx )
+    op.Get( )->sql = sql
+    op.Get( )->values = values
+    return ChangedOf( op, await Perform( op ) )
+end function
+
+function ChangedOf( byref op as SharedPtr( of Op ), byval r as BoolResult ) as ExecResult
+    if r.IsOk( ) = false then return Fail( of Changed, SlFailure )( r.Failure( ) )
+    dim as Changed ch
+    ch.Rows = op.Get( )->changed
+    ch.LastInsertId = op.Get( )->lastId
+    return Ok( of Changed, SlFailure )( ch )
+end function
+
+async function DoMany( byval core as SharedPtr( of DbCore ), byval tx as int64, byval sql as string, byval rows as Array( of Params ) ) as ExecResult
+    dim as SharedPtr( of Op ) op = NewOp( core, OP_MANY, tx )
+    op.Get( )->sql = sql
+    dim as int32 perRow = iif( rows.Count( ) > 0, rows[ 0 ].Count( ), 1 )
+    dim as string values
+    for i as int32 = 0 to rows.Count( ) - 1
+        if perRow = 0 orelse rows[ i ].Count( ) <> perRow then
+            return Fail( of Changed, SlFailure )( SlFailure( SL_INVALID_STRING_OR_REQUEST, "ExecMany needs rows with the same number of values, at least one" ) )
+        end if
+        values &= rows[ i ].Bytes_( )
+    next
+    op.Get( )->values = values
+    op.Get( )->perRow = perRow
+    return ChangedOf( op, await Perform( op ) )
+end function
+
+'' A select, and its first block.
+async function Start( byval op as SharedPtr( of Op ), byval hold as CursorHold ptr ) as BoolResult
+    dim as Op ptr o = op.Get( )
+    o->cur = SharedPtr( of Cursor )( new Cursor )
+    dim as DbCore ptr c = o->core.Get( )
+    if c = nullptr then return Refuse( SlFailure( SL_NO_OPEN_DATABASE ) )
+    c->lastCursor += 1
+    o->cur.Get( )->id = c->lastCursor
+    o->cur.Get( )->failure = SlFailure( 0 )
+    '' Before the wait: this task may be cancelled when the query is there and it has not yet gone on.
+    hold->core = o->core
+    hold->cur = o->cur
+    return await Perform( op )
+end function
+
+function NewSelect( byref core as const SharedPtr( of DbCore ), byval tx as int64, byref sql as const string, byref values as const string ) as SharedPtr( of Op )
+    dim as SharedPtr( of Op ) op = NewOp( core, OP_SELECT, tx )
+    op.Get( )->sql = sql
+    op.Get( )->values = values
+    return op
+end function
+
+async generator function DoQuery( byval core as SharedPtr( of DbCore ), byval tx as int64, byval sql as string, byval values as string ) as RowResult
+    dim as CursorHold hold
+    dim as SharedPtr( of Op ) op = NewSelect( core, tx, sql, values )
+    dim as BoolResult r = await Start( op, @hold )
+    dim as SharedPtr( of Block ) b = op.Get( )->block
+    dim as boolean more = op.Get( )->more
+    op.Reset( )
+    do
+        if r.IsOk( ) = false then
+            yield Fail( of Row, SlFailure )( r.Failure( ) )
+            return
+        end if
+        if b.IsNull( ) = false then
+            dim as int32 n = b.Get( )->height
+            for i as int32 = 0 to n - 1
+                dim as Row w
+                w.Set_( b, i )
+                yield Ok( of Row, SlFailure )( w )
+            next
+        end if
+        if more = false then return
+        r = await NextBlock( core, hold.cur, tx, @b, @more )
+    loop
+end function
+
+async function DoQueryAll( byval core as SharedPtr( of DbCore ), byval tx as int64, byval sql as string, byval values as string ) as RowsResult
+    dim as CursorHold hold
+    dim as Array( of Row ) rows
+    dim as SharedPtr( of Op ) op = NewSelect( core, tx, sql, values )
+    dim as BoolResult r = await Start( op, @hold )
+    dim as SharedPtr( of Block ) b = op.Get( )->block
+    dim as boolean more = op.Get( )->more
+    do
+        if r.IsOk( ) = false then return Fail( of Array( of Row ), SlFailure )( r.Failure( ) )
+        if b.IsNull( ) = false then
+            dim as int32 n = b.Get( )->height
+            for i as int32 = 0 to n - 1
+                dim as Row w
+                w.Set_( b, i )
+                rows.Push( w )
+            next
+        end if
+        if more = false then exit do
+        r = await NextBlock( core, hold.cur, tx, @b, @more )
+    loop
+    return Ok( of Array( of Row ), SlFailure )( rows )
+end function
+
+async function DoQueryOne( byval core as SharedPtr( of DbCore ), byval tx as int64, byval sql as string, byval values as string ) as OneResult
+    dim as CursorHold hold
+    dim as SharedPtr( of Op ) op = NewSelect( core, tx, sql, values )
+    dim as BoolResult r = await Start( op, @hold )
+    if r.IsOk( ) = false then return Fail( of Optional( of Row ), SlFailure )( r.Failure( ) )
+    if op.Get( )->block.IsNull( ) then return Ok( of Optional( of Row ), SlFailure )( None( of Row )( ) )
+    dim as Row w
+    w.Set_( op.Get( )->block, 0 )
+    return Ok( of Optional( of Row ), SlFailure )( Some( of Row )( w ) )
+end function
+
+async function DoBegin( byval core as SharedPtr( of DbCore ), byval kind as TransactionKind ) as TransactionResult
+    dim as DbCore ptr c = core.Get( )
+    if c = nullptr then return Fail( of Transaction, SlFailure )( SlFailure( SL_NO_OPEN_DATABASE ) )
+    c->lastTx += 1
+    dim as int64 id = c->lastTx
+    dim as SharedPtr( of Op ) op = NewOp( core, OP_BEGIN, id )
+    op.Get( )->sql = "begin " & iif( kind = TRANSACTION_DEFERRED, "deferred", iif( kind = TRANSACTION_EXCLUSIVE, "exclusive", "immediate" ) )
+    '' Before the wait, so that this task being cancelled at any moment rolls it back.
+    dim as Transaction t
+    t.Set_( core, id )
+    dim as BoolResult r = await Perform( op )
+    if r.IsOk( ) = false then return Fail( of Transaction, SlFailure )( r.Failure( ) )
+    return Ok( of Transaction, SlFailure )( t )
+end function
+
+async function DoSimple( byval core as SharedPtr( of DbCore ), byval kind as OpKind, byval tx as int64 ) as BoolResult
+    return await Perform( NewOp( core, kind, tx ) )
+end function
+
+'' -------------------------------------------------------------- Database
+
+sub Database.Set_( byref core as const SharedPtr( of DbCore ) )
+    this.m_core = core
+end sub
+
+const function Database.Exec( byref sql as const ustring, byref p as const Params ) as async.Task( of ExecResult )
+    return DoExec( this.m_core, 0, sql, p.Bytes_( ) )
+end function
+
+const function Database.ExecMany( byref sql as const ustring, byref rows as const Array( of Params ) ) as async.Task( of ExecResult )
+    return DoMany( this.m_core, 0, sql, rows )
+end function
+
+const function Database.Query( byref sql as const ustring, byref p as const Params ) as async.AsyncStream( of RowResult )
+    return DoQuery( this.m_core, 0, sql, p.Bytes_( ) )
+end function
+
+const function Database.QueryAll( byref sql as const ustring, byref p as const Params ) as async.Task( of RowsResult )
+    return DoQueryAll( this.m_core, 0, sql, p.Bytes_( ) )
+end function
+
+const function Database.QueryOne( byref sql as const ustring, byref p as const Params ) as async.Task( of OneResult )
+    return DoQueryOne( this.m_core, 0, sql, p.Bytes_( ) )
+end function
+
+const function Database.Prepare( byref sql as const ustring ) as Statement
+    dim as Statement s
+    s.Set_( this.m_core, 0, sql )
+    return s
+end function
+
+const function Database.Begin( byval kind as TransactionKind ) as async.Task( of TransactionResult )
+    return DoBegin( this.m_core, kind )
+end function
+
+const function Database.Close( ) as async.Task( of BoolResult )
+    return DoSimple( this.m_core, OP_CLOSE, 0 )
+end function
+
+'' -------------------------------------------------------------- Transaction
+
+destructor TxHold( )
+    dim as DbCore ptr c = this.core.Get( )
+    if c = nullptr orelse c->tx <> this.id then exit destructor
+    c->mustRollBack = true
+    StartPump( this.core )
+end destructor
+
+sub Transaction.Set_( byref core as const SharedPtr( of DbCore ), byval id as int64 )
+    dim as TxHold ptr h = new TxHold
+    h->core = core
+    h->id = id
+    this.m_hold = SharedPtr( of TxHold )( h )
+    this.m_h = h
+end sub
+
+'' A Transaction that was never begun has none, and everything asked of it fails.
+const function Transaction.CoreOf( ) as SharedPtr( of DbCore )
+    if this.m_h = nullptr then return SharedPtr( of DbCore )( )
+    return this.m_h->core
+end function
+
+const function Transaction.Exec( byref sql as const ustring, byref p as const Params ) as async.Task( of ExecResult )
+    return DoExec( this.CoreOf( ), iif( this.m_h = nullptr, 0ll, this.m_h->id ), sql, p.Bytes_( ) )
+end function
+
+const function Transaction.ExecMany( byref sql as const ustring, byref rows as const Array( of Params ) ) as async.Task( of ExecResult )
+    return DoMany( this.CoreOf( ), iif( this.m_h = nullptr, 0ll, this.m_h->id ), sql, rows )
+end function
+
+const function Transaction.Query( byref sql as const ustring, byref p as const Params ) as async.AsyncStream( of RowResult )
+    return DoQuery( this.CoreOf( ), iif( this.m_h = nullptr, 0ll, this.m_h->id ), sql, p.Bytes_( ) )
+end function
+
+const function Transaction.QueryAll( byref sql as const ustring, byref p as const Params ) as async.Task( of RowsResult )
+    return DoQueryAll( this.CoreOf( ), iif( this.m_h = nullptr, 0ll, this.m_h->id ), sql, p.Bytes_( ) )
+end function
+
+const function Transaction.QueryOne( byref sql as const ustring, byref p as const Params ) as async.Task( of OneResult )
+    return DoQueryOne( this.CoreOf( ), iif( this.m_h = nullptr, 0ll, this.m_h->id ), sql, p.Bytes_( ) )
+end function
+
+const function Transaction.Prepare( byref sql as const ustring ) as Statement
+    dim as Statement s
+    s.Set_( this.CoreOf( ), iif( this.m_h = nullptr, 0ll, this.m_h->id ), sql )
+    return s
+end function
+
+const function Transaction.Commit( ) as async.Task( of BoolResult )
+    return DoSimple( this.CoreOf( ), OP_COMMIT, iif( this.m_h = nullptr, 0ll, this.m_h->id ) )
+end function
+
+const function Transaction.RollBack( ) as async.Task( of BoolResult )
+    return DoSimple( this.CoreOf( ), OP_ROLLBACK, iif( this.m_h = nullptr, 0ll, this.m_h->id ) )
+end function
+
+'' -------------------------------------------------------------- Statement
+
+sub Statement.Set_( byref core as const SharedPtr( of DbCore ), byval tx as int64, byref sql as const ustring )
+    this.m_core = core
+    this.m_tx = tx
+    this.m_sql = sql
+end sub
+
+const function Statement.Exec( byref p as const Params ) as async.Task( of ExecResult )
+    return DoExec( this.m_core, this.m_tx, this.m_sql, p.Bytes_( ) )
+end function
+
+const function Statement.ExecMany( byref rows as const Array( of Params ) ) as async.Task( of ExecResult )
+    return DoMany( this.m_core, this.m_tx, this.m_sql, rows )
+end function
+
+const function Statement.Query( byref p as const Params ) as async.AsyncStream( of RowResult )
+    return DoQuery( this.m_core, this.m_tx, this.m_sql, p.Bytes_( ) )
+end function
+
+const function Statement.QueryAll( byref p as const Params ) as async.Task( of RowsResult )
+    return DoQueryAll( this.m_core, this.m_tx, this.m_sql, p.Bytes_( ) )
+end function
+
+const function Statement.QueryOne( byref p as const Params ) as async.Task( of OneResult )
+    return DoQueryOne( this.m_core, this.m_tx, this.m_sql, p.Bytes_( ) )
+end function

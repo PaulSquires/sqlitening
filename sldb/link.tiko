@@ -1,0 +1,295 @@
+#module "sldb"
+#import "std/aio"
+#import "std/async"
+#import "std/containers"
+#import "std/memory"
+#import "std/net"
+#import "std/os"
+#import "std/outcome"
+#import "std/tls"
+#import "sqlitening/slerror"
+#import "sqlitening/wire"
+using containers
+using memory
+using outcome
+using slerror
+'' Link: the connection to a server, awaited. As client.Link, one request at a time; the queue in
+'' core.tiko sees to that. Its owner outlives its tasks.
+
+'' The time limit of the request that is being carried out. A timer for each would cost memory
+'' until its time is up, also when the answer came long ago; so one task looks after them all, and
+'' ends when there have been none for a while.
+type LinkWatch
+    as float64 deadline
+    as boolean waiting, running
+    as async.Task( of boolean ) request
+end type
+
+async sub WatchRequests( byval w as SharedPtr( of LinkWatch ) )
+    dim as LinkWatch ptr p = w.Get( )
+    defer p->running = false
+    do while p->waiting
+        dim as float64 rest = ( p->deadline - timer ) * 1000
+        if rest <= 0 then
+            p->request.Cancel( )
+            return
+        end if
+        await async.Delay( iif( rest > 1000, 1000, cint( rest ) + 1 ) )
+    loop
+end sub
+
+type Link nomove
+    as SharedPtr( of LinkWatch ) watch
+    as aio.TcpStream tcp
+    as aio.TlsStream secure             '' over tcp, when isTls
+    as boolean isOpen, isTls, compress
+    as wire.Splitter splitter
+    as uint32 lastId
+    as boolean isWriting
+    as boolean cancelAsked              '' the request being written is no longer wanted
+    as boolean hasNext                  '' a request waits until a cancel message has gone out
+    as async.Resumer nextOne
+    as int32 waitMs
+    as wire.Unpacker answer             '' of the last request
+end type
+
+function CanNot( byref why as const string ) as BoolResult
+    return Refuse( SlFailure( SL_CAN_NOT_CONNECT, "Can not connect -- " & why ) )
+end function
+
+function LinkLost( byval k as Link ptr ) as BoolResult
+    if k->isOpen then
+        k->isOpen = false
+        if k->isTls then k->secure.Abort( )
+        k->tcp.Close( )
+    end if
+    return Refuse( SlFailure( SL_SEND_OR_RECEIVE_ERROR ) )
+end function
+
+'' Waits for the turn to write. Only a request does, and only one at a time.
+type WriteTurn
+    as Link ptr k
+    as boolean asleep                   '' set on the one copy that Suspend runs on
+    declare destructor( )
+    declare function GetAwaiter( ) as WriteTurn
+    declare function IsReady( ) as boolean
+    declare function Suspend( byref r as async.Resumer ) as boolean
+    declare sub Result( )
+end type
+
+destructor WriteTurn( )
+    if this.asleep then this.k->hasNext = false
+end destructor
+
+function WriteTurn.GetAwaiter( ) as WriteTurn
+    return this
+end function
+
+function WriteTurn.IsReady( ) as boolean
+    return cbool( this.k->isWriting = false )
+end function
+
+function WriteTurn.Suspend( byref r as async.Resumer ) as boolean
+    this.k->nextOne = r
+    this.k->hasNext = true
+    this.asleep = true
+    return true
+end function
+
+sub WriteTurn.Result( )
+end sub
+
+sub EndWrite( byval k as Link ptr )
+    k->isWriting = false
+    if k->hasNext = false then exit sub
+    k->hasNext = false
+    k->nextOne.Resume( )
+end sub
+
+async function LinkWrite( byval k as Link ptr, byval message as string ) as boolean
+    dim as WriteTurn turn
+    turn.k = k
+    await turn
+    if k->isOpen = false then return false
+    dim as Array( of ubyte ) b
+    b.Reserve( len( message ) )
+    b.SetCount( len( message ) )
+    fb_memcopy( b[ 0 ], message[ 0 ], len( message ) )
+    k->isWriting = true
+    defer EndWrite( k )
+    if k->isTls then
+        dim as aio.BufResult s = await k->secure.WriteAll( move( b ) )
+        return s.IsOk( )
+    end if
+    dim as aio.BufResult r = await k->tcp.WriteAll( move( b ) )
+    return r.IsOk( )
+end function
+
+function CancelFrame( byval k as Link ptr ) as string
+    dim as wire.Packer p
+    p.Number( k->lastId )
+    return wire.Frame( wire.MSG_CANCEL, 0, p.Bytes( ) )
+end function
+
+'' Sends a message and waits for its answer. False when the connection has failed.
+async function LinkConverse( byval k as Link ptr, byval message as string, byval h as wire.Header ptr, byval body as string ptr ) as boolean
+    dim as boolean sent = await LinkWrite( k, move( message ) )
+    if sent = false then return false
+    if k->cancelAsked then
+        k->cancelAsked = false
+        sent = await LinkWrite( k, CancelFrame( k ) )
+        if sent = false then return false
+    end if
+    dim as Array( of ubyte ) b
+    b.Reserve( 65536 )
+    do until k->splitter.TakeMessage( *h, *body )
+        if k->splitter.IsBad( ) then return false
+        dim as aio.BufResult r
+        if k->isTls then r = await k->secure.Read( move( b ) ) else r = await k->tcp.Read( move( b ) )
+        if r.IsOk( ) = false then return false
+        b = r.Value( )
+        if b.Count( ) = 0 then return false
+        k->splitter.Add( b.Data( ), b.Count( ) )
+        b.SetCount( 0 )
+    loop
+    return true
+end function
+
+'' The body of the answer is then in k->answer. extraMs: how much longer than usual it may take.
+async function LinkRequest( byval k as Link ptr, byval kind as wire.MessageKind, byval body as string, byval extraMs as int64 = 0 ) as BoolResult
+    if k->isOpen = false then return Refuse( SlFailure( SL_SEND_OR_RECEIVE_ERROR ) )
+    k->lastId += 1
+    k->cancelAsked = false
+    dim as string message = wire.Frame( kind, k->lastId, body, k->compress )
+    dim as wire.Header h
+    dim as string text
+    dim as boolean good
+    if k->waitMs > 0 then
+        dim as int64 ms = k->waitMs + extraMs
+        if ms > 2147483647 then ms = 2147483647
+        if k->watch.IsNull( ) then k->watch = SharedPtr( of LinkWatch )( new LinkWatch )
+        dim as SharedPtr( of LinkWatch ) held = k->watch
+        dim as LinkWatch ptr w = held.Get( )
+        w->deadline = timer + ms / 1000
+        w->request = async.Start( LinkConverse( k, move( message ), @h, @text ) )
+        w->waiting = true
+        defer scope
+            w->waiting = false
+            w->request.Cancel( )                '' it uses this task's h and text; when it is done this does nothing
+        end scope
+        if w->running = false then
+            w->running = true
+            discard async.StartSub( WatchRequests( held ) )
+        end if
+        dim as Optional( of boolean ) o = await async.Outcome( of boolean )( w->request )
+        if o.HasValue( ) then good = o.Value( )
+    else
+        good = await LinkConverse( k, move( message ), @h, @text )
+    end if
+    if good = false orelse h.Id <> k->lastId then return LinkLost( k )
+    k->answer.Load( text )
+    if h.Kind = wire.MSG_DONE then return Done( )
+    if h.Kind <> wire.MSG_FAILED then return LinkLost( k )
+    dim as int32 code = k->answer.Number( )
+    dim as string why = k->answer.Text( )
+    if k->answer.IsWhole( ) = false orelse code = 0 then return LinkLost( k )
+    return Refuse( SlFailure( code, why ) )
+end function
+
+'' A message that is not answered.
+async sub LinkTell( byval k as Link ptr, byval kind as wire.MessageKind, byval body as string )
+    dim as boolean sent = await LinkWrite( k, wire.Frame( kind, 0, body, k->compress ) )
+    if sent = false then discard LinkLost( k )
+end sub
+
+function WhyNoTls( byref f as const tls.TlsError, byref certificateFile as const ustring ) as string
+    dim as tls.TlsError e = f
+    dim as string why = e.Message( )
+    select case e.Code( )
+    case tls.TLS_CERT_UNTRUSTED
+        why &= ". " & iif( len( certificateFile ) > 0, "The server has another certificate than this file.", _
+            "Set Options.CertificateFile to a copy of the server's certificate file." )
+    case tls.TLS_CERT_NAME_MISMATCH
+        why &= ". Connect with a name that the certificate has, or make one with this name (sqlitening cert create --name)."
+    case tls.TLS_TRANSPORT, tls.TLS_HANDSHAKE_FAILED
+        why &= ". Does the server have a certificate? One that runs insecure needs Options.Plain."
+    end select
+    return why
+end function
+
+async function LinkDial( byval k as Link ptr, byval host as ustring, byval port as int32, byval o as Options ) as BoolResult
+    dim as net.NetResultIp ip = net.ParseIp( host )
+    dim as boolean isHere = false
+    if ip.IsOk( ) then isHere = ip.Value( ).IsLoopback( )
+    dim as aio.StreamResult s
+    if ip.IsOk( ) then
+        s = await aio.Connect( net.SocketAddress( ip.Value( ), port ) )
+    else
+        s = await aio.ConnectHost( host, port )
+    end if
+    if s.IsOk( ) = false then
+        dim as string hint = iif( port = 51234, " Port 51234 is for SQLitening 1.70 programs; this one needs " & wire.DEFAULT_PORT & ".", "" )
+        return CanNot( s.Failure( ).Message( ) & hint )
+    end if
+    k->tcp = s.Value( )
+    k->isOpen = true
+    discard k->tcp.SetNoDelay( true )
+    dim as net.NetResultAddr peer = k->tcp.PeerAddress( )
+    k->compress = true
+    if peer.IsOk( ) then k->compress = cbool( peer.Value( ).Ip.IsLoopback( ) = false )
+    if o.Plain orelse ( isHere andalso o.Encrypt = false ) then return Done( )
+    dim as tls.TlsConfig cfg
+    if len( o.CertificateFile ) > 0 then
+        dim as tls.TlsResultBool root = cfg.AddRootFile( o.CertificateFile )
+        if root.IsOk( ) = false then return CanNot( "The certificate file can not be used: " & root.Failure( ).Message( ) )
+    end if
+    dim as tls.TlsResultBool t = await k->secure.Connect( k->tcp, host, cfg )
+    if t.IsOk( ) = false then return CanNot( WhyNoTls( t.Failure( ), o.CertificateFile ) )
+    k->isTls = true
+    return Done( )
+end function
+
+async function LinkGreet( byval k as Link ptr, byval o as Options ) as BoolResult
+    dim as wire.Packer p
+    p.Text( wire.MAGIC )
+    p.Number( wire.PROTOCOL_VERSION ) : p.Number( wire.PROTOCOL_VERSION )
+    dim as string user, computer
+    if o.SendUser then user = os.UserName( ).ValueOr( "" )
+    if o.SendComputer then computer = os.Hostname( ).ValueOr( "" )
+    p.Text( user ) : p.Text( computer )
+    p.Number( iif( k->compress, 1, 0 ) )
+    dim as BoolResult hello = await LinkRequest( k, wire.MSG_HELLO, p.Bytes( ) )
+    if hello.IsOk( ) = false then
+        if hello.Failure( ).Number( ) = SL_SEND_OR_RECEIVE_ERROR then return CanNot( "the server did not answer as SQLitening does." )
+        return hello
+    end if
+    discard k->answer.Number( )
+    discard k->answer.Number( )
+    dim as boolean mustLogin = cbool( k->answer.Number( ) = 1 )
+    if k->answer.IsWhole( ) = false then return LinkLost( k )
+    if len( o.User ) = 0 then
+        if mustLogin = false then return Done( )
+        return Refuse( SlFailure( SL_ACCESS_DENIED, "Access denied. This server needs a login: set Options.User and Options.Password." ) )
+    end if
+    dim as wire.Packer q
+    q.Text( o.User ) : q.Text( o.Password )
+    return await LinkRequest( k, wire.MSG_LOGIN, q.Bytes( ) )
+end function
+
+async function LinkConnect( byval k as Link ptr, byval o as Options ) as BoolResult
+    k->waitMs = o.WaitMs
+    dim as ustring host = trim( o.Server )
+    '' "localhost" is also ::1, where the server does not listen, and Windows takes two seconds to say so.
+    if lcase( host ) = "localhost" then host = "127.0.0.1"
+    dim as int32 port = iif( o.Port = 0, wire.DEFAULT_PORT, o.Port )
+    dim as BoolResult r
+    if k->waitMs > 0 then
+        dim as Optional( of BoolResult ) d = await async.WithTimeout( k->waitMs, LinkDial( k, host, port, o ) )
+        if d.HasValue( ) then r = d.Value( ) else r = CanNot( host & " did not answer in time." )
+    else
+        r = await LinkDial( k, host, port, o )
+    end if
+    if r.IsOk( ) then r = await LinkGreet( k, o )
+    if r.IsOk( ) = false then discard LinkLost( k )
+    return r
+end function

@@ -38,10 +38,11 @@ slOpen( "orders.db3", "C" )
 ```
 
 - [docs/API.md](docs/API.md) lists every call, and how to write Procs and exits.
+- [docs/TYPED.md](docs/TYPED.md) is a second API for new programs: typed rows, transactions as objects, and `await`.
 - [docs/MIGRATING.md](docs/MIGRATING.md) leads from SQLitening 1.70 to this version.
 - [docs/SERVER.md](docs/SERVER.md) explains how to install a server, with certificate, users and service.
 - `sqlitening serve --help` lists its options. `slPutFile` needs a rule: `--file notes.txt=*`.
-- [examples](examples) has the original's four examples. From this folder: `tiko examples/ExampleC.tiko`
+- [examples](examples) has the original's four examples, and one for the typed API. From this folder: `tiko examples/ExampleC.tiko`
 - [Section 3.5](docs/DESIGN.md#35-behaviour-that-changes) lists what differs from SQLitening 1.70.
 - `tiko test` runs the tests.
 

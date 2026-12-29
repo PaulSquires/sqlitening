@@ -354,7 +354,7 @@ function DoOldRequest( byval c as Conn ptr ) as BoolResult
         c->mustRelease = cbool( ( v2 and 1 ) <> 0 )
         p.Number( v1 ) : p.Text( dat ) : p.Number( 0 )
         LoadFrom( q, p )
-        return DoExec( c, false, q )
+        return DoExec( c, false, q, a )
     case OLD_EXEC_BIND
         c->mustRelease = cbool( ( v2 and 1 ) <> 0 )
         dim as string sql
@@ -363,7 +363,7 @@ function DoOldRequest( byval c as Conn ptr ) as BoolResult
         p.Number( v1 ) : p.Text( rtrim( sql, chr( 0 ) ) ) : p.Text( mid( dat, at + 1 ) )
         p.Number( cast( int32, codec.UnpackU32( dat, 0 ) ) ) : p.Number( 0 )
         LoadFrom( q, p )
-        return DoExec( c, true, q )
+        return DoExec( c, true, q, a )
     case OLD_FETCH
         return OldFetch( c, v1, v2 )
     case OLD_BUSY_MS

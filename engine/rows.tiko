@@ -7,9 +7,11 @@ using slerror
 ''
 '' A value is its length plus one and then its bytes; null is a single 0. The number is in
 '' groups of seven bits, lowest first, with the top bit set on all but the last. Nothing marks
-'' the end of a row: both sides know the number of columns.
+'' the end of a row: both sides know the number of columns. A Typed writer writes values as in
+'' values.tiko instead, which NextValue reads.
 
 public type ChunkWriter
+    as boolean Typed
     '' Takes rows from st until there are maxBytes or more, or no more rows. True when rows
     '' remain. The chunk is then in Bytes( ), and has RowCount( ) rows.
     declare function Fill( byref st as Statement, byval maxBytes as integer ) as BoolResult
@@ -17,9 +19,11 @@ public type ChunkWriter
     declare const function RowCount( ) as int32
 private:
     declare sub Need( byval n as integer )
+    declare function FillTyped( byref st as Statement, byval maxBytes as integer ) as BoolResult
     as string m_buf                     '' larger than the chunk; kept for the next one
     as integer m_used
     as int32 m_rows
+    as ValueWriter m_values             '' when Typed
 end type
 
 sub ChunkWriter.Need( byval n as integer )
@@ -34,6 +38,7 @@ end sub
 function ChunkWriter.Fill( byref st as Statement, byval maxBytes as integer ) as BoolResult
     this.m_used = 0
     this.m_rows = 0
+    if this.Typed then return this.FillTyped( st, maxBytes )
     do
         dim as BoolResult r = st.NextRow( )
         if r.IsOk( ) = false orelse r.Value( ) = false then return r
@@ -57,7 +62,30 @@ function ChunkWriter.Fill( byref st as Statement, byval maxBytes as integer ) as
     return Done( true )
 end function
 
+function ChunkWriter.FillTyped( byref st as Statement, byval maxBytes as integer ) as BoolResult
+    this.m_values.Clear( )
+    do
+        dim as BoolResult r = st.NextRow( )
+        if r.IsOk( ) = false orelse r.Value( ) = false then return r
+        for c as int32 = 0 to st.ColumnCount( ) - 1
+            dim as ColumnKind kind = st.Kind( c )
+            select case kind
+            case COLUMN_INT64   : this.m_values.AddInt64( st.Int64Value( c ) )
+            case COLUMN_FLOAT64 : this.m_values.AddFloat64( st.Float64Value( c ) )
+            case COLUMN_NULL    : this.m_values.AddNull( )
+            case else
+                dim as integer n
+                dim as const ubyte ptr p = st.Bytes_( c, n )
+                this.m_values.Put_( kind, p, n )
+            end select
+        next
+        this.m_rows += 1
+    loop while this.m_values.Size_( ) < maxBytes
+    return Done( true )
+end function
+
 const function ChunkWriter.Bytes( ) as string
+    if this.Typed then return this.m_values.Bytes( )
     return left( this.m_buf, this.m_used )
 end function
 

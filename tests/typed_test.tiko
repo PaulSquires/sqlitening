@@ -1,0 +1,625 @@
+#import "std/aio"
+#import "std/async"
+#import "std/containers"
+#import "std/fs"
+#import "std/net"
+#import "std/outcome"
+#import "std/testing"
+#import "sqlitening/security"
+#import "sqlitening/server"
+#import "sqlitening/sldb"
+#import "sqlitening/slerror"
+using containers
+using outcome
+'' The typed API. The same checks on a file, at a server, and at one with encryption and a login.
+
+dim shared as server.Settings settings
+dim shared as string folder, failure
+dim shared as any ptr serving
+
+private sub RunIt( byval unused as any ptr )
+    dim as server.BoolResult r = server.Run( settings )
+    if r.IsOk( ) = false then failure = r.Failure( ).Text( )
+end sub
+
+private sub StartServer( byval secure as boolean )
+    dim as server.Settings fresh
+    settings = fresh
+    folder = fs.CanonicalPath( fs.CreateTempDir( "sltyped" ).Value( ) ).Value( )
+    if secure then
+        dim as Array( of string ) names
+        names.Push( "localhost" ) : names.Push( "127.0.0.1" )
+        dim as security.CertificateResult c = security.MakeCertificate( names, 30 )
+        testing.Require( c.IsOk( ) )
+        if c.IsOk( ) = false then exit sub
+        discard fs.WriteAllText( folder & "/server.pem", c.Value( ).CertPem )
+        settings.CertPem = c.Value( ).CertPem
+        settings.KeyPem = c.Value( ).KeyPem
+        redim settings.Accounts( 0 to 1 )
+        settings.Accounts( 0 ).Name = "will"
+        settings.Accounts( 0 ).Hash = security.HashPassword( "will's" ).ValueOr( "" )
+        settings.Accounts( 0 ).Role = server.ROLE_WRITER
+        settings.Accounts( 1 ).Name = "rita"
+        settings.Accounts( 1 ).Hash = security.HashPassword( "rita's" ).ValueOr( "" )
+        settings.Accounts( 1 ).Role = server.ROLE_READER
+        settings.LoginAlways = true
+    end if
+    settings.DataFolder = folder
+    settings.Port = 0
+    settings.CreateDatabases = true
+    failure = ""
+    serving = threadcreate( @RunIt, nullptr, 1000000 )
+    testing.Require( server.WaitUntilReady( ) )
+end sub
+
+private sub StopServer( )
+    server.Stop( )
+    threadwait( serving )
+    testing.ExpectEq( failure, "" )
+    testing.Expect( fs.RemoveDirAll( folder ).IsOk( ) )
+end sub
+
+private function ServerOptions( byval secure as boolean ) as sldb.Options
+    dim as sldb.Options o
+    o.Server = "localhost"
+    o.Port = server.Port( )
+    o.Create = true
+    if secure then
+        o.Encrypt = true
+        o.CertificateFile = folder & "/server.pem"
+        o.User = "will"
+        o.Password = "will's"
+    end if
+    return o
+end function
+
+private function PathFor( byref o as const sldb.Options, byref nm as const string ) as ustring
+    if len( o.Server ) > 0 then return nm
+    return folder & "/" & nm
+end function
+
+'' 0, or the failure's number.
+private function WhyExec( byval r as sldb.ExecResult ) as int32
+    if r.IsOk( ) then return 0
+    return r.Failure( ).Number( )
+end function
+
+private function WhyBool( byval r as sldb.BoolResult ) as int32
+    if r.IsOk( ) then return 0
+    return r.Failure( ).Number( )
+end function
+
+private async function OpenOne( byval o as sldb.Options, byval nm as string ) as sldb.Database
+    dim as sldb.DatabaseResult r = await sldb.OpenDatabase( PathFor( o, nm ), o )
+    testing.Expect( r.IsOk( ) )
+    if r.IsOk( ) then return r.Value( )
+    print r.Failure( ).Message( )
+    return sldb.Database( )
+end function
+
+'' The first value of the first row; -999 for none, or a failure.
+private async function One( byval db as sldb.Database, byval sql as ustring ) as int64
+    dim as sldb.OneResult r = await db.QueryOne( sql )
+    if r.IsOk( ) = false then
+        print r.Failure( ).Message( )
+        return -999
+    end if
+    if r.Value( ).HasValue( ) = false then return -999
+    return r.Value( ).Value( ).AsInt64( 0 )
+end function
+
+type Part
+    derive fields
+    as int32 id
+    as ustring nm
+    as float64 price
+    as boolean sold
+    as sldb.OptionalText note
+end type
+
+type Stranger
+    derive fields
+    as int32 id
+    as int32 nowhere
+end type
+
+private async sub CheckValues( byval o as sldb.Options )
+    dim as sldb.Database db = await OpenOne( o, "values.db3" )
+    testing.ExpectEq( WhyExec( await db.Exec( "create table V( a, b, c, d, e, f, g, h )" ) ), 0 )
+    dim as Array( of ubyte ) blob, noBytes
+    for i as int32 = 0 to 299
+        blob.Push( i and 255 )
+    next
+    dim as ustring odd = "Zoë" & chr( 0 ) & "日本"
+    dim as sldb.Params p
+    p.Add( 9223372036854775807ll ).Add( -9223372036854775807ll - 1 ).Add( 0.1 + 0.2 ).Add( odd ).Add( "" ).AddNull( ).Add( blob ).Add( noBytes )
+    testing.ExpectEq( p.Count( ), 8 )
+    dim as sldb.ExecResult e = await db.Exec( "insert into V values( ?, ?, ?, ?, ?, ?, ?, ? )", p )
+    testing.ExpectEq( WhyExec( e ), 0 )
+    if e.IsOk( ) then testing.ExpectEq( e.Value( ).Rows, 1 )
+    dim as sldb.OneResult r = await db.QueryOne( "select * from V" )
+    testing.Expect( r.IsOk( ) )
+    if r.IsOk( ) = false then return
+    testing.Expect( r.Value( ).HasValue( ) )
+    if r.Value( ).HasValue( ) = false then return
+    dim as sldb.Row w = r.Value( ).Value( )
+    testing.ExpectEq( w.ColumnCount( ), 8 )
+    testing.ExpectEq( w.ColumnName( 1 ), "b" )
+    testing.Expect( w.AsInt64( "A" ) = 9223372036854775807ll )
+    testing.Expect( w.AsInt64( "b" ) = -9223372036854775807ll - 1 )
+    testing.Expect( w.AsFloat64( "c" ) = 0.1 + 0.2 )
+    testing.Expect( w.AsText( "d" ) = odd )
+    testing.ExpectEq( w.Kind( "e" ), sldb.VALUE_TEXT )
+    testing.ExpectEq( w.AsText( "e" ), "" )
+    testing.Expect( w.IsNull( "f" ) )
+    testing.ExpectEq( w.AsInt64( "f" ), 0 )
+    dim as Array( of ubyte ) back = w.AsBlob( "g" )
+    testing.ExpectEq( back.Count( ), 300 )
+    if back.Count( ) = 300 then testing.Expect( back[ 0 ] = 0 andalso back[ 255 ] = 255 andalso back[ 299 ] = 43 )
+    testing.ExpectEq( w.Kind( "h" ), sldb.VALUE_BLOB )
+    testing.ExpectEq( w.AsBlob( "h" ).Count( ), 0 )
+    testing.Expect( w.HasColumn( "H" ) )
+    testing.Expect( w.HasColumn( "x" ) = false )
+    '' As SQLite's own CAST, which tells what is right.
+    dim as sldb.OneResult t = await db.QueryOne( "select '12abc', cast( '12abc' as integer ), 7.9, cast( 7.9 as integer ), -7.9, cast( -7.9 as integer ), '2.5e1x', cast( '2.5e1x' as real )," _
+        & " 2.0, cast( 2.0 as text ), 1e300, cast( 1e300 as integer ), -5, cast( -5 as text )" )
+    testing.Expect( t.IsOk( ) )
+    if t.IsOk( ) = false then return
+    w = t.Value( ).Value( )
+    testing.ExpectEq( w.AsInt64( 0 ), w.AsInt64( 1 ) )
+    testing.ExpectEq( w.AsInt64( 2 ), w.AsInt64( 3 ) )
+    testing.ExpectEq( w.AsInt64( 4 ), w.AsInt64( 5 ) )
+    testing.ExpectEq( w.AsFloat64( 6 ), w.AsFloat64( 7 ) )
+    testing.ExpectEq( w.AsText( 8 ), w.AsText( 9 ) )
+    testing.ExpectEq( w.AsInt64( 10 ), w.AsInt64( 11 ) )
+    testing.ExpectEq( w.AsText( 12 ), w.AsText( 13 ) )
+    '' Into a type of one's own
+    dim as sldb.RowsResult parts = await db.QueryAll( "select 7 as ID, 'Bolt' as nm, 0.25 as price, 1 as sold, null as note union all select 8, 'Nut', 1, 0, 'last'" )
+    testing.Expect( parts.IsOk( ) )
+    if parts.IsOk( ) = false then return
+    dim as Array( of sldb.Row ) rows = parts.Value( )
+    testing.ExpectEq( rows.Count( ), 2 )
+    if rows.Count( ) <> 2 then return
+    dim as Part x, y
+    testing.ExpectEq( WhyBool( rows[ 0 ].Into( x ) ), 0 )
+    testing.ExpectEq( WhyBool( rows[ 1 ].Into( y ) ), 0 )
+    testing.Expect( x.id = 7 andalso x.nm = "Bolt" andalso x.price = 0.25 andalso x.sold andalso x.note.HasValue( ) = false )
+    testing.Expect( y.id = 8 andalso y.price = 1 andalso y.sold = false andalso y.note.ValueOr( "" ) = "last" )
+    dim as Stranger s
+    testing.ExpectEq( WhyBool( rows[ 0 ].Into( s ) ), slerror.SL_INVALID_COLUMN )
+end sub
+
+private async sub CheckChanges( byval o as sldb.Options )
+    dim as sldb.Database db = await OpenOne( o, "changes.db3" )
+    testing.ExpectEq( WhyExec( await db.Exec( "create table T( id integer primary key, n ); create table L( n );" _
+        & " create trigger G after insert on T begin insert into L values( new.id ), ( new.id ); end" ) ), 0 )
+    dim as sldb.ExecResult e = await db.Exec( "insert into T( n ) values( 1 ), ( 2 ), ( 3 )" )
+    testing.Expect( e.IsOk( ) )
+    if e.IsOk( ) then testing.ExpectEq( e.Value( ).Rows, 3 ) : testing.ExpectEq( e.Value( ).LastInsertId, 3 )
+    e = await db.Exec( "update T set n = 0 where id > ?", sldb.Params( ).Add( 100 ) )
+    if e.IsOk( ) then testing.ExpectEq( e.Value( ).Rows, 0 )
+    e = await db.Exec( "create table Z( z )" )
+    if e.IsOk( ) then testing.ExpectEq( e.Value( ).Rows, 0 )
+    testing.ExpectEq( WhyExec( await db.Exec( "selct 1" ) ), 1 )
+    testing.ExpectEq( WhyExec( await db.Exec( "insert into T( id ) values( 1 )" ) ), 19 )
+    testing.ExpectEq( WhyExec( await db.Exec( "insert into T values( ?, ? )", sldb.Params( ).Add( 1 ).Add( 1 ).Add( 1 ) ) ), 25 )
+    '' Many rows: all or none
+    dim as Array( of sldb.Params ) rows
+    for i as int32 = 10 to 1009
+        rows.Push( sldb.Params( ).Add( i ).Add( "row " & i ) )
+    next
+    dim as sldb.Statement st = db.Prepare( "insert into T( id, n ) values( ?, ? )" )
+    e = await st.ExecMany( rows )
+    testing.ExpectEq( WhyExec( e ), 0 )
+    if e.IsOk( ) then testing.ExpectEq( e.Value( ).Rows, 1000 )
+    rows.Clear( )
+    for i as int32 = 5000 to 5009
+        rows.Push( sldb.Params( ).Add( iif( i = 5009, 10, i ) ).AddNull( ) )
+    next
+    testing.ExpectEq( WhyExec( await st.ExecMany( rows ) ), 19 )
+    testing.ExpectEq( await One( db, "select count(*) from T" ), 1003 )
+    rows.Push( sldb.Params( ).Add( 1 ) )
+    testing.ExpectEq( WhyExec( await st.ExecMany( rows ) ), slerror.SL_INVALID_STRING_OR_REQUEST )
+    '' A statement that changes data and gives rows is complete, however few of them are read.
+    dim as sldb.OneResult one1 = await db.QueryOne( "insert into Z values( 1 ), ( 2 ), ( 3 ) returning z" )
+    testing.Expect( one1.IsOk( ) )
+    dim as sldb.Database other = await OpenOne( o, "changes.db3" )
+    testing.ExpectEq( await One( other, "select count(*) from Z" ), 3 )
+    testing.ExpectEq( WhyExec( await other.Exec( "insert into Z values( 4 )" ) ), 0 )
+end sub
+
+const SERIES = "with recursive S( n ) as ( select 1 union all select n + 1 from S where n < 30000 ) "
+
+private async sub CheckWalks( byval o as sldb.Options )
+    dim as sldb.Database db = await OpenOne( o, "walks.db3" )
+    testing.ExpectEq( WhyExec( await db.Exec( "create table T( n integer, t text ); " & SERIES & "insert into T select n, 'text of row ' || n from S" ) ), 0 )
+    dim as int64 total = 0, bad = 0
+    for each await r in db.Query( "select n, t from T order by n" )
+        if r.IsOk( ) = false then bad += 1 : exit for
+        dim as sldb.Row w = r.Value( )
+        total += w.AsInt64( 0 )
+        if w.AsText( 1 ) <> "text of row " & w.AsInt64( 0 ) then bad += 1
+    next
+    testing.ExpectEq( total, 450015000 )
+    testing.ExpectEq( bad, 0 )
+    dim as sldb.RowsResult all_ = await db.QueryAll( "select n from T order by n" )
+    testing.Expect( all_.IsOk( ) )
+    if all_.IsOk( ) then testing.ExpectEq( all_.Value( ).Count( ), 30000 )
+    '' What changes during a walk is not seen by it, and two walks do not disturb each other.
+    dim as int64 seen = 0, inner = 0
+    for each await r in db.Query( "select n from T order by n" )
+        if r.IsOk( ) = false then bad += 1 : exit for
+        seen += 1
+        if seen = 5 then testing.ExpectEq( WhyExec( await db.Exec( "delete from T where n > 100" ) ), 0 )
+        if seen = 10 then
+            for each await q in db.Query( "select n from T" )
+                if q.IsOk( ) then inner += 1
+            next
+        end if
+    next
+    testing.ExpectEq( seen, 30000 )
+    testing.ExpectEq( inner, 100 )
+    testing.ExpectEq( bad, 0 )
+    '' Leaving a walk early lets go of the database.
+    testing.ExpectEq( WhyExec( await db.Exec( SERIES & "insert into T select n, 'more' from S" ) ), 0 )
+    for each await r in db.Query( "select * from T" )
+        exit for
+    next
+    dim as sldb.Options quick = o
+    quick.BusyMs = 1000
+    dim as sldb.Database other = await OpenOne( quick, "walks.db3" )
+    testing.ExpectEq( WhyExec( await other.Exec( "delete from T" ) ), 0 )
+    testing.ExpectEq( await One( db, "select count(*) from T" ), 0 )
+    '' Failures: at the start, and after some rows
+    dim as int32 rows = 0, number = 0
+    for each await r in db.Query( "select nothing from T" )
+        if r.IsOk( ) then rows += 1 else number = r.Failure( ).Number( )
+    next
+    testing.ExpectEq( rows, 0 )
+    testing.ExpectEq( number, 1 )
+    number = 0
+    for each await r in db.Query( SERIES & "select case when n < 20000 then n else abs( -9223372036854775807 - 1 ) end from S" )
+        if r.IsOk( ) then rows += 1 else number = r.Failure( ).Number( )
+    next
+    testing.ExpectEq( rows, 19999 )
+    testing.ExpectEq( number, 1 )
+end sub
+
+private async sub HoldTransaction( byval db as sldb.Database, byval ms as int32, byval keep as boolean )
+    dim as sldb.TransactionResult t = await db.Begin( )
+    testing.Expect( t.IsOk( ) )
+    if t.IsOk( ) = false then return
+    dim as sldb.Transaction tx = t.Value( )
+    testing.ExpectEq( WhyExec( await tx.Exec( "insert into T values( 1 )" ) ), 0 )
+    await async.Delay( ms )
+    testing.ExpectEq( WhyExec( await tx.Exec( "insert into T values( 2 )" ) ), 0 )
+    if keep then testing.ExpectEq( WhyBool( await tx.Commit( ) ), 0 )
+end sub
+
+private async sub CheckTransactions( byval o as sldb.Options )
+    dim as sldb.Database db = await OpenOne( o, "tx.db3" )
+    testing.ExpectEq( WhyExec( await db.Exec( "create table T( n )" ) ), 0 )
+    '' What another task asks waits for the end, and never becomes part of it.
+    dim as async.Task h = async.StartSub( HoldTransaction( db, 150, true ) )
+    await async.Delay( 50 )
+    testing.ExpectEq( await One( db, "select count(*) from T" ), 2 )
+    await h
+    '' Not committed: undone
+    await HoldTransaction( db, 0, false )
+    testing.ExpectEq( await One( db, "select count(*) from T" ), 2 )
+    '' Cancelled halfway: undone
+    h = async.StartSub( HoldTransaction( db, 60000, true ) )
+    await async.Delay( 100 )
+    h.Cancel( )
+    testing.ExpectEq( await One( db, "select count(*) from T" ), 2 )
+    '' An ended one
+    dim as sldb.TransactionResult t = await db.Begin( )
+    testing.Expect( t.IsOk( ) )
+    if t.IsOk( ) = false then return
+    dim as sldb.Transaction tx = t.Value( )
+    testing.ExpectEq( WhyExec( await tx.Exec( "insert into T values( 3 )" ) ), 0 )
+    testing.ExpectEq( WhyBool( await tx.RollBack( ) ), 0 )
+    testing.ExpectEq( WhyExec( await tx.Exec( "insert into T values( 3 )" ) ), slerror.SL_MISC_ERROR )
+    testing.ExpectEq( WhyBool( await tx.Commit( ) ), slerror.SL_MISC_ERROR )
+    '' ExecMany within one undoes only itself. A walk begun within one outlives it.
+    t = await db.Begin( )
+    testing.Expect( t.IsOk( ) )
+    if t.IsOk( ) = false then return
+    tx = t.Value( )
+    testing.ExpectEq( WhyExec( await tx.Exec( "insert into T values( 3 )" ) ), 0 )
+    dim as Array( of sldb.Params ) rows
+    rows.Push( sldb.Params( ).Add( 4 ) )
+    testing.ExpectEq( WhyExec( await tx.ExecMany( "insert into Nowhere values( ? )", rows ) ), 1 )
+    testing.ExpectEq( WhyExec( await tx.ExecMany( "insert into T values( ? )", rows ) ), 0 )
+    dim as int32 seen = 0
+    for each await r in tx.Query( SERIES & "select n from S" )
+        if r.IsOk( ) = false then exit for
+        seen += 1
+        if seen = 3 then testing.ExpectEq( WhyBool( await tx.Commit( ) ), 0 )
+    next
+    testing.ExpectEq( seen, 30000 )
+    testing.ExpectEq( await One( db, "select count(*) from T" ), 4 )
+    '' Asking the Database while holding its transaction: a failure after BusyMs, not a hang
+    dim as sldb.Options quick = o
+    quick.BusyMs = 200
+    dim as sldb.Database d2 = await OpenOne( quick, "tx.db3" )
+    t = await d2.Begin( )
+    testing.ExpectEq( WhyExec( await d2.Exec( "insert into T values( 9 )" ) ), 5 )
+    '' and the lock of another connection
+    dim as sldb.Database d3 = await OpenOne( quick, "tx.db3" )
+    testing.ExpectEq( WhyExec( await d3.Exec( "insert into T values( 9 )" ) ), 5 )
+    testing.ExpectEq( WhyBool( await t.Value( ).Commit( ) ), 0 )
+    testing.ExpectEq( WhyExec( await d3.Exec( "insert into T values( 9 )" ) ), 0 )
+end sub
+
+const FOREVER = "with recursive S( n ) as ( select 1 union all select n + 1 from S ) select count(*) from S"
+
+private async sub CheckCancelling( byval o as sldb.Options )
+    dim as sldb.Database db = await OpenOne( o, "cancel.db3" )
+    testing.ExpectEq( WhyExec( await db.Exec( "create table T( n )" ) ), 0 )
+    dim as float64 started = timer
+    dim as Optional( of sldb.OneResult ) r = await async.WithTimeout( 150, db.QueryOne( FOREVER ) )
+    testing.Expect( r.HasValue( ) = false )
+    '' It was interrupted, so the database has time for others.
+    testing.ExpectEq( WhyExec( await db.Exec( "insert into T values( 1 )" ) ), 0 )
+    testing.Expect( timer - started < 5 )
+    '' One that never got its turn
+    dim as async.Task( of sldb.OneResult ) busy = async.Start( db.QueryOne( FOREVER ) )
+    dim as async.Task( of sldb.ExecResult ) waits = async.Start( db.Exec( "insert into T values( 2 )" ) )
+    await async.Delay( 100 )
+    waits.Cancel( )
+    busy.Cancel( )
+    testing.ExpectEq( await One( db, "select count(*) from T" ), 1 )
+    '' While it waits for another connection's lock
+    dim as sldb.Database other = await OpenOne( o, "cancel.db3" )
+    dim as sldb.TransactionResult t = await other.Begin( )
+    testing.Expect( t.IsOk( ) )
+    dim as Optional( of sldb.ExecResult ) w = await async.WithTimeout( 100, db.Exec( "insert into T values( 3 )" ) )
+    testing.Expect( w.HasValue( ) = false )
+    testing.Expect( await One( db, "select 5" ) = 5 )
+    testing.ExpectEq( WhyBool( await t.Value( ).Commit( ) ), 0 )
+    testing.ExpectEq( await One( db, "select count(*) from T" ), 1 )
+    testing.Expect( timer - started < 8 )
+    '' A task that was made and never awaited did nothing.
+    scope
+        dim as async.Task( of sldb.ExecResult ) cold = db.Exec( "insert into T values( 4 )" )
+    end scope
+    testing.ExpectEq( await One( db, "select count(*) from T" ), 1 )
+end sub
+
+private async sub AddSome( byval db as sldb.Database, byval times as int32 )
+    for i as int32 = 1 to times
+        dim as sldb.TransactionResult t = await db.Begin( )
+        testing.Expect( t.IsOk( ) )
+        if t.IsOk( ) = false then print t.Failure( ).Message( ) : return
+        dim as sldb.Transaction tx = t.Value( )
+        dim as sldb.OneResult r = await tx.QueryOne( "select n from C" )
+        if r.IsOk( ) = false then return
+        testing.ExpectEq( WhyExec( await tx.Exec( "update C set n = ?", sldb.Params( ).Add( r.Value( ).Value( ).AsInt64( 0 ) + 1 ) ) ), 0 )
+        testing.ExpectEq( WhyBool( await tx.Commit( ) ), 0 )
+    next
+end sub
+
+private async sub CheckCrowd( byval o as sldb.Options )
+    dim as sldb.Database db = await OpenOne( o, "crowd.db3" )
+    testing.ExpectEq( WhyExec( await db.Exec( "pragma journal_mode = wal" ) ), 0 )
+    testing.ExpectEq( WhyExec( await db.Exec( "create table C( n ); insert into C values( 0 )" ) ), 0 )
+    dim as async.TaskGroup g
+    for i as int32 = 1 to 20
+        g.Start( AddSome( db, 5 ) )
+    next
+    for i as int32 = 1 to 5
+        dim as sldb.Database own = await OpenOne( o, "crowd.db3" )
+        g.Start( AddSome( own, 10 ) )
+    next
+    await g.JoinAll( )
+    testing.ExpectEq( await One( db, "select n from C" ), 150 )
+end sub
+
+private async sub Stormy( byval db as sldb.Database, byval kind as int32 )
+    do
+        if kind = 0 then
+            dim as sldb.TransactionResult t = await db.Begin( )
+            if t.IsOk( ) then
+                dim as sldb.Transaction tx = t.Value( )
+                discard await tx.Exec( "update S set a = a + 1" )
+                discard await tx.Exec( "update S set b = b + 1" )
+                discard await tx.Commit( )
+            end if
+        elseif kind = 1 then
+            for each await r in db.Query( SERIES & "select n from S" )
+                if r.IsOk( ) = false then exit for
+                if r.Value( ).AsInt64( 0 ) = 9000 then exit for
+            next
+        else
+            discard await db.QueryOne( "select a from S" )
+        end if
+    loop
+end sub
+
+'' Tasks cancelled at every moment there is: nothing stays open, and no transaction is done by half.
+private async sub CheckStorm( byval o as sldb.Options )
+    dim as Array( of sldb.Database ) dbs
+    for i as int32 = 0 to 2
+        dbs.Push( await OpenOne( o, "storm.db3" ) )
+    next
+    testing.ExpectEq( WhyExec( await dbs[ 0 ].Exec( "pragma journal_mode = wal; create table S( a, b ); insert into S values( 0, 0 )" ) ), 0 )
+    for round_ as int32 = 1 to 40
+        dim as async.TaskGroup g
+        for i as int32 = 0 to 8
+            g.Start( Stormy( dbs[ i mod 3 ], i \ 3 ) )
+        next
+        await async.Delay( 1 + round_ mod 13 )
+    next                                                '' the group goes, and cancels them
+    for i as int32 = 0 to 2
+        testing.ExpectEq( await One( dbs[ i ], "select a = b from S" ), 1 )
+        testing.ExpectEq( WhyExec( await dbs[ i ].Exec( "update S set a = a" ) ), 0 )
+    next
+end sub
+
+private async sub CheckEnds( byval o as sldb.Options )
+    dim as sldb.Options strict = o
+    strict.Create = false
+    dim as sldb.DatabaseResult r = await sldb.OpenDatabase( PathFor( o, "nowhere.db3" ), strict )
+    testing.Expect( r.IsOk( ) = false )
+    dim as sldb.Database db = await OpenOne( o, "ends.db3" )
+    testing.ExpectEq( WhyExec( await db.Exec( "create table T( n )" ) ), 0 )
+    strict.ReadOnly = true
+    dim as sldb.Database reader = await OpenOne( strict, "ends.db3" )
+    testing.ExpectEq( WhyExec( await reader.Exec( "insert into T values( 1 )" ) ), 8 )
+    dim as sldb.TransactionResult t = await db.Begin( )
+    testing.Expect( t.IsOk( ) )
+    testing.ExpectEq( WhyExec( await t.Value( ).Exec( "insert into T values( 1 )" ) ), 0 )
+    testing.ExpectEq( WhyBool( await db.Close( ) ), 0 )
+    testing.ExpectEq( WhyExec( await db.Exec( "select 1" ) ), slerror.SL_NO_OPEN_DATABASE )
+    testing.ExpectEq( WhyBool( await db.Close( ) ), slerror.SL_NO_OPEN_DATABASE )
+    testing.ExpectEq( await One( reader, "select count(*) from T" ), 0 )
+    dim as sldb.Database never
+    testing.ExpectEq( WhyExec( await never.Exec( "select 1" ) ), slerror.SL_NO_OPEN_DATABASE )
+end sub
+
+dim shared as sldb.Database leftOver
+dim shared as sldb.Transaction leftTx
+
+private async sub Unfinished( byval db as sldb.Database )
+    for each await r in db.Query( SERIES & "select n from S" )
+        await async.Delay( 60000 )
+    next
+end sub
+
+'' The loop ends while a query runs, a walk is open, ops wait and a transaction is not committed.
+private async sub LeaveAMess( byval o as sldb.Options )
+    dim as sldb.Database a = await OpenOne( o, "mess.db3" ), b = await OpenOne( o, "mess.db3" )
+    testing.ExpectEq( WhyExec( await a.Exec( "create table T( n )" ) ), 0 )
+    discard async.StartSub( Unfinished( a ) )
+    await async.Delay( 30 )
+    dim as sldb.TransactionResult t = await a.Begin( )
+    testing.Expect( t.IsOk( ) )
+    if t.IsOk( ) = false then return
+    leftTx = t.Value( )
+    testing.ExpectEq( WhyExec( await leftTx.Exec( "insert into T values( 1 )" ) ), 0 )
+    discard async.Start( a.Exec( "insert into T values( 2 )" ) )
+    discard async.Start( b.QueryOne( FOREVER ) )
+    await async.Delay( 60 )
+    leftOver = a
+end sub
+
+private async sub AfterTheMess( byval o as sldb.Options )
+    '' It was opened in another async.Run.
+    testing.ExpectEq( WhyExec( await leftOver.Exec( "select 1" ) ), slerror.SL_MISC_ERROR )
+    dim as sldb.Database none_
+    dim as sldb.Transaction noTx
+    leftTx = noTx
+    leftOver = none_
+    dim as sldb.Database db = await OpenOne( o, "mess.db3" )
+    testing.ExpectEq( await One( db, "select count(*) from T" ), 0 )
+    testing.ExpectEq( WhyExec( await db.Exec( "insert into T values( 5 )" ) ), 0 )
+end sub
+
+private sub CheckAll( byref o as const sldb.Options )
+    async.RunSub( CheckValues( o ) )
+    async.RunSub( CheckChanges( o ) )
+    async.RunSub( CheckWalks( o ) )
+    async.RunSub( CheckTransactions( o ) )
+    async.RunSub( CheckCancelling( o ) )
+    async.RunSub( CheckCrowd( o ) )
+    async.RunSub( CheckStorm( o ) )
+    async.RunSub( CheckEnds( o ) )
+    async.RunSub( LeaveAMess( o ) )
+    async.RunSub( AfterTheMess( o ) )
+end sub
+
+test "the typed API on files"
+    folder = fs.CreateTempDir( "sltyped" ).Value( )
+    dim as sldb.Options o
+    o.Create = true
+    CheckAll( o )
+    dim as float64 started = timer                      '' the query that was left running ends on its own
+    do while fs.RemoveDirAll( folder ).IsOk( ) = false andalso timer - started < 5
+        sleep 20, 1
+    loop
+    testing.Expect( fs.Exists( folder ) = false )
+end test
+
+test "the typed API at a server"
+    StartServer( false )
+    CheckAll( ServerOptions( false ) )
+    StopServer( )
+end test
+
+private async sub CheckLogins( )
+    dim as sldb.Options o = ServerOptions( true )
+    o.Password = "wrong"
+    dim as sldb.DatabaseResult r = await sldb.OpenDatabase( "values.db3", o )
+    testing.Expect( r.IsOk( ) = false )
+    if r.IsOk( ) = false then testing.ExpectEq( r.Failure( ).Number( ), slerror.SL_ACCESS_DENIED )
+    o = ServerOptions( true )
+    o.CertificateFile = ""
+    r = await sldb.OpenDatabase( "values.db3", o )
+    testing.Expect( r.IsOk( ) = false )
+    if r.IsOk( ) = false then testing.ExpectEq( r.Failure( ).Number( ), slerror.SL_CAN_NOT_CONNECT )
+    o = ServerOptions( true )
+    o.User = "rita" : o.Password = "rita's"
+    dim as sldb.Database db = await OpenOne( o, "values.db3" )
+    testing.ExpectEq( await One( db, "select count(*) from V" ), 1 )
+    testing.ExpectEq( WhyExec( await db.Exec( "delete from V" ) ), 8 )
+end sub
+
+test "the typed API with encryption and a login"
+    StartServer( true )
+    CheckAll( ServerOptions( true ) )
+    async.RunSub( CheckLogins( ) )
+    StopServer( )
+end test
+
+private async sub LoseTheServer( byval o as sldb.Options )
+    dim as sldb.Database db = await OpenOne( o, "lost.db3" )
+    dim as sldb.TransactionResult t = await db.Begin( )
+    testing.Expect( t.IsOk( ) )
+    if t.IsOk( ) = false then return
+    dim as async.Task( of sldb.OneResult ) busy = async.Start( t.Value( ).QueryOne( FOREVER ) )
+    await async.Delay( 100 )
+    server.Stop( )
+    dim as sldb.OneResult r = await busy
+    testing.Expect( r.IsOk( ) = false )
+    testing.ExpectEq( WhyBool( await t.Value( ).Commit( ) ), slerror.SL_SEND_OR_RECEIVE_ERROR )
+    dim as sldb.Transaction none_
+    t = outcome.Ok( of sldb.Transaction, slerror.SlFailure )( none_ )
+    testing.ExpectEq( WhyExec( await db.Exec( "select 1" ) ), slerror.SL_SEND_OR_RECEIVE_ERROR )
+    dim as sldb.DatabaseResult again = await sldb.OpenDatabase( "lost.db3", o )
+    testing.Expect( again.IsOk( ) = false )
+    if again.IsOk( ) = false then testing.ExpectEq( again.Failure( ).Number( ), slerror.SL_CAN_NOT_CONNECT )
+end sub
+
+private async sub Silent( byval l as aio.TcpListener )
+    dim as Array( of aio.TcpStream ) held
+    do
+        dim as aio.StreamResult r = await l.Accept( )
+        if r.IsOk( ) then held.Push( r.Value( ) )
+    loop
+end sub
+
+private async sub AskTheSilent( )
+    dim as aio.TcpListener l
+    testing.Expect( l.Bind( net.SocketAddress( net.Loopback( ), 0 ) ).IsOk( ) )
+    discard async.StartSub( Silent( l ) )
+    dim as sldb.Options o
+    o.Server = "localhost"
+    o.Port = l.LocalAddress( ).ValueOr( net.SocketAddress( net.Loopback( ), 1 ) ).Port
+    o.WaitMs = 300
+    dim as float64 started = timer
+    dim as sldb.DatabaseResult r = await sldb.OpenDatabase( "x.db3", o )
+    testing.Expect( r.IsOk( ) = false )
+    if r.IsOk( ) = false then testing.ExpectEq( r.Failure( ).Number( ), slerror.SL_CAN_NOT_CONNECT )
+    testing.Expect( timer - started < 3 )
+end sub
+
+test "the typed API with a server that never answers"
+    async.RunSub( AskTheSilent( ) )
+end test
+
+test "the typed API when the server goes away"
+    StartServer( false )
+    async.RunSub( LoseTheServer( ServerOptions( false ) ) )
+    StopServer( )
+end test

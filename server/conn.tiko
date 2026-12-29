@@ -57,7 +57,9 @@ type Conn
     as string answer                    '' its body, or once framed the whole message
     as boolean isFramed
     as integer at                       '' where an SQL text or BindDats go on after a wait
+    as int64 changed                    '' rows, by the request
     as boolean waitHelps
+    as boolean cancelled                '' the client no longer wants the answer
     as boolean isWorking
     '' What the client has open
     as ServerDb ptr dbs
@@ -269,6 +271,16 @@ async function ReadSome( byval c as Conn ptr, byval b as Array( of ubyte ) ) as 
     return await c->stream.Read( move( b ) )
 end function
 
+'' Only the request that is being carried out. It is still answered, as every request is.
+sub CancelRequest( byval c as Conn ptr, byref body as string )
+    dim as wire.Unpacker q
+    q.Load( body )
+    dim as int64 id = q.Number( )
+    if c->isWorking = false orelse c->isLegacy orelse id <> c->request.id then exit sub
+    c->cancelled = true
+    InterruptJob( c )
+end sub
+
 '' Reads messages and passes them on. Its end closes the inbox, which ends Serve.
 async sub ReadAll( byval c as Conn ptr )
     dim as Array( of ubyte ) b
@@ -304,6 +316,10 @@ async sub ReadAll( byval c as Conn ptr )
         dim as wire.Header h
         dim as string body
         do while c->splitter.TakeMessage( h, body )
+            if h.Kind = wire.MSG_CANCEL then
+                CancelRequest( c, body )
+                continue do
+            end if
             dim as Request q
             q.kind = h.Kind
             q.id = h.Id
@@ -482,7 +498,7 @@ async function Greet( byval c as Conn ptr ) as boolean
         return false
     end if
     dim as int32 number = 0
-    if low > wire.PROTOCOL_VERSION orelse high < wire.PROTOCOL_VERSION then number = SL_VERSION_CONFLICT
+    if low > wire.PROTOCOL_VERSION orelse high < wire.LOWEST_VERSION then number = SL_VERSION_CONFLICT
     if c->refused then number = SL_MAX_CONNECTIONS
     if number <> 0 then
         await Send( c, FailedMessage( c, c->request.id, SlFailure( number ) ) )
@@ -494,7 +510,7 @@ async function Greet( byval c as Conn ptr ) as boolean
     end if
     dim as boolean mustLogin = config.LoginAlways
     if c->isLocal = false andalso ( config.Insecure = false orelse HasAccounts( ) ) then mustLogin = true
-    a.Number( wire.PROTOCOL_VERSION )
+    a.Number( iif( high < wire.PROTOCOL_VERSION, high, wire.PROTOCOL_VERSION ) )
     a.Number( c->number )
     a.Number( iif( mustLogin, 1, 0 ) )
     c->greeted = true
@@ -557,7 +573,7 @@ async function RunJob( byval c as Conn ptr, byval job as function( byval c as Co
     dim as BoolResult r = Done( )
     do
         r = await async.Offload( of BoolResult, Conn ptr )( job, c )
-        if r.IsOk( ) orelse r.Failure( ).Number( ) <> SQLITE_BUSY_CODE orelse c->waitHelps = false orelse c->gone then exit do
+        if r.IsOk( ) orelse r.Failure( ).Number( ) <> SQLITE_BUSY_CODE orelse c->waitHelps = false orelse c->gone orelse c->cancelled then exit do
         if patience < 0 then patience = PatienceOf( c )
         if ( timer - started ) * 1000 >= patience then exit do
         await async.Delay( pause )
@@ -571,6 +587,8 @@ async sub CarryOut( byval c as Conn ptr )
     dim as int32 kind = c->request.kind
     c->isFramed = false
     c->at = 0
+    c->changed = 0
+    c->cancelled = false
     c->answer = ""
     dim as BoolResult r = Done( )
     dim as wire.Packer quick

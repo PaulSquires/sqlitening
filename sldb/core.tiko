@@ -1,0 +1,668 @@
+#module "sldb"
+#import "std/async"
+#import "std/containers"
+#import "std/memory"
+#import "std/outcome"
+#import "sqlitening/engine"
+#import "sqlitening/slerror"
+#import "sqlitening/wire"
+using containers
+using memory
+using outcome
+using slerror
+'' Core: an open database, here or at a server, and the queue of what tasks want from it.
+''
+'' THE QUEUE. SQLite and the protocol both do one thing at a time on a connection. A task that
+'' wants something makes an Op, puts it in the queue and sleeps; one task, the pump, carries the
+'' ops out and wakes their owners. It runs while there is work and ends after it.
+''
+'' A TRANSACTION keeps the others out: while one is open the pump takes only its ops.
+''
+'' THREADS. All of this belongs to the event loop that opened the database. Only LocalJob runs
+'' elsewhere, on the thread pool, one at a time; while it does the loop leaves core.db, the
+'' cursors and the op alone. Interrupt is the exception, which SQLite allows.
+''
+'' CANCELLING a task destroys it where it sleeps, and with it an OpWait, which says so here. An op
+'' still in the queue is then forgotten; one being carried out is interrupted.
+
+const SQLITE_BUSY_CODE = 5
+const FIRST_BLOCK = 32000               '' bytes: small, so that the first rows are there soon
+const NEXT_BLOCK = 256000
+
+enum OpKind
+    OP_OPEN
+    OP_EXEC
+    OP_MANY
+    OP_SELECT
+    OP_FETCH
+    OP_DROP                             '' the rows nobody reads any more
+    OP_BEGIN
+    OP_COMMIT
+    OP_ROLLBACK
+    OP_CLOSE
+end enum
+
+type Cursor
+    as int64 id
+    as engine.Statement st              '' local
+    as engine.ChunkWriter writer
+    as SharedPtr( of Columns ) shape
+    as Array( of SharedPtr( of Block ) ) waiting        '' read before a change, and not yet asked for
+    as boolean finished                 '' everything has been read
+    as boolean atServer                 '' it has a set for this
+    as SlFailure failure                '' after the waiting blocks; its number is 0 without one
+    as boolean unwanted                 '' the walk has ended
+end type
+
+type Op
+    as OpKind kind
+    as int64 tx                         '' 0: outside a transaction. For OP_BEGIN: the new one's
+    as string sql, values
+    as int32 perRow
+    as SharedPtr( of Cursor ) cur
+    as SharedPtr( of DbCore ) core
+    '' Where it stands, for going on after a busy database
+    as int32 stage
+    as integer at
+    as float64 blockedSince
+    as boolean waitHelps
+    '' The result
+    as BoolResult result
+    as int64 changed, lastId
+    as SharedPtr( of Block ) block
+    as boolean more
+    '' Its owner
+    as boolean done, abandoned, hasWaiter
+    as async.Resumer waiter
+end type
+
+type DbCore nomove
+    declare constructor( )
+    declare destructor( )
+    as SharedPtr( of LoopMark ) mark    '' of its event loop
+    as Options opt
+    as string path
+    as engine.Database db               '' local
+    as Link link
+    as int64 remoteId
+    as Array( of SharedPtr( of Op ) ) queue
+    as SharedPtr( of Op ) running
+    as Array( of SharedPtr( of Cursor ) ) cursors
+    as int64 lastTx, tx                 '' 0: no transaction
+    as boolean mustRollBack             '' its Transaction is gone
+    as boolean pumping, watching, isOpen
+    as int64 lastCursor
+end type
+
+constructor DbCore( )
+end constructor
+
+destructor DbCore( )
+    for i as int32 = 0 to this.cursors.Count( ) - 1
+        this.cursors[ i ].Get( )->st.Close( )
+    next
+    this.db.Close( )
+    if this.link.isOpen then discard LinkLost( @this.link )
+end destructor
+
+function IsRemote( byref o as const Options ) as boolean
+    return cbool( len( o.Server ) > 0 )
+end function
+
+function NewOp( byref core as const SharedPtr( of DbCore ), byval kind as OpKind, byval tx as int64 = 0 ) as SharedPtr( of Op )
+    dim as SharedPtr( of Op ) r = SharedPtr( of Op )( new Op )
+    dim as Op ptr o = r.Get( )
+    o->core = core
+    o->kind = kind
+    o->tx = tx
+    o->result = Done( )
+    return r
+end function
+
+'' -------------------------------------------------------------- on the thread pool
+
+'' Reads one block. r stays good when some rows came before a failure, which is then kept.
+function ReadBlock( byval cu as Cursor ptr, byval size as integer, byref b as SharedPtr( of Block ) ) as BoolResult
+    b = SharedPtr( of Block )( )
+    dim as BoolResult r = cu->writer.Fill( cu->st, size )
+    dim as boolean rows = cbool( cu->writer.RowCount( ) > 0 )
+    if r.IsOk( ) = false andalso rows = false then
+        if r.Failure( ).Number( ) <> SQLITE_BUSY_CODE then
+            cu->finished = true
+            cu->st.Close( )
+        end if
+        return r
+    end if
+    if cu->shape.IsNull( ) then
+        cu->shape = SharedPtr( of Columns )( new Columns )
+        for i as int32 = 0 to cu->st.ColumnCount( ) - 1
+            cu->shape.Get( )->names.Push( cu->st.ColumnName( i ) )
+        next
+    end if
+    if rows then b = MakeBlock( cu->writer.Bytes( ), cu->shape )
+    if r.IsOk( ) = false then cu->failure = r.Failure( )
+    if r.IsOk( ) = false orelse r.Value( ) = false then
+        cu->finished = true
+        cu->st.Close( )
+    end if
+    return Done( )
+end function
+
+'' All that is left of a cursor, into memory.
+sub ReadRest( byval cu as Cursor ptr )
+    do until cu->finished
+        dim as SharedPtr( of Block ) b
+        dim as BoolResult r = ReadBlock( cu, NEXT_BLOCK, b )
+        if r.IsOk( ) = false then
+            cu->failure = r.Failure( )
+            cu->finished = true
+            cu->st.Close( )
+        elseif b.IsNull( ) = false then
+            cu->waiting.Push( b )
+        end if
+    loop
+end sub
+
+'' Before anything that may change data: what a query gives must not depend on what comes after it.
+sub ReadAllRest( byval c as DbCore ptr )
+    for i as int32 = 0 to c->cursors.Count( ) - 1
+        dim as Cursor ptr cu = c->cursors[ i ].Get( )
+        if cu->unwanted then cu->st.Close( ) else ReadRest( cu )
+    next
+end sub
+
+function HasMore( byref cu as const Cursor ) as boolean
+    return cbool( cu.finished = false orelse cu.waiting.Count( ) > 0 orelse cu.failure.Number( ) <> 0 )
+end function
+
+function LocalSelect( byval c as DbCore ptr, byval o as Op ptr ) as BoolResult
+    dim as Cursor ptr cu = o->cur.Get( )
+    cu->writer.Typed = true
+    dim as BoolResult r = c->db.Prepare( cu->st, o->sql )
+    dim as integer at = 0
+    if r.IsOk( ) andalso len( o->values ) > 0 then r = cu->st.BindValues( o->values, at )
+    if r.IsOk( ) then
+        '' One that changes data is done to its end first, or the change would not be complete.
+        dim as boolean changes = cbool( cu->st.IsReadOnly( ) = false )
+        if changes then ReadAllRest( c )
+        r = ReadBlock( cu, FIRST_BLOCK, o->block )
+        if r.IsOk( ) andalso changes then ReadRest( cu )
+    end if
+    if r.IsOk( ) = false then cu->st.Close( )
+    o->more = HasMore( *cu )
+    return r
+end function
+
+function LocalFetch( byval cu as Cursor ptr, byval o as Op ptr ) as BoolResult
+    dim as BoolResult r = Done( )
+    if cu->waiting.Count( ) > 0 then
+        o->block = cu->waiting[ 0 ]
+        cu->waiting.Remove( 0 )
+    elseif cu->failure.Number( ) <> 0 then
+        r = Refuse( cu->failure )
+        cu->failure = SlFailure( 0 )
+    elseif cu->finished = false then
+        r = ReadBlock( cu, NEXT_BLOCK, o->block )
+    end if
+    o->more = HasMore( *cu )
+    return r
+end function
+
+'' All rows or none.
+function LocalMany( byval c as DbCore ptr, byval o as Op ptr ) as BoolResult
+    dim as BoolResult r
+    if o->stage = 0 then
+        r = c->db.Exec( "savepoint sldb_many" )
+        if r.IsOk( ) = false then return r
+        o->stage = 1
+    end if
+    if o->stage = 1 then
+        if len( o->values ) > 0 then r = c->db.ExecBind( o->sql, o->values, o->perRow, @o->at, true, @o->changed ) else r = Done( )
+        if r.IsOk( ) = false then return r
+        o->stage = 2
+    end if
+    return c->db.Exec( "release sldb_many" )
+end function
+
+function LocalJob( byval op as SharedPtr( of Op ) ) as BoolResult
+    dim as Op ptr o = op.Get( )
+    dim as DbCore ptr c = o->core.Get( )
+    dim as BoolResult r = Done( )
+    o->waitHelps = false
+    select case o->kind
+    case OP_OPEN
+        dim as int32 flags = engine.OPEN_NEVER_WAIT
+        if c->opt.ReadOnly then flags or= engine.OPEN_READ_ONLY
+        if c->opt.Create then flags or= engine.OPEN_CREATE
+        if c->opt.ForeignKeys = false then flags or= engine.OPEN_NO_FOREIGN_KEYS
+        r = c->db.Open( c->path, flags )
+    case OP_EXEC
+        ReadAllRest( c )
+        if len( o->values ) > 0 then
+            r = c->db.ExecBind( o->sql, o->values, 0, @o->at, true, @o->changed )
+        else
+            r = c->db.Exec( o->sql, @o->at, @o->changed )
+        end if
+        o->lastId = c->db.LastInsertId( )
+    case OP_MANY
+        ReadAllRest( c )
+        r = LocalMany( c, o )
+        o->lastId = c->db.LastInsertId( )
+    case OP_SELECT
+        r = LocalSelect( c, o )
+    case OP_FETCH
+        r = LocalFetch( o->cur.Get( ), o )
+    case OP_DROP
+        o->cur.Get( )->st.Close( )
+    case OP_BEGIN
+        r = c->db.Exec( o->sql )
+    case OP_COMMIT, OP_ROLLBACK
+        ReadAllRest( c )
+        r = c->db.Exec( iif( o->kind = OP_COMMIT, "commit", "rollback" ) )
+    case OP_CLOSE
+        for i as int32 = 0 to c->cursors.Count( ) - 1
+            c->cursors[ i ].Get( )->st.Close( )
+        next
+        c->db.Close( )
+    end select
+    if r.IsOk( ) = false andalso r.Failure( ).Number( ) = SQLITE_BUSY_CODE then o->waitHelps = c->db.WaitHelps( )
+    return r
+end function
+
+'' -------------------------------------------------------------- carrying out one op
+
+'' Again and again while the database is locked by another connection.
+async function RunLocal( byval op as SharedPtr( of Op ) ) as BoolResult
+    dim as Op ptr o = op.Get( )
+    dim as float64 started = timer
+    dim as int32 pause = 1
+    dim as BoolResult r = Done( )
+    do
+        r = await async.Offload( of BoolResult, SharedPtr( of Op ) )( @LocalJob, op )
+        if r.IsOk( ) orelse o->waitHelps = false orelse o->abandoned then exit do
+        if ( timer - started ) * 1000 >= o->core.Get( )->opt.BusyMs then exit do
+        await async.Delay( pause )
+        pause = iif( pause < 25, pause * 2, 50 )
+    loop
+    if r.IsOk( ) = false andalso o->kind = OP_MANY andalso o->stage > 0 then
+        '' Its own op: this one's owner may be gone.
+        dim as SharedPtr( of Op ) undo = NewOp( o->core, OP_EXEC )
+        undo.Get( )->sql = "rollback to sldb_many; release sldb_many"
+        discard await async.Offload( of BoolResult, SharedPtr( of Op ) )( @LocalJob, undo )
+    end if
+    return r
+end function
+
+async function RemoteExec( byval c as DbCore ptr, byval sql as string ) as BoolResult
+    dim as wire.Packer p
+    p.Number( c->remoteId ) : p.Text( sql ) : p.Number( 0 )
+    return await LinkRequest( @c->link, wire.MSG_EXEC, p.Bytes( ), c->opt.BusyMs )
+end function
+
+'' With parameters, and the counts.
+async function RemoteBind( byval c as DbCore ptr, byval o as Op ptr ) as BoolResult
+    dim as wire.Packer p
+    p.Number( c->remoteId ) : p.Text( o->sql )
+    dim as boolean bind = cbool( len( o->values ) > 0 )
+    if bind then p.Text( o->values ) : p.Number( o->perRow )
+    p.Number( wire.EXEC_COUNT or iif( bind, wire.EXEC_TYPED, 0 ) )
+    dim as BoolResult r = await LinkRequest( @c->link, iif( bind, wire.MSG_EXEC_BIND, wire.MSG_EXEC ), p.Bytes( ), c->opt.BusyMs )
+    if r.IsOk( ) then
+        o->changed = c->link.answer.Number( )
+        o->lastId = c->link.answer.Number( )
+        if c->link.answer.IsWhole( ) = false then return LinkLost( @c->link )
+    end if
+    return r
+end function
+
+async function RemoteMany( byval c as DbCore ptr, byval o as Op ptr ) as BoolResult
+    if len( o->values ) = 0 then return Done( )
+    dim as BoolResult r = await RemoteExec( c, "savepoint sldb_many" )
+    if r.IsOk( ) = false then return r
+    r = await RemoteBind( c, o )
+    if r.IsOk( ) then r = await RemoteExec( c, "release sldb_many" )
+    if r.IsOk( ) = false then discard await RemoteExec( c, "rollback to sldb_many; release sldb_many" )
+    return r
+end function
+
+'' The end of the answers to MSG_SELECT and MSG_FETCH: is there more, and a chunk.
+function TakeRemoteBlock( byval c as DbCore ptr, byval o as Op ptr ) as BoolResult
+    dim as Cursor ptr cu = o->cur.Get( )
+    cu->atServer = cbool( c->link.answer.Number( ) = 1 )
+    cu->finished = cbool( cu->atServer = false )
+    o->more = cu->atServer
+    dim as string bytes = c->link.answer.Text( )
+    if c->link.answer.IsWhole( ) = false then return LinkLost( @c->link )
+    if len( bytes ) = 0 then return Done( )
+    o->block = MakeBlock( bytes, cu->shape )
+    if o->block.IsNull( ) then return LinkLost( @c->link )
+    return Done( )
+end function
+
+async function RunRemote( byval op as SharedPtr( of Op ) ) as BoolResult
+    dim as Op ptr o = op.Get( )
+    dim as DbCore ptr c = o->core.Get( )
+    dim as wire.Packer p
+    dim as BoolResult r = Done( )
+    select case o->kind
+    case OP_OPEN
+        r = await LinkConnect( @c->link, c->opt )
+        if r.IsOk( ) = false then return r
+        dim as int32 flags = 0
+        if c->opt.ReadOnly then flags or= engine.OPEN_READ_ONLY
+        if c->opt.Create then flags or= engine.OPEN_CREATE
+        if c->opt.ForeignKeys = false then flags or= engine.OPEN_NO_FOREIGN_KEYS
+        p.Text( c->path ) : p.Text( c->opt.DatabasePassword ) : p.Number( flags ) : p.Number( c->opt.BusyMs )
+        r = await LinkRequest( @c->link, wire.MSG_OPEN, p.Bytes( ) )
+        if r.IsOk( ) = false then
+            discard LinkLost( @c->link )
+            return r
+        end if
+        c->remoteId = c->link.answer.Number( )
+    case OP_EXEC
+        r = await RemoteBind( c, o )
+    case OP_MANY
+        r = await RemoteMany( c, o )
+    case OP_SELECT
+        dim as Cursor ptr cu = o->cur.Get( )
+        p.Number( c->remoteId ) : p.Number( cu->id ) : p.Text( o->sql ) : p.Text( o->values )
+        p.Number( -1 ) : p.Number( FIRST_BLOCK ) : p.Number( wire.EXEC_TYPED )
+        r = await LinkRequest( @c->link, wire.MSG_SELECT, p.Bytes( ), c->opt.BusyMs )
+        if r.IsOk( ) = false then return r
+        discard c->link.answer.Number( )
+        dim as int64 n = c->link.answer.Number( )
+        if n < 0 orelse n > 32767 then return LinkLost( @c->link )
+        cu->shape = SharedPtr( of Columns )( new Columns )
+        for i as int32 = 1 to n
+            cu->shape.Get( )->names.Push( c->link.answer.Text( ) )
+        next
+        r = TakeRemoteBlock( c, o )
+    case OP_FETCH
+        p.Number( o->cur.Get( )->id )
+        r = await LinkRequest( @c->link, wire.MSG_FETCH, p.Bytes( ), c->opt.BusyMs )
+        if r.IsOk( ) then
+            r = TakeRemoteBlock( c, o )
+        elseif r.Failure( ).Number( ) <> SQLITE_BUSY_CODE then
+            o->cur.Get( )->atServer = false             '' the server drops a set that fails
+            o->cur.Get( )->finished = true
+        end if
+    case OP_DROP
+        if o->cur.Get( )->atServer then
+            o->cur.Get( )->atServer = false
+            p.Number( o->cur.Get( )->id )
+            await LinkTell( @c->link, wire.MSG_CLOSE_SET, p.Bytes( ) )
+        end if
+    case OP_BEGIN
+        r = await RemoteExec( c, o->sql )
+    case OP_COMMIT
+        r = await RemoteExec( c, "commit" )
+    case OP_ROLLBACK
+        r = await RemoteExec( c, "rollback" )
+    case OP_CLOSE
+        dim as WriteTurn turn
+        turn.k = @c->link
+        await turn                              '' a cancel message may be on its way
+        if c->link.isTls andalso c->link.isOpen then discard await c->link.secure.Close( )
+        discard LinkLost( @c->link )
+    end select
+    return r
+end function
+
+async function RunOp( byval op as SharedPtr( of Op ) ) as BoolResult
+    if IsRemote( op.Get( )->core.Get( )->opt ) then return await RunRemote( op )
+    return await RunLocal( op )
+end function
+
+'' -------------------------------------------------------------- the queue
+
+sub ForgetCursor( byval c as DbCore ptr, byval cu as Cursor ptr )
+    for i as int32 = c->cursors.Count( ) - 1 to 0 step -1
+        if c->cursors[ i ].Get( ) = cu then c->cursors.Remove( i )
+    next
+end sub
+
+'' An op is done: what follows for the core, and its owner goes on.
+sub Finish( byval c as DbCore ptr, byval o as Op ptr )
+    dim as boolean good = o->result.IsOk( )
+    select case o->kind
+    case OP_OPEN
+        c->isOpen = good
+    case OP_BEGIN
+        if good then
+            c->tx = o->tx
+            if o->abandoned then c->mustRollBack = true
+        end if
+    case OP_COMMIT
+        if good then c->tx = 0
+    case OP_ROLLBACK
+        c->tx = 0
+        c->mustRollBack = false
+    case OP_CLOSE
+        c->isOpen = false
+        c->tx = 0
+        c->mustRollBack = false
+    case OP_SELECT
+        if good andalso o->more then c->cursors.Push( o->cur )
+        if o->abandoned then o->cur.Get( )->unwanted = true
+    case OP_FETCH
+        if o->more = false orelse ( good = false andalso o->cur.Get( )->finished ) then ForgetCursor( c, o->cur.Get( ) )
+    case OP_DROP
+        ForgetCursor( c, o->cur.Get( ) )
+    end select
+    o->done = true
+    if o->hasWaiter then
+        o->hasWaiter = false
+        o->waiter.Resume( )
+    end if
+end sub
+
+function NowFail( byval c as DbCore ptr, byval index as int32, byval f as SlFailure ) as boolean
+    dim as SharedPtr( of Op ) op = c->queue[ index ]
+    c->queue.Remove( index )
+    op.Get( )->result = Refuse( f )
+    op.Get( )->done = true
+    if op.Get( )->hasWaiter then
+        op.Get( )->hasWaiter = false
+        op.Get( )->waiter.Resume( )
+    end if
+    return true
+end function
+
+'' The next op that may run now. False when there is none.
+function TakeNext( byref core as const SharedPtr( of DbCore ), byref op as SharedPtr( of Op ) ) as boolean
+    dim as SharedPtr( of DbCore ) held = core
+    dim as DbCore ptr c = held.Get( )
+    if c->mustRollBack then
+        op = NewOp( core, OP_ROLLBACK, c->tx )
+        return true
+    end if
+    for i as int32 = 0 to c->cursors.Count( ) - 1
+        if c->cursors[ i ].Get( )->unwanted then
+            op = NewOp( core, OP_DROP )
+            op.Get( )->cur = c->cursors[ i ]
+            return true
+        end if
+    next
+    dim as int32 i = 0
+    do while i < c->queue.Count( )
+        dim as Op ptr o = c->queue[ i ].Get( )
+        if o->kind <> OP_OPEN andalso c->isOpen = false then
+            discard NowFail( c, i, SlFailure( SL_NO_OPEN_DATABASE ) )
+        elseif o->kind = OP_OPEN orelse o->kind = OP_CLOSE orelse o->kind = OP_FETCH orelse o->tx = c->tx orelse ( c->tx = 0 andalso o->kind = OP_BEGIN ) then
+            op = c->queue[ i ]
+            c->queue.Remove( i )
+            return true
+        elseif o->tx <> 0 andalso o->kind <> OP_BEGIN then
+            discard NowFail( c, i, SlFailure( SL_MISC_ERROR, "This transaction has ended" ) )
+        else
+            i += 1                              '' waits for the transaction
+        end if
+    loop
+    return false
+end function
+
+'' (A fetch may always run: what it reads was settled when the query began.)
+''
+'' Carries out ops until there are none, or only some that a transaction keeps out.
+async sub Pump( byval core as SharedPtr( of DbCore ) )
+    dim as DbCore ptr c = core.Get( )
+    defer scope
+        c->pumping = false
+        c->running.Reset( )                     '' cancelled with its loop: an op and its core hold each other
+    end scope
+    dim as SharedPtr( of Op ) op
+    do while TakeNext( core, op )
+        c->running = op
+        dim as BoolResult r = await RunOp( op )
+        op.Get( )->result = r
+        c->running.Reset( )
+        Finish( c, op.Get( ) )
+    loop
+    op.Reset( )
+    if c->queue.Count( ) > 0 andalso c->watching = false then
+        c->watching = true
+        discard async.StartSub( Watch( core ) )
+    end if
+end sub
+
+'' While ops wait for a transaction to end: not longer than for any other lock.
+async sub Watch( byval core as SharedPtr( of DbCore ) )
+    dim as DbCore ptr c = core.Get( )
+    defer c->watching = false
+    do while c->queue.Count( ) > 0
+        for i as int32 = c->queue.Count( ) - 1 to 0 step -1
+            dim as Op ptr o = c->queue[ i ].Get( )
+            if c->tx = 0 orelse o->tx = c->tx then
+                o->blockedSince = 0
+            elseif o->blockedSince = 0 then
+                o->blockedSince = timer
+            elseif ( timer - o->blockedSince ) * 1000 >= c->opt.BusyMs then
+                discard NowFail( c, i, SlFailure( SQLITE_BUSY_CODE, "database is locked by a transaction of this program" ) )
+            end if
+        next
+        await async.Delay( 20 )
+    loop
+end sub
+
+sub StartPump( byref core as const SharedPtr( of DbCore ) )
+    dim as SharedPtr( of DbCore ) held = core
+    dim as DbCore ptr c = held.Get( )
+    if c->pumping orelse IsLoopOf( c->mark ) = false then exit sub
+    c->pumping = true
+    discard async.StartSub( Pump( held ) )
+end sub
+
+'' The owner of an op has been cancelled.
+sub Abandon( byval o as Op ptr )
+    dim as DbCore ptr c = o->core.Get( )
+    o->abandoned = true
+    o->hasWaiter = false
+    for i as int32 = 0 to c->queue.Count( ) - 1
+        if c->queue[ i ].Get( ) = o then
+            c->queue.Remove( i )
+            exit sub
+        end if
+    next
+    if c->running.Get( ) <> o then exit sub
+    if o->kind < OP_EXEC orelse o->kind > OP_FETCH then exit sub
+    '' SQLite interrupts everything that is being read on the connection. While another query is
+    '' open this one is left to finish instead.
+    for i as int32 = 0 to c->cursors.Count( ) - 1
+        dim as Cursor ptr cu = c->cursors[ i ].Get( )
+        if cu <> o->cur.Get( ) andalso cu->finished = false andalso cu->unwanted = false then exit sub
+    next
+    if IsRemote( c->opt ) = false then
+        c->db.Interrupt( )
+    elseif c->link.isOpen then
+        if c->link.isWriting then c->link.cancelAsked = true else discard async.StartSub( SendCancel( o->core, c->link.lastId ) )
+    end if
+end sub
+
+async sub SendCancel( byval core as SharedPtr( of DbCore ), byval id as uint32 )
+    dim as Link ptr k = @core.Get( )->link
+    if k->isOpen = false orelse k->lastId <> id then return         '' answered meanwhile
+    if k->isWriting then
+        k->cancelAsked = true
+        return
+    end if
+    discard await LinkWrite( k, CancelFrame( k ) )
+end sub
+
+'' Sleeps until an op is done.
+type OpWait
+    as SharedPtr( of Op ) op
+    as boolean asleep                       '' set on the one copy that Suspend runs on
+    declare destructor( )
+    declare function GetAwaiter( ) as OpWait
+    declare function IsReady( ) as boolean
+    declare function Suspend( byref k as async.Resumer ) as boolean
+    declare sub Result( )
+end type
+
+destructor OpWait( )
+    if this.asleep andalso this.op.Get( )->done = false then Abandon( this.op.Get( ) )
+end destructor
+
+function OpWait.GetAwaiter( ) as OpWait
+    return this
+end function
+
+function OpWait.IsReady( ) as boolean
+    return this.op.Get( )->done
+end function
+
+function OpWait.Suspend( byref k as async.Resumer ) as boolean
+    this.op.Get( )->waiter = k
+    this.op.Get( )->hasWaiter = true
+    this.asleep = true
+    return true
+end function
+
+sub OpWait.Result( )
+end sub
+
+'' Puts an op in the queue and waits until it has been carried out.
+async function Perform( byval op as SharedPtr( of Op ) ) as BoolResult
+    dim as Op ptr o = op.Get( )
+    dim as DbCore ptr c = o->core.Get( )
+    if c = nullptr then return Refuse( SlFailure( SL_NO_OPEN_DATABASE ) )
+    if IsLoopOf( c->mark ) = false then
+        return Refuse( SlFailure( SL_MISC_ERROR, "This Database belongs to another event loop: open one in each async.Run" ) )
+    end if
+    c->queue.Push( op )
+    StartPump( o->core )
+    dim as OpWait w
+    w.op = op
+    await w
+    return o->result
+end function
+
+'' What a walk over rows holds. It going away ends the query.
+type CursorHold
+    as SharedPtr( of DbCore ) core
+    as SharedPtr( of Cursor ) cur
+    declare destructor( )
+end type
+
+destructor CursorHold( )
+    if this.cur.IsNull( ) then exit destructor
+    dim as Cursor ptr cu = this.cur.Get( )
+    for i as int32 = 0 to this.core.Get( )->cursors.Count( ) - 1
+        if this.core.Get( )->cursors[ i ].Get( ) = cu then
+            cu->unwanted = true
+            StartPump( this.core )
+            exit for
+        end if
+    next
+end destructor
+
+'' The next block of a query. It may have no rows, at the end.
+async function NextBlock( byval core as SharedPtr( of DbCore ), byval cur as SharedPtr( of Cursor ), byval tx as int64, byval b as SharedPtr( of Block ) ptr, _
+                          byval more as boolean ptr ) as BoolResult
+    dim as SharedPtr( of Op ) op = NewOp( core, OP_FETCH, tx )
+    op.Get( )->cur = cur
+    dim as BoolResult r = await Perform( op )
+    *b = op.Get( )->block
+    *more = cbool( r.IsOk( ) andalso op.Get( )->more )
+    return r
+end function

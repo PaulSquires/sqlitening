@@ -146,7 +146,7 @@ function Link.Connect( byref o as const Options ) as BoolResult
     dim as wire.Packer p
     dim as wire.Unpacker a
     p.Text( wire.MAGIC )
-    p.Number( wire.PROTOCOL_VERSION ) : p.Number( wire.PROTOCOL_VERSION )
+    p.Number( wire.LOWEST_VERSION ) : p.Number( wire.PROTOCOL_VERSION )
     dim as string user, computer
     if o.SendUser then user = os.UserName( ).ValueOr( "" )
     if o.SendComputer then computer = os.Hostname( ).ValueOr( "" )
@@ -160,7 +160,7 @@ function Link.Connect( byref o as const Options ) as BoolResult
         end if
         return hello
     end if
-    discard a.Number( )                                     '' the version: there is only one so far
+    discard a.Number( )                                     '' the version: the sl* calls need nothing of 2
     this.m_number = a.Number( )
     dim as boolean mustLogin = cbool( a.Number( ) = 1 )
     if a.IsWhole( ) = false then return this.Lost( )

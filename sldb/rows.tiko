@@ -1,0 +1,408 @@
+#module "sldb"
+#import "std/containers"
+#import "std/memory"
+#import "std/outcome"
+#import "sqlitening/engine"
+#import "sqlitening/slerror"
+using containers
+using memory
+using outcome
+using slerror
+'' Params and Row: values on their way to a database, and from one.
+
+public type BoolResult as Result( of boolean, SlFailure )
+
+function Done( ) as BoolResult
+    return Ok( of boolean, SlFailure )( true )
+end function
+
+function Refuse( byval f as SlFailure ) as BoolResult
+    return Fail( of boolean, SlFailure )( f )
+end function
+
+'' The values for the ? in an SQL text, in order: Params( ).Add( 5 ).Add( "Ann" ).AddNull( )
+public type Params
+    declare function Add( byval v as int64 ) byref as Params
+    declare function Add( byval v as float64 ) byref as Params
+    declare function Add( byval v as boolean ) byref as Params              '' 1 or 0: SQLite has no booleans
+    declare function Add( byref v as const ustring ) byref as Params
+    declare function Add( byref v as const Array( of ubyte ) ) byref as Params          '' a blob
+    declare function AddNull( ) byref as Params
+    declare const function Count( ) as int32
+    declare sub Clear( )
+    declare const function Bytes_( ) as string                              '' for this module
+private:
+    as engine.ValueWriter m_values
+end type
+
+function Params.Add( byval v as int64 ) byref as Params
+    this.m_values.AddInt64( v )
+    return this
+end function
+
+function Params.Add( byval v as float64 ) byref as Params
+    this.m_values.AddFloat64( v )
+    return this
+end function
+
+function Params.Add( byval v as boolean ) byref as Params
+    this.m_values.AddInt64( iif( v, 1, 0 ) )
+    return this
+end function
+
+function Params.Add( byref v as const ustring ) byref as Params
+    this.m_values.AddText( v )
+    return this
+end function
+
+function Params.Add( byref v as const Array( of ubyte ) ) byref as Params
+    if v.Count( ) = 0 then
+        this.m_values.AddBlob( @"", 0 )
+    else
+        this.m_values.AddBlob( @v.Item( 0 ), v.Count( ) )
+    end if
+    return this
+end function
+
+function Params.AddNull( ) byref as Params
+    this.m_values.AddNull( )
+    return this
+end function
+
+const function Params.Count( ) as int32
+    return this.m_values.Count( )
+end function
+
+sub Params.Clear( )
+    this.m_values.Clear( )
+end sub
+
+const function Params.Bytes_( ) as string
+    return this.m_values.Bytes( )
+end function
+
+'' What the rows of one query share.
+type Columns
+    as Array( of ustring ) names
+end type
+
+'' Some rows as they came, and where each value is in them. Never changed once it is made, so any
+'' number of Rows can look at it.
+type Block
+    as string bytes
+    as SharedPtr( of Columns ) shape
+    as const Columns ptr cols                   '' the same
+    as int32 width, height
+    as Array( of engine.Value ) values
+end type
+
+'' A null pointer when the bytes are damaged.
+function MakeBlock( byref bytes as const string, byref shape as const SharedPtr( of Columns ) ) as SharedPtr( of Block )
+    dim as SharedPtr( of Block ) r = SharedPtr( of Block )( new Block )
+    dim as Block ptr b = r.Get( )
+    b->bytes = bytes
+    b->shape = shape
+    b->cols = b->shape.Get( )
+    b->width = b->cols->names.Count( )
+    dim as integer at = 0
+    b->values.Reserve( len( bytes ) \ 8 + 4 )
+    do while at < len( b->bytes )
+        dim as engine.Value v
+        if engine.NextValue( b->bytes, at, v ) = false then return SharedPtr( of Block )( )
+        b->values.Push( v )
+    loop
+    if b->width > 0 then b->height = b->values.Count( ) \ b->width
+    if b->height * b->width <> b->values.Count( ) then return SharedPtr( of Block )( )
+    return r
+end function
+
+public enum ValueKind                       '' SQLite's numbers
+    VALUE_INT64 = 1
+    VALUE_FLOAT64 = 2
+    VALUE_TEXT = 3
+    VALUE_BLOB = 4
+    VALUE_NULL = 5
+end enum
+
+'' For the fields of Row.Into: an outcome.Optional, so with HasValue( ), Value( ) and ValueOr( ).
+'' They have names of their own because tiko 0.2.4 can not compile overloads that differ in the
+'' argument of a generic with debug information.
+public type OptionalInt64 extends Optional( of int64 )
+    as ubyte unused_
+end type
+public type OptionalFloat64 extends Optional( of float64 )
+    as ubyte unused_
+end type
+public type OptionalText extends Optional( of ustring )
+    as ubyte unused_
+end type
+
+'' One row. It stays good after the walk, the query and the database are gone, and copying one
+'' copies no values.
+''
+'' A column is a number from 0 or a name, in capitals or not. One that the row does not have is
+'' runtime error 6, like an index outside an array; HasColumn tells.
+'' A value of another type is converted as SQLite's CAST does; null gives 0, false or "".
+public type Row
+    declare const function ColumnCount( ) as int32
+    declare const function ColumnName( byval column as int32 ) as ustring
+    declare const function HasColumn( byref name_ as const ustring ) as boolean
+    declare const function Kind( byval column as int32 ) as ValueKind
+    declare const function Kind( byref column as const ustring ) as ValueKind
+    declare const function IsNull( byval column as int32 ) as boolean
+    declare const function IsNull( byref column as const ustring ) as boolean
+    declare const function AsInt64( byval column as int32 ) as int64
+    declare const function AsInt64( byref column as const ustring ) as int64
+    declare const function AsFloat64( byval column as int32 ) as float64
+    declare const function AsFloat64( byref column as const ustring ) as float64
+    declare const function AsBoolean( byval column as int32 ) as boolean                '' not 0
+    declare const function AsBoolean( byref column as const ustring ) as boolean
+    declare const function AsText( byval column as int32 ) as ustring
+    declare const function AsText( byref column as const ustring ) as ustring
+    declare const function AsBlob( byval column as int32 ) as Array( of ubyte )         '' a text's bytes are UTF-8
+    declare const function AsBlob( byref column as const ustring ) as Array( of ubyte )
+
+    '' Fills the fields of a type that has 'derive fields' from the columns with the same names.
+    '' A field may be int32, int64, float32, float64, boolean or ustring, or for a column that can
+    '' be null an OptionalInt64, OptionalFloat64 or OptionalText. SL_INVALID_COLUMN when a field
+    '' has no column.
+    declare function Into( of T )( byref x as T ) as BoolResult
+
+    '' For this module.
+    declare sub Set_( byref b as const SharedPtr( of Block ), byval index as int32 )
+    declare const function Find_( byref name_ as const ustring ) as int32               '' -1 without one
+private:
+    declare const function At( byval column as int32 ) as const engine.Value ptr
+    declare const function Raw( byval column as int32 ) as string
+    declare const function Must( byref name_ as const ustring ) as int32
+    as SharedPtr( of Block ) m_block
+    as const Block ptr m_b                  '' the same
+    as int32 m_first                        '' its first value there
+end type
+
+sub Row.Set_( byref b as const SharedPtr( of Block ), byval index as int32 )
+    this.m_block = b
+    this.m_b = this.m_block.Get( )
+    this.m_first = index * this.m_b->width
+end sub
+
+const function Row.At( byval column as int32 ) as const engine.Value ptr
+    if this.m_b = nullptr orelse column < 0 orelse column >= this.m_b->width then error 6
+    return @this.m_b->values.Item( this.m_first + column )
+end function
+
+const function Row.Raw( byval column as int32 ) as string
+    dim as const engine.Value ptr v = this.At( column )
+    return mid( this.m_b->bytes, v->First + 1, v->Size )
+end function
+
+const function Row.ColumnCount( ) as int32
+    if this.m_b = nullptr then return 0
+    return this.m_b->width
+end function
+
+const function Row.ColumnName( byval column as int32 ) as ustring
+    discard this.At( column )
+    return this.m_b->cols->names.Item( column )
+end function
+
+const function Row.Find_( byref name_ as const ustring ) as int32
+    dim as ustring wanted = lcase( name_ )
+    for i as int32 = 0 to this.ColumnCount( ) - 1
+        if lcase( this.m_b->cols->names.Item( i ) ) = wanted then return i
+    next
+    return -1
+end function
+
+const function Row.HasColumn( byref name_ as const ustring ) as boolean
+    return cbool( this.Find_( name_ ) >= 0 )
+end function
+
+const function Row.Must( byref name_ as const ustring ) as int32
+    dim as int32 i = this.Find_( name_ )
+    if i < 0 then error 6
+    return i
+end function
+
+const function Row.Kind( byval column as int32 ) as ValueKind
+    return cast( ValueKind, this.At( column )->Kind )
+end function
+
+const function Row.Kind( byref column as const ustring ) as ValueKind
+    return this.Kind( this.Must( column ) )
+end function
+
+const function Row.IsNull( byval column as int32 ) as boolean
+    return cbool( this.At( column )->Kind = engine.COLUMN_NULL )
+end function
+
+const function Row.IsNull( byref column as const ustring ) as boolean
+    return this.IsNull( this.Must( column ) )
+end function
+
+const function Row.AsInt64( byval column as int32 ) as int64
+    dim as const engine.Value ptr v = this.At( column )
+    select case v->Kind
+    case engine.COLUMN_INT64   : return v->Whole
+    case engine.COLUMN_FLOAT64
+        '' Beyond an int64's range the nearest one, as SQLite does.
+        if v->Real >= 9223372036854775807.0 then return 9223372036854775807ll
+        if v->Real <= -9223372036854775808.0 then return -9223372036854775807ll - 1
+        return clngint( fix( v->Real ) )
+    case engine.COLUMN_NULL    : return 0
+    end select
+    return vallng( this.Raw( column ) )
+end function
+
+const function Row.AsInt64( byref column as const ustring ) as int64
+    return this.AsInt64( this.Must( column ) )
+end function
+
+const function Row.AsFloat64( byval column as int32 ) as float64
+    dim as const engine.Value ptr v = this.At( column )
+    select case v->Kind
+    case engine.COLUMN_INT64   : return v->Whole
+    case engine.COLUMN_FLOAT64 : return v->Real
+    case engine.COLUMN_NULL    : return 0
+    end select
+    return val( this.Raw( column ) )
+end function
+
+const function Row.AsFloat64( byref column as const ustring ) as float64
+    return this.AsFloat64( this.Must( column ) )
+end function
+
+const function Row.AsBoolean( byval column as int32 ) as boolean
+    return cbool( this.AsFloat64( column ) <> 0 )
+end function
+
+const function Row.AsBoolean( byref column as const ustring ) as boolean
+    return this.AsBoolean( this.Must( column ) )
+end function
+
+const function Row.AsText( byval column as int32 ) as ustring
+    dim as const engine.Value ptr v = this.At( column )
+    select case v->Kind
+    case engine.COLUMN_INT64   : return str( v->Whole )
+    case engine.COLUMN_NULL    : return ""
+    case engine.COLUMN_FLOAT64
+        dim as string s = str( v->Real )
+        if instr( s, any ".eEnN" ) = 0 then s &= ".0"           '' 2 is an integer, 2.0 is not
+        return s
+    end select
+    return this.Raw( column )
+end function
+
+const function Row.AsText( byref column as const ustring ) as ustring
+    return this.AsText( this.Must( column ) )
+end function
+
+const function Row.AsBlob( byval column as int32 ) as Array( of ubyte )
+    dim as Array( of ubyte ) r
+    dim as const engine.Value ptr v = this.At( column )
+    if v->Kind = engine.COLUMN_TEXT orelse v->Kind = engine.COLUMN_BLOB then
+        if v->Size > 0 then
+            r.Reserve( v->Size )
+            r.SetCount( v->Size )
+            fb_memcopy( r[ 0 ], this.m_b->bytes[ v->First ], v->Size )
+        end if
+    elseif v->Kind <> engine.COLUMN_NULL then
+        dim as string s = this.AsText( column )
+        for i as integer = 0 to len( s ) - 1
+            r.Push( s[ i ] )
+        next
+    end if
+    return r
+end function
+
+const function Row.AsBlob( byref column as const ustring ) as Array( of ubyte )
+    return this.AsBlob( this.Must( column ) )
+end function
+
+'' What visitfields calls for each field in Row.Into.
+type FieldFiller
+    as const Row ptr source
+    as ustring missing                          '' the first field without a column
+    declare function Has( byref nm as const ustring, byref column as int32 ) as boolean
+    declare sub Visit( byval nm as ustring, byref x as int32 )
+    declare sub Visit( byval nm as ustring, byref x as int64 )
+    declare sub Visit( byval nm as ustring, byref x as float32 )
+    declare sub Visit( byval nm as ustring, byref x as float64 )
+    declare sub Visit( byval nm as ustring, byref x as boolean )
+    declare sub Visit( byval nm as ustring, byref x as ustring )
+    declare sub Visit( byval nm as ustring, byref x as OptionalInt64 )
+    declare sub Visit( byval nm as ustring, byref x as OptionalFloat64 )
+    declare sub Visit( byval nm as ustring, byref x as OptionalText )
+end type
+
+function FieldFiller.Has( byref nm as const ustring, byref column as int32 ) as boolean
+    column = this.source->Find_( nm )
+    if column >= 0 then return true
+    if len( this.missing ) = 0 then this.missing = nm
+    return false
+end function
+
+sub FieldFiller.Visit( byval nm as ustring, byref x as int32 )
+    dim as int32 c
+    if this.Has( nm, c ) then x = this.source->AsInt64( c )
+end sub
+
+sub FieldFiller.Visit( byval nm as ustring, byref x as int64 )
+    dim as int32 c
+    if this.Has( nm, c ) then x = this.source->AsInt64( c )
+end sub
+
+sub FieldFiller.Visit( byval nm as ustring, byref x as float32 )
+    dim as int32 c
+    if this.Has( nm, c ) then x = this.source->AsFloat64( c )
+end sub
+
+sub FieldFiller.Visit( byval nm as ustring, byref x as float64 )
+    dim as int32 c
+    if this.Has( nm, c ) then x = this.source->AsFloat64( c )
+end sub
+
+sub FieldFiller.Visit( byval nm as ustring, byref x as boolean )
+    dim as int32 c
+    if this.Has( nm, c ) then x = this.source->AsBoolean( c )
+end sub
+
+sub FieldFiller.Visit( byval nm as ustring, byref x as ustring )
+    dim as int32 c
+    if this.Has( nm, c ) then x = this.source->AsText( c )
+end sub
+
+sub FieldFiller.Visit( byval nm as ustring, byref x as OptionalInt64 )
+    dim as int32 c
+    if this.Has( nm, c ) then OrInt64( *this.source, c, x )
+end sub
+
+sub FieldFiller.Visit( byval nm as ustring, byref x as OptionalFloat64 )
+    dim as int32 c
+    if this.Has( nm, c ) then OrFloat64( *this.source, c, x )
+end sub
+
+sub FieldFiller.Visit( byval nm as ustring, byref x as OptionalText )
+    dim as int32 c
+    if this.Has( nm, c ) then OrText( *this.source, c, x )
+end sub
+
+sub OrInt64( byref w as const Row, byval column as int32, byref x as OptionalInt64 )
+    if w.IsNull( column ) then *cast( Optional( of int64 ) ptr, @x ) = None( of int64 )( ) else *cast( Optional( of int64 ) ptr, @x ) = Some( of int64 )( w.AsInt64( column ) )
+end sub
+
+sub OrFloat64( byref w as const Row, byval column as int32, byref x as OptionalFloat64 )
+    if w.IsNull( column ) then *cast( Optional( of float64 ) ptr, @x ) = None( of float64 )( ) else *cast( Optional( of float64 ) ptr, @x ) = Some( of float64 )( w.AsFloat64( column ) )
+end sub
+
+sub OrText( byref w as const Row, byval column as int32, byref x as OptionalText )
+    if w.IsNull( column ) then *cast( Optional( of ustring ) ptr, @x ) = None( of ustring )( ) else *cast( Optional( of ustring ) ptr, @x ) = Some( of ustring )( w.AsText( column ) )
+end sub
+
+function Row.Into( of T )( byref x as T ) as BoolResult
+    dim as FieldFiller f
+    f.source = @this
+    visitfields( x, f )
+    if len( f.missing ) > 0 then return Refuse( SlFailure( SL_INVALID_COLUMN, "Invalid column name or number: the row has no column " & f.missing ) )
+    return Done( )
+end function

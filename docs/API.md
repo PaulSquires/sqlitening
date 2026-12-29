@@ -12,6 +12,7 @@ letters in one text, such as `"CE"`; upper and lower case are different letters.
 - **Threads:** each thread has its own connection, open database and sets. A task that uses `await` may
   move to another thread, so keep a series of calls in one thread. On Linux give `threadcreate` a stack
   size, such as `threadcreate( @Work, p, 1000000 )`.
+- **New programs** can use the [typed API](TYPED.md) instead, with `await`, or both together.
 - **Separators:** `slNUL`, `slBS` and `slVT` are characters 0, 8 and 11.
 
 ## Errors
