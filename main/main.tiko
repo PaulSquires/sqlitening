@@ -212,7 +212,7 @@ sub AddRunningOptions( byref c as cli.Parser )
 end sub
 
 dim p as cli.Parser = cli.Parser( "sqlitening", "The SQLitening server." )
-p.SetVersion( "1.0.0-beta.1" )
+p.SetVersion( "1.0.0-beta.2" )
 scope
     dim byref as cli.Parser c = p.AddCommand( "serve", "Run the server in this console" )
     c.AddOption( "config", "", "FILE", CONFIG_HELP )

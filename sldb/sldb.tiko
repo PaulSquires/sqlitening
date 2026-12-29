@@ -1,4 +1,5 @@
 #module "sldb"
+#import "sqlitening/threaded"
 #import "std/async"
 #import "std/containers"
 #import "std/memory"
@@ -139,6 +140,7 @@ public type DatabaseResult as Result( of Database, SlFailure )
 
 '' ":memory:" is a database in memory. At a server, path is the file's name in its data folder.
 public async function OpenDatabase( byval path as ustring, byval o as Options = Options( ) ) as DatabaseResult
+    if threaded.WITH_MT = false then return Fail( of Database, SlFailure )( SlFailure( SL_MISC_ERROR, threaded.WHY_NOT ) )
     dim as SharedPtr( of DbCore ) core = SharedPtr( of DbCore )( new DbCore )
     dim as DbCore ptr c = core.Get( )
     c->mark = MarkOfLoop( )

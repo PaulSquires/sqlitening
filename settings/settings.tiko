@@ -1,4 +1,5 @@
 #module "settings"
+#import "sqlitening/threaded"
 #import "std/config"
 #import "std/containers"
 #import "std/fs"

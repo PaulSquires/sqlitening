@@ -1,0 +1,25 @@
+#module "threaded"
+'' threaded -- was the program built with -mt?
+''
+'' The server and sldb work on a thread pool, and std/async has none without -mt. A module can not
+'' ask for -mt, and the check of tiko's package index compiles every package without it. So every
+'' file that needs it imports this module FIRST: a module that reads 'threadwait' turns the
+'' threaded runtime on for all modules after it (tiko's page on __FB_MT__).
+''
+'' That is enough to compile, but not to run: a module that was read earlier, such as
+'' std/memory, stays without it, and its counts are then not safe between threads. So sldb and
+'' the server ask here first, and refuse to work.
+
+'' Before the call below, or it would always be true.
+#if __FB_MT__
+public const WITH_MT as boolean = true
+#else
+public const WITH_MT as boolean = false
+#endif
+
+public const WHY_NOT = "Build this program with -mt: put #cmdline ""-mt"" in the first line of its main file"
+
+'' Never called; reading it is what counts.
+private sub TurnOn( byval thread as any ptr )
+    threadwait( thread )
+end sub

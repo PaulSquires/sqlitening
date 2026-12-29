@@ -1,4 +1,5 @@
 #module "sldb"
+#import "sqlitening/threaded"
 #import "std/containers"
 #import "std/memory"
 #import "std/outcome"

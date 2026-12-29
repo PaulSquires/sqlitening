@@ -1,4 +1,5 @@
 #module "admin"
+#import "sqlitening/threaded"
 #import "std/cli"
 #import "std/containers"
 #import "sqlitening/codec"

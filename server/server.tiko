@@ -1,4 +1,5 @@
 #module "server"
+#import "sqlitening/threaded"
 #import "std/async"
 #import "std/aio"
 #import "std/net"
@@ -281,6 +282,7 @@ end function
 
 '' Runs the server until Stop( ).
 public function Run( byref s as const Settings ) as BoolResult
+    if threaded.WITH_MT = false then return Refuse( SlFailure( SL_MISC_ERROR, threaded.WHY_NOT ) )
     dim as int32 idle = 0
     if __tko_atomic_cas( @state, @idle, 1, 0, 3, 1 ) = 0 then return Refuse( SlFailure( SL_MISC_ERROR, "The server is already running" ) )
     defer __tko_atomic_store( @state, 0, 3 )
