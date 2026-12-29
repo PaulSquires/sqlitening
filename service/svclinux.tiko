@@ -66,6 +66,9 @@ function Tool( byref line_ as const ustring, byref path as const ustring = "" ) 
 end function
 
 function NeedsRoot( byref nm as const ustring ) as BoolResult
+#ifdef TIKO_OS_MACOS
+    return Refuse( "There is no service on macOS. Start 'sqlitening serve' yourself, or with launchd." )
+#endif
     if IsGoodName( nm ) = false then return Refuse( "A service name has only letters, digits, - _ and ." )
     if OsUserId( ) <> 0 then return Refuse( "This needs the rights of root: use sudo." )
     return Done( )

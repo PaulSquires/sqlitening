@@ -863,7 +863,7 @@ one with encryption and a login.
 | Insert 100,000 rows with `ExecMany` | 0.11 s | 0.14 s | 0.09 s | 0.11 s |
 | Selects per second, 20 databases in one thread | 55,000 | 48,000 | 70,000 | 44,000 |
 
-Named locks, files, Procs and column encryption have no typed calls. Not tested: a server on macOS.
+Named locks, files, Procs and column encryption have no typed calls.
 
 **A client on another computer.** `tests/network_mac.sh` runs a server on Windows and the clients on a Mac:
 `tests/networkcheck.tiko`, and `tests/networkload.tiko` with ten threads of `sl*` calls and ten typed tasks. It ran
@@ -878,6 +878,15 @@ Windows firewall. The clients compile on macOS unchanged.
   the next request.
 - The times were those of the network, which had a round trip of 32 to 168 ms by `ping`: 10.5 ms for a small select,
   0.24 s for 100,000 rows.
+
+**A server on a Mac.** `tests/network_macserver.sh` runs the server on a Mac (Apple silicon) and the same clients on
+Windows. It passed directly over the network [ran]: refusals, `sl*` and typed calls, a Proc, 20 clients for 30 s with
+8,212 requests and every total right, and a stop with Ctrl+C's signal. `tiko test` passes its 109 tests on macOS too. On
+the Mac alone a small select takes 0.17 ms and 100,000 rows 66 ms.
+
+- D5 stands: macOS is not a platform of the first release. There is no service for it, and `sqlitening service` says so.
+- It needs OpenSSL 3 from Homebrew for accounts, certificates and encrypted columns.
+- Not tested: a server on macOS that loses its network, Macs with Intel processors.
 
 **A cable pulled out.** `tests/network_cut.sh` cuts the network between two private networks on Linux, and
 `tests/network_mac.sh ... cut` turns the WLAN of a Mac off for 75 seconds, with the server on Windows [ran].

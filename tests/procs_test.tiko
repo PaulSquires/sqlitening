@@ -9,6 +9,8 @@ using sqlitening
 
 #ifdef TIKO_OS_WINDOWS
 const ENDING = ".dll"
+#elseif defined( TIKO_OS_MACOS )
+const ENDING = ".dylib"
 #else
 const ENDING = ".so"
 #endif
