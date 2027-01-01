@@ -532,9 +532,63 @@ private async sub AfterTheMess( byval o as sldb.Options )
     testing.ExpectEq( WhyExec( await db.Exec( "insert into T values( 5 )" ) ), 0 )
 end sub
 
+const MANY_ROWS = "with recursive S( n ) as ( select 1 union all select n + 1 from S where n < 3000 ) insert into R select n, printf( '%.*c', 100, 'x' ) from S returning n, t"
+
+private function WhyOne( byval r as sldb.OneResult ) as int32
+    if r.IsOk( ) then return 0
+    return r.Failure( ).Number( )
+end function
+
+'' SQLite gives the rows of such a statement before it commits, and the commit may find the database locked.
+private async sub CheckReturning( byval o as sldb.Options )
+    o.BusyMs = 300
+    dim as sldb.Database db = await OpenOne( o, "returning.db3" )
+    testing.ExpectEq( WhyExec( await db.Exec( "pragma journal_mode = delete; create table R( n integer, t text )" ) ), 0 )
+    dim as sldb.Database reader = await OpenOne( o, "returning.db3" )
+    dim as sldb.TransactionResult held = await reader.Begin( sldb.TRANSACTION_DEFERRED )
+    testing.Expect( held.IsOk( ) )
+    if held.IsOk( ) = false then return
+    dim as sldb.Transaction tx = held.Value( )
+    testing.ExpectEq( WhyOne( await tx.QueryOne( "select count(*) from R" ) ), 0 )
+    '' It waits as long as it may, and then says that nothing was written.
+    dim as float64 started = timer
+    testing.ExpectEq( WhyOne( await db.QueryOne( "insert into R values( 1, 'a' ) returning n" ) ), 5 )
+    testing.Expect( cbool( timer - started > 0.25 ) )
+    dim as sldb.RowsResult all_ = await db.QueryAll( MANY_ROWS )
+    testing.Expect( all_.IsOk( ) = false )
+    if all_.IsOk( ) = false then testing.ExpectEq( all_.Failure( ).Number( ), 5 )
+    dim as int32 rows = 0, why = 0
+    for each await r in db.Query( MANY_ROWS )
+        if r.IsOk( ) = false then why = r.Failure( ).Number( ) : exit for
+        rows += 1
+    next
+    testing.ExpectEq( rows, 0 )
+    testing.ExpectEq( why, 5 )
+    '' Once the reader lets go, it goes through: once, and with every row.
+    o.BusyMs = 10000
+    dim as sldb.Database patient = await OpenOne( o, "returning.db3" )
+    dim as async.Task( of sldb.RowsResult ) waiting = async.Start( patient.QueryAll( MANY_ROWS ) )
+    await async.Delay( 150 )
+    testing.ExpectEq( WhyBool( await tx.Rollback( ) ), 0 )
+    all_ = await waiting
+    testing.Expect( all_.IsOk( ) )
+    if all_.IsOk( ) then
+        testing.ExpectEq( all_.Value( ).Count( ), 3000 )
+        dim as int64 total = 0
+        for i as int32 = 0 to all_.Value( ).Count( ) - 1
+            total += all_.Value( )[ i ].AsInt64( 0 )
+        next
+        testing.ExpectEq( total, 4501500 )
+    end if
+    testing.ExpectEq( await One( db, "select count(*) from R" ), 3000 )
+    testing.ExpectEq( WhyOne( await db.QueryOne( "insert into R values( 1, 'a' ) returning n" ) ), 0 )
+    testing.ExpectEq( await One( reader, "select count(*) from R" ), 3001 )
+end sub
+
 private sub CheckAll( byref o as const sldb.Options )
     async.RunSub( CheckValues( o ) )
     async.RunSub( CheckChanges( o ) )
+    async.RunSub( CheckReturning( o ) )
     async.RunSub( CheckWalks( o ) )
     async.RunSub( CheckTransactions( o ) )
     async.RunSub( CheckCancelling( o ) )

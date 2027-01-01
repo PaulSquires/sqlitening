@@ -189,10 +189,22 @@ function LocalSelect( byval c as DbCore ptr, byval o as Op ptr ) as BoolResult
         dim as boolean changes = cbool( cu->st.IsReadOnly( ) = false )
         if changes then ReadAllRest( c )
         r = ReadBlock( cu, FIRST_BLOCK, o->block )
-        if r.IsOk( ) andalso changes then ReadRest( cu )
+        if r.IsOk( ) andalso changes then
+            ReadRest( cu )
+            if cu->failure.Number( ) <> 0 then
+                '' SQLite gives the rows before it commits, so nothing was changed after all. No row
+                '' may be seen, and when the database was busy all of it can run again.
+                r = Refuse( cu->failure )
+                cu->failure = SlFailure( 0 )
+                cu->waiting.Clear( )
+                cu->finished = false
+                cu->shape = SharedPtr( of Columns )( )
+                o->block = SharedPtr( of Block )( )
+            end if
+        end if
     end if
     if r.IsOk( ) = false then cu->st.Close( )
-    o->more = HasMore( *cu )
+    o->more = cbool( r.IsOk( ) andalso HasMore( *cu ) )
     return r
 end function
 
@@ -204,6 +216,7 @@ function LocalFetch( byval cu as Cursor ptr, byval o as Op ptr ) as BoolResult
     elseif cu->failure.Number( ) <> 0 then
         r = Refuse( cu->failure )
         cu->failure = SlFailure( 0 )
+        discard o->core.Get( )->db.WaitHelps( )         '' forgets it: this can not be tried again
     elseif cu->finished = false then
         r = ReadBlock( cu, NEXT_BLOCK, o->block )
     end if

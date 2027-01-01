@@ -86,9 +86,10 @@ end function
 sub ConnRegister( byval c as Conn ptr )
     mutexlock( connMutex )
     lastNumber += 1
-    openCount += 1
+    '' ConnForget subtracts without this mutex, so the plain += would lose some of it.
+    dim as int32 open_ = __tko_atomic_fetchadd( @openCount, 1, 3 ) + 1
     c->number = lastNumber
-    c->refused = cbool( config.MaxConnections > 0 andalso openCount > config.MaxConnections )
+    c->refused = cbool( config.MaxConnections > 0 andalso open_ > config.MaxConnections )
     c->nextOfAll = firstConn
     firstConn = c
     mutexunlock( connMutex )

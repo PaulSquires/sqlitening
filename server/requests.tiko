@@ -211,12 +211,23 @@ function DoSelect( byval c as Conn ptr, byref q as wire.Unpacker, byref a as wir
     if r.IsOk( ) andalso len( dats ) > 0 then r = iif( typed, s->st.BindValues( dats, at ), s->st.Bind( dats, at ) )
     dim as boolean isEmpty = s->st.IsEmpty( )
     '' One that changes data waits until the other sets have their rows, like any other change.
-    if r.IsOk( ) andalso isEmpty = false andalso s->st.IsReadOnly( ) = false then ReadAllSets( c )
+    dim as boolean changes = cbool( r.IsOk( ) andalso isEmpty = false andalso s->st.IsReadOnly( ) = false )
+    if changes then ReadAllSets( c )
     dim as BoolResult rows
+    dim as string bytes
     if r.IsOk( ) = false then
         rows = Refuse( r.Failure( ) )
     else
         rows = ReadFirst( s, firstSize, a, isEmpty )
+        if rows.IsOk( ) then bytes = s->writer.Bytes( )
+        '' SQLite gives the rows of a change before it commits. So it is done to its end first, and
+        '' when that fails the client gets no row: nothing was changed.
+        if rows.IsOk( ) andalso changes then
+            do until s->finished
+                ReadAhead( c, s )
+            loop
+            if s->failure.Number( ) <> 0 then rows = Refuse( s->failure )
+        end if
     end if
     if rows.IsOk( ) = false then
         RowSetFree( c, s )
@@ -229,9 +240,9 @@ function DoSelect( byval c as Conn ptr, byref q as wire.Unpacker, byref a as wir
         end if
         return rows
     end if
-    dim as boolean more = cbool( s->finished = false orelse s->failure.Number( ) <> 0 )
+    dim as boolean more = cbool( s->finished = false orelse s->first <> nullptr orelse s->failure.Number( ) <> 0 )
     a.Number( iif( more, 1, 0 ) )
-    a.Text( s->writer.Bytes( ) )
+    a.Text( bytes )
     if more then
         s->nextSet = c->sets
         c->sets = s

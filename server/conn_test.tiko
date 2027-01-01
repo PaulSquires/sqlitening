@@ -1,0 +1,30 @@
+#module "server"
+#import "std/testing"
+
+const COUNT_THREADS = 8
+
+'' Each thread is a loop of its own, as in the server: only that one touches its list.
+private sub ComeAndGo( byval p as any ptr )
+    dim as int32 index = cast( integer, p )
+    for i as int32 = 1 to 5000
+        dim as Conn ptr c = new Conn
+        c->loopIndex = index
+        ConnRegister( c )
+        c->nextConn = loops( index ).firstConn
+        loops( index ).firstConn = c
+        ConnForget( c )
+    next
+end sub
+
+test "connections that come and go on several loops are counted right"
+    '' Stopping waits for this count to be 0.
+    dim as any ptr threads( 0 to COUNT_THREADS - 1 )
+    for i as int32 = 0 to COUNT_THREADS - 1
+        threads( i ) = threadcreate( @ComeAndGo, cast( any ptr, cast( integer, i ) ), 1000000 )
+    next
+    for i as int32 = 0 to COUNT_THREADS - 1
+        threadwait( threads( i ) )
+    next
+    testing.ExpectEq( ConnCount( ), 0 )
+    testing.Expect( cbool( firstConn = nullptr ) )
+end test
