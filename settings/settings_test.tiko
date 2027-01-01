@@ -82,6 +82,10 @@ test "accounts are kept, and a secret in the data folder is refused"
 #endif
     b.Server.DataFolder = "."
     testing.ExpectFalse( LoadSecrets( b ).IsOk( ) )
+    '' A whole disk ends with a separator already.
+    dim as ustring root = left( f, instr( f, fs.PathSeparator( ) ) )
+    testing.Expect( IsInside( fs.PathJoin( f, "accounts.toml" ), root ) )
+    testing.ExpectFalse( IsInside( f & "2", f ) )
     discard fs.RemoveDirAll( f )
 end test
 

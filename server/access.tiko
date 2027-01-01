@@ -79,6 +79,12 @@ function PasswordAllows( byref nm as const string, byref given as const string, 
     return cbool( kind <> ACCESS_PUT )              '' without a rule all but slPutFile
 end function
 
+'' SQLite's own files beside a database hold its data, but no rule names them.
+function IsBeside( byref nm as const string ) as boolean
+    dim as string low = lcase( nm )
+    return cbool( right( low, 4 ) = "-wal" orelse right( low, 4 ) = "-shm" orelse right( low, 8 ) = "-journal" )
+end function
+
 '' The full path of the file a client means, or the failure to give it. mustExist: a missing file
 '' is SL_FILE_DOES_NOT_EXIST.
 function ResolvePath( byref asked as const string, byref pw as const string, byval kind as AccessKind, byval mustExist as boolean ) as PathResult
@@ -95,11 +101,12 @@ function ResolvePath( byref asked as const string, byref pw as const string, byv
         if len( piece ) = 0 orelse instr( ". ", right( piece, 1 ) ) > 0 then return NoPath( SL_ACCESS_DENIED )
         rest = mid( rest, len( piece ) + 2 )
     loop
-    '' SQLite's own files beside a database hold its data, but no rule names them.
-    if right( lcase( nm ), 4 ) = "-wal" orelse right( lcase( nm ), 4 ) = "-shm" orelse right( lcase( nm ), 8 ) = "-journal" then return NoPath( SL_ACCESS_DENIED )
+    if IsBeside( nm ) then return NoPath( SL_ACCESS_DENIED )
     dim as fs.FsResultUStr r = fs.CanonicalPath( dataRoot & nm, true )
     if r.IsOk( ) = false then return NoPath( SL_ACCESS_DENIED )
     dim as string full = r.Value( )
+    '' Again: LONGOR~2.DB3 may be longorders.db3-wal, and a link may lead to one.
+    if IsBeside( full ) then return NoPath( SL_ACCESS_DENIED )
 #ifdef TIKO_OS_WINDOWS
     if SameName( left( full, len( dataRoot ) ), dataRoot ) = false then return NoPath( SL_ACCESS_DENIED )
 #else

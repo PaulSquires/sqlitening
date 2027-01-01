@@ -319,6 +319,34 @@ test "file rules"
     StopServer( )
 end test
 
+#ifdef TIKO_OS_WINDOWS
+extern "Windows"
+    declare function OsShortName alias "GetShortPathNameA" ( byval full as const zstring ptr, byval result as zstring ptr, byval size as uint32 ) as uint32
+end extern
+
+test "a database with a password can not be read through the short names of its other files"
+    redim settings.Files( 0 to 0 )
+    settings.Files( 0 ).Name = "longorders.db3" : settings.Files( 0 ).Passwords = "pw"
+    StartServer( )
+    discard Connect( )
+    testing.RequireEq( slOpen( "longorders.db3" & slBS & "pw", "C" ), 0 )
+    testing.ExpectEq( slExe( "create table S( t ); insert into S values( 'topsecret' )" ), 0 )
+    dim as string ends( 0 to 2 ) = { "", "-wal", "-shm" }, d
+    for i as int32 = 0 to 2
+        dim as string full = folder & "/data/longorders.db3" & ends( i )
+        testing.Require( fs.Exists( full ) )
+        dim as zstring * 1000 s
+        testing.Require( cbool( OsShortName( strptr( full ), @s, 1000 ) > 0 ) )
+        dim as string nm = mid( s, instrrev( s, any "\/" ) + 1 )
+        if instr( nm, "~" ) = 0 then print "  this disk has no short names, so nothing was tested: " & nm
+        testing.ExpectEq( slGetFile( nm, d ), -8 )
+        testing.ExpectEq( slOpen( nm ), -8 )
+    next
+    slClose( )
+    StopServer( )
+end test
+#endif
+
 test "nothing outside the data folder"
     StartServer( )
     discard Connect( )

@@ -248,6 +248,23 @@ test "with OPEN_NO_ATTACH, only Attach attaches"
     testing.ExpectEq( Why( db.Exec( "attach '" & f & "' as c; vacuum main into '" & d.File( "v.db3" ) & "'" ) ), 0 )
 end test
 
+test "with OPEN_NO_ATTACH, no pragma changes more than its own connection"
+    dim as Folder d
+    dim as Database db
+    testing.Require( db.Open( d.File( "a.db3" ), OPEN_CREATE or OPEN_NO_ATTACH ).IsOk( ) )
+    dim as string bad( 0 to 6 ) = { "pragma hard_heap_limit = 2000000000", "PRAGMA main.Hard_Heap_Limit( 2000000000 )", "pragma soft_heap_limit = 0", _
+        "pragma temp_store_directory = ''", "pragma data_store_directory = ''", "/* x */ select 1; pragma/**/busy_timeout = 50", "pragma lock_proxy_file = ':auto:'" }
+    for i as int32 = 0 to 6
+        testing.ExpectEq( Why( db.Exec( bad( i ) ) ), 23 )
+    next
+    '' Asking is no harm, and the others are as ever.
+    testing.ExpectEq( Rows( db, "pragma hard_heap_limit" ), "0;" )
+    testing.ExpectEq( Why( db.Exec( "pragma journal_mode = wal; pragma user_version = 7; pragma cache_size = 500; pragma foreign_keys = off" ) ), 0 )
+    testing.ExpectEq( Rows( db, "pragma user_version" ), "7;" )
+    testing.Require( db.Open( d.File( "a.db3" ), OPEN_CREATE ).IsOk( ) )
+    testing.ExpectEq( Why( db.Exec( "pragma busy_timeout = 50" ) ), 0 )
+end test
+
 test "Adopt shares a connection and leaves it open"
     dim as Database a, b
     testing.Require( a.Open( ":memory:" ).IsOk( ) )

@@ -1,0 +1,43 @@
+#module "admin"
+#import "std/cli"
+#import "std/containers"
+#import "std/fs"
+#import "std/testing"
+#import "sqlitening/settings"
+using containers
+
+'' Would 'serve --config FILE --data FOLDER' start?
+private function Serves( byref file as const ustring, byref data_ as const ustring ) as boolean
+    dim as cli.Parser p = cli.Parser( "x", "" )
+    p.AddOption( "config", "", "FILE", "" )
+    p.AddOption( "data", "d", "FOLDER", "" )
+    p.AddOption( "address", "", "", "" )
+    p.AddOption( "port", "", "", "" ).AsInt( )
+    p.AddFlag( "create", "", "" )
+    p.AddFlag( "insecure", "", "" )
+    p.AddOption( "file", "", "", "" ).Many( )
+    dim as Array( of ustring ) words
+    words.Push( "--config" ) : words.Push( file ) : words.Push( "--data" ) : words.Push( data_ )
+    dim as cli.CliResult a = p.ParseArgs( words )
+    testing.Expect( a.IsOk( ) )
+    if a.IsOk( ) = false then return false
+    dim as cli.Args o = a.Value( )
+    dim as settings.LoadedResult r = ServeSettings( o )
+    if r.IsOk( ) then testing.ExpectEq( r.Value( ).Server.DataFolder, data_ )
+    return r.IsOk( )
+end function
+
+test "serve --data may not name a folder with the server's secrets"
+    dim as ustring f = fs.CanonicalPath( fs.CreateTempDir( "sladmin" ).ValueOr( "." ) ).ValueOr( "." )
+    dim as ustring secrets = fs.PathJoin( f, "etc" ), file = fs.PathJoin( secrets, "sqlitening.toml" ), other = fs.PathJoin( f, "db" )
+    testing.Require( fs.CreateDirAll( secrets ).IsOk( ) )
+    testing.Require( fs.WriteAllText( file, !"[server]\ndata = \"../first\"\n" ).IsOk( ) )
+    testing.Expect( Serves( file, other ) )
+    '' The settings file alone: it has the passwords of the files.
+    testing.ExpectFalse( Serves( file, secrets ) )
+    testing.Require( fs.WriteAllText( fs.PathJoin( secrets, "accounts.toml" ), "" ).IsOk( ) )
+    testing.Expect( Serves( file, other ) )
+    testing.ExpectFalse( Serves( file, secrets ) )
+    testing.ExpectFalse( Serves( file, f ) )
+    discard fs.RemoveDirAll( f )
+end test

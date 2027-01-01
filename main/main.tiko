@@ -23,34 +23,8 @@ sub KeepLine( byref text as const string )
     logger.Info( t )
 end sub
 
-'' The settings file, and over it the options of the command line.
-function ReadSettings( ) as settings.LoadedResult
-    dim as settings.LoadedResult r = admin.LoadOrDefaults( serveArgs )
-    if r.IsOk( ) = false then return r
-    dim as settings.Loaded all = r.Value( )
-    if serveArgs.Has( "address" ) then all.Server.Address = serveArgs.GetString( "address" )
-    if serveArgs.Has( "port" ) then all.Server.Port = serveArgs.GetInt( "port" )
-    if serveArgs.Has( "data" ) then all.Server.DataFolder = serveArgs.GetString( "data" )
-    if serveArgs.GetBool( "create" ) then all.Server.CreateDatabases = true
-    if serveArgs.GetBool( "insecure" ) then all.Server.Insecure = true
-    dim as Array( of ustring ) rules = serveArgs.GetList( "file" )
-    for i as int32 = 0 to rules.Count( ) - 1
-        dim as string one = rules[ i ]
-        dim as integer e = instr( one, "=" )
-        if e < 2 then
-            return outcome.Fail( of settings.Loaded, slerror.SlFailure )( slerror.SlFailure( slerror.SL_INVALID_STRING_OR_REQUEST, _
-                "A rule for a file is written as NAME=PASSWORDS: " & one ) )
-        end if
-        dim as int32 n = ubound( all.Server.Files ) + 1
-        redim preserve all.Server.Files( 0 to n )
-        all.Server.Files( n ).Name = left( one, e - 1 )
-        all.Server.Files( n ).Passwords = mid( one, e + 1 )
-    next
-    return outcome.Ok( of settings.Loaded, slerror.SlFailure )( all )
-end function
-
 function ReadAgain( byref s as server.Settings ) as server.BoolResult
-    dim as settings.LoadedResult r = ReadSettings( )
+    dim as settings.LoadedResult r = admin.ServeSettings( serveArgs )
     if r.IsOk( ) = false then return outcome.Fail( of boolean, slerror.SlFailure )( r.Failure( ) )
     s = r.Value( ).Server
     return outcome.Ok( of boolean, slerror.SlFailure )( true )
@@ -105,7 +79,7 @@ end sub
 
 function ServeCommand( ) as int32
     dim as ustring asService = serveArgs.GetString( "as-service" )
-    dim as settings.LoadedResult r = ReadSettings( )
+    dim as settings.LoadedResult r = admin.ServeSettings( serveArgs )
     if r.IsOk( ) = false then
 #ifdef TIKO_OS_WINDOWS
         if len( asService ) > 0 then service.WriteSystemLog( asService, r.Failure( ).Text( ) )

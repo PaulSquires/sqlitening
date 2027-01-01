@@ -64,7 +64,8 @@ sqlitening user add shop --role writer
 
 Then set `address = "0.0.0.0"` in `sqlitening.toml`, and open port 51235 (TCP) in the computer's firewall.
 
-`server.key` and `accounts.toml` are secret. Keep them where they are, not in the data folder.
+`server.key`, `accounts.toml` and the passwords in `sqlitening.toml` are secret. Keep these files where they are, not in the
+data folder: the server does not start when one of them is there.
 
 ## 4. Connect from another computer
 
@@ -180,6 +181,8 @@ What is different for these programs:
 - They can not end connections or reload settings: `slKill` and the old administration program get -8.
   Use `sqlitening kill` and `sqlitening reload`.
 - SQL can not `ATTACH` files (use `slAttach`) or load extensions.
+- SQL can not set the pragmas that reach beyond its own connection: `hard_heap_limit`, `soft_heap_limit`,
+  `temp_store_directory`, `data_store_directory`, `busy_timeout` (use the ModChar `T`) and `lock_proxy_file`. It gets error 23.
 - A row that fails in a `slExeBind` of several rows is reported, and ends the call. The old server said
   nothing and went on.
 - Change counts above 32767 are reported as 32767. The old server gave wrong numbers.

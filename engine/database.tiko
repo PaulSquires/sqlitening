@@ -88,7 +88,7 @@ end type
 
 '' What the authorizer sees.
 type Guard
-    as boolean noAttach                 '' refuse it
+    as boolean noAttach                 '' refuse it, and the pragmas of IsForAll
     as boolean schemaChanged            '' names and columns may differ: forget the cached statements
     as boolean refusedAttach            '' the statement just compiled tried to attach
     as boolean wouldWait                '' SQLite asked whether to wait for a lock
@@ -98,6 +98,17 @@ end type
 function AskBusy cdecl ( byval user as any ptr, byval tries as int32 ) as int32
     cast( Guard ptr, user )->wouldWait = true
     return 0
+end function
+
+'' Setting one of these changes more than the client's own connection. The memory limits and folders
+'' belong to the whole process, and a limit can only be lowered again. busy_timeout takes the place
+'' of AskBusy, and lock_proxy_file (macOS) names a file anywhere.
+function IsForAll( byref pragma_ as const string ) as boolean
+    select case lcase( pragma_ )
+    case "hard_heap_limit", "soft_heap_limit", "temp_store_directory", "data_store_directory", "busy_timeout", "lock_proxy_file"
+        return true
+    end select
+    return false
 end function
 
 '' SQLite asks this while it compiles a statement. Judging the compiled statement, not the text,
@@ -113,7 +124,9 @@ function AskGuard cdecl ( byval user as any ptr, byval action as int32, byval a 
     case SQLITE_TRANSACTION, SQLITE_SAVEPOINT
         if a <> nullptr andalso *a = "ROLLBACK" then g->schemaChanged = true
     end select
-    if action <> SQLITE_ATTACH orelse g->noAttach = false then return SQLITE_OK
+    if g->noAttach = false then return SQLITE_OK
+    if action = SQLITE_PRAGMA andalso a <> nullptr andalso b <> nullptr andalso IsForAll( *a ) then return SQLITE_DENY
+    if action <> SQLITE_ATTACH then return SQLITE_OK
     if a <> nullptr andalso len( *a ) = 0 then return SQLITE_OK
     g->refusedAttach = true
     return SQLITE_DENY

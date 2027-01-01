@@ -31,6 +31,7 @@ const NO_PASSWORD = !"\x01"
 public type Loaded
     as server.Settings Server
     as ustring Folder                       '' where the settings file is, or would be
+    as ustring SettingsFile                 '' "" without one
     as ustring CertificateFile = "server.pem"
     as ustring KeyFile = "server.key"
     as ustring AccountsFile = "accounts.toml"
@@ -191,11 +192,24 @@ function FullPath( byref p as const ustring ) as ustring
 end function
 
 function IsInside( byref file as const ustring, byref folder as const ustring ) as boolean
-    dim as ustring a = FullPath( file ), b = FullPath( folder ) & fs.PathSeparator( )
+    dim as ustring a = FullPath( file ), b = FullPath( folder )
+    if right( b, 1 ) <> fs.PathSeparator( ) then b &= fs.PathSeparator( )          '' "C:\" has one
 #ifdef TIKO_OS_WINDOWS
     a = lcase( a ) : b = lcase( b )
 #endif
     return cbool( left( a, len( b ) ) = b )
+end function
+
+'' Clients can read what is in the data folder. The settings file has the passwords of the files.
+'' To be asked again when the data folder is changed after loading.
+public function CheckApart( byref all as const Loaded, byref dataFolder as const ustring ) as BoolResult
+    dim as ustring secret( 0 to 2 ) = { Below( all.Folder, all.KeyFile ), Below( all.Folder, all.AccountsFile ), all.SettingsFile }
+    for i as int32 = 0 to 2
+        if len( secret( i ) ) > 0 andalso fs.Exists( secret( i ) ) andalso IsInside( secret( i ), dataFolder ) then
+            return Refuse( secret( i ) & " is in the data folder, where clients can read it. Move it out." )
+        end if
+    next
+    return Done( )
 end function
 
 '' Reads the certificate, the key and the accounts that 'all' names. mustBe: these files were
@@ -209,13 +223,8 @@ public function LoadSecrets( byref all as Loaded, byval mustBe as boolean = fals
         all.Server.CertPem = c.Value( )
         all.Server.KeyPem = k.Value( )
     end if
-    dim as ustring data_ = Below( all.Folder, all.Server.DataFolder )
-    dim as ustring secret( 0 to 1 ) = { key, Below( all.Folder, all.AccountsFile ) }
-    for i as int32 = 0 to 1
-        if fs.Exists( secret( i ) ) andalso IsInside( secret( i ), data_ ) then
-            return Refuse( secret( i ) & " is in the data folder, where clients can read it. Move it out." )
-        end if
-    next
+    dim as BoolResult apart = CheckApart( all, Below( all.Folder, all.Server.DataFolder ) )
+    if apart.IsOk( ) = false then return apart
     return LoadAccounts( Below( all.Folder, all.AccountsFile ), all.Server )
 end function
 
@@ -231,6 +240,7 @@ end function
 public function Load( byref path as const ustring, byval secrets as boolean = true ) as LoadedResult
     dim as ustring same = path
     dim as Loaded all = Defaults( fs.PathParent( fs.AbsolutePath( path ).ValueOr( same ) ) )
+    all.SettingsFile = fs.AbsolutePath( path ).ValueOr( same )
     dim as config.ConfigResultToml t = config.LoadToml( path )
     if t.IsOk( ) = false then return NotLoaded( SlFailure( SL_INVALID_STRING_OR_REQUEST, path & ": " & t.Failure( ).Message( ) ) )
     dim as config.TomlValue root = t.Value( )
