@@ -216,6 +216,48 @@ test "a Proc waits for another's lock, and others wait for it"
     StopServer( )
 end test
 
+dim shared as string sharedHandle
+dim shared as int32 laterResult
+
+private sub AttachWhileLent( byval unused as any ptr )
+    discard Connect( )
+    discard slOpen( sharedHandle )
+    sleep 200, 1
+    otherResult = slExe( "attach ':memory:' as x" )
+    sleep 900, 1                                    '' the Proc is done
+    laterResult = slExe( "attach ':memory:' as x" )
+end sub
+
+test "while a Proc has a database, others that share it may not attach"
+    if len( TestLibrary( ) ) = 0 then testing.Skip( "no compiler: set TIKO to its path" )
+    StartServer( )
+    testing.RequireEq( Connect( ), 0 )
+    testing.RequireEq( slOpen( "h.db3", "C" ), 0 )
+    sharedHandle = str( slGetHandle( ) )
+    otherResult = 0
+    dim as any ptr t = threadcreate( @AttachWhileLent, nullptr, 1000000 )
+    dim as int32 a = 700, b
+    dim as string c, d
+    testing.ExpectEq( slRunProc( "THoldIt", a, b, c, d ), 0 )
+    threadwait( t )
+    testing.ExpectEq( otherResult, 23 )             '' not authorized, as at any other time
+    testing.ExpectEq( laterResult, 23 )
+    '' The Proc itself may.
+    c = "attach ':memory:' as x"
+    testing.ExpectEq( slRunProc( "TOnCaller", a, b, c, d ), 0 )
+    StopServer( )
+end test
+
+test "exits learn the address and the number of a client that gives no name"
+    if len( TestLibrary( ) ) = 0 then testing.Skip( "no compiler: set TIKO to its path" )
+    settings.ExitLibrary = TestLibrary( )
+    StartServer( )
+    testing.RequireEq( slConnect( "localhost", server.Port( ), "uc" ), 0 )
+    testing.ExpectEq( slOpen( "" ), 0 )
+    testing.ExpectEq( CountInLog( "exit connect 127.0.0.1 []" ), 1 )
+    StopServer( )
+end test
+
 private sub ConnectOther( byval unused as any ptr )
     otherResult = Connect( )
 end sub

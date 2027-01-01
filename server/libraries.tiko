@@ -39,6 +39,13 @@ end function
 
 '' -------------------------------------------------------------- exits
 
+'' strptr gives nullptr for an empty string, and to an exit that means there is no client, or no name.
+function TextPtr( byref s as const string ) as const zstring ptr
+    static as zstring * 2 nothing
+    if len( s ) = 0 then return @nothing
+    return strptr( s )
+end function
+
 '' Calls an exit: 0 when there is none. Not on an event loop, because it may take its time.
 function CallExit( byval c as Conn ptr, byval kind as procs.ExitKind, byval asks as int32 = 0, byref nm as const string = "", _
                    byref pw as const string = "", byval readOnly as boolean = false, byval db as uinteger = 0 ) as int32
@@ -50,10 +57,10 @@ function CallExit( byval c as Conn ptr, byval kind as procs.ExitKind, byval asks
     if c <> nullptr then
         user = c->user : computer = c->computer : address = c->address : account = c->account
         x.Connection = c->number
-        x.User = strptr( user ) : x.Computer = strptr( computer ) : x.Address = strptr( address ) : x.Account = strptr( account )
+        x.User = TextPtr( user ) : x.Computer = TextPtr( computer ) : x.Address = TextPtr( address ) : x.Account = TextPtr( account )
     end if
     if kind = procs.EXIT_ACCESS orelse kind = procs.EXIT_OPEN then
-        x.Name = strptr( n ) : x.Password = strptr( p )
+        x.Name = TextPtr( n ) : x.Password = TextPtr( p )
         x.ReadOnly = iif( readOnly, 1, 0 )
         x.Db = db
     end if

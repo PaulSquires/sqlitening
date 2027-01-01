@@ -275,6 +275,37 @@ test "an administrator reloads: a changed user must log in again"
     StopServer( )
 end test
 
+dim shared as int32 samResult
+
+private sub SamConnects( byval unused as any ptr )
+    samResult = ConnectAs( "sam" )
+    if samResult = 0 then slDisconnect( )
+end sub
+
+test "a user that a reload takes away during the login does not get in"
+    AddAccount( settings, "sam", "", server.ROLE_WRITER )
+    '' "sam's" with ten times the usual rounds, so that the login lasts a second and more.
+    settings.Accounts( 0 ).Hash = "pbkdf2-sha256$6000000$00112233445566778899aabbccddeeff$691d3646f62895cfb09ad7be605fccc2562ade63d745753d633fef78cb168cd1"
+    StartServer( )
+    later = settings
+    later.Accounts( 0 ).Name = "somebody else"
+    dim as client.Link ann
+    dim as client.Options o
+    o.Port = port : o.User = "ann" : o.Password = "ann's"
+    testing.Require( ann.Connect( o ).IsOk( ) )
+    samResult = -1
+    dim as any ptr t = threadcreate( @SamConnects, nullptr, 1000000 )
+    sleep 400, 1
+    testing.ExpectEq( samResult, -1 )               '' it is still at it
+    dim as wire.Packer p
+    dim as wire.Unpacker a
+    testing.Expect( ann.Request( wire.MSG_RELOAD, p, a ).IsOk( ) )
+    threadwait( t )
+    testing.ExpectEq( samResult, -8 )
+    ann.Close( )
+    StopServer( )
+end test
+
 test "a network address needs a certificate and a user"
     dim as server.Settings s
     s.Address = "0.0.0.0"

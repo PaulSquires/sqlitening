@@ -62,7 +62,8 @@ public type Database nomove
     declare function SetBusyMs( byval ms as int32 ) as BoolResult
     declare function Handle( ) as any ptr              '' SQLite's own; nullptr when closed
     '' For other code that uses the handle directly: until TakeBack, SQLite itself waits up to
-    '' busyMs for a lock, and may attach.
+    '' busyMs for a lock, and this thread may attach. Others that share the connection still may not.
+    '' Several threads can have it at a time. TakeBack is for the thread that called Lend.
     declare sub Lend( byval busyMs as int32 )
     declare sub TakeBack( byval flags as int32 )        '' those of Open
 
@@ -86,9 +87,29 @@ private:
     as int32 m_cacheSize
 end type
 
+#ifdef TIKO_OS_WINDOWS
+extern "Windows"
+    declare function OsThisThread alias "GetCurrentThreadId" ( ) as uint32
+end extern
+#else
+extern "c"
+    declare function OsThisThread alias "pthread_self" ( ) as uinteger
+end extern
+#endif
+
+'' A thread that has the connection between Lend and TakeBack.
+type Borrower
+    as uinteger thread
+    as Borrower ptr nextOne
+end type
+
+dim shared as any ptr borrowMutex       '' for the lists of borrowers. SQLite may be busy while it is asked for, so never call SQLite with it
+borrowMutex = mutexcreate( )
+
 '' What the authorizer sees.
 type Guard
-    as boolean noAttach                 '' refuse it, and the pragmas of IsForAll
+    as boolean noAttach                 '' refuse it, and the pragmas of IsForAll, except to borrowers
+    as Borrower ptr borrowers
     as boolean schemaChanged            '' names and columns may differ: forget the cached statements
     as boolean refusedAttach            '' the statement just compiled tried to attach
     as boolean wouldWait                '' SQLite asked whether to wait for a lock
@@ -111,6 +132,17 @@ function IsForAll( byref pragma_ as const string ) as boolean
     return false
 end function
 
+function IsBorrower( byref g as Guard ) as boolean
+    dim as uinteger me = OsThisThread( )
+    mutexlock( borrowMutex )
+    dim as Borrower ptr b = g.borrowers
+    do while b <> nullptr andalso b->thread <> me
+        b = b->nextOne
+    loop
+    mutexunlock( borrowMutex )
+    return cbool( b <> nullptr )
+end function
+
 '' SQLite asks this while it compiles a statement. Judging the compiled statement, not the text,
 '' leaves no way round it with comments or odd spacing. VACUUM attaches a temporary database
 '' called "" itself, which is harmless; VACUUM INTO attaches a file and is refused.
@@ -125,9 +157,10 @@ function AskGuard cdecl ( byval user as any ptr, byval action as int32, byval a 
         if a <> nullptr andalso *a = "ROLLBACK" then g->schemaChanged = true
     end select
     if g->noAttach = false then return SQLITE_OK
-    if action = SQLITE_PRAGMA andalso a <> nullptr andalso b <> nullptr andalso IsForAll( *a ) then return SQLITE_DENY
+    if action = SQLITE_PRAGMA andalso a <> nullptr andalso b <> nullptr andalso IsForAll( *a ) then return iif( IsBorrower( *g ), SQLITE_OK, SQLITE_DENY )
     if action <> SQLITE_ATTACH then return SQLITE_OK
     if a <> nullptr andalso len( *a ) = 0 then return SQLITE_OK
+    if IsBorrower( *g ) then return SQLITE_OK
     g->refusedAttach = true
     return SQLITE_DENY
 end function
@@ -135,12 +168,23 @@ end function
 '' What a Database and its Statements share. It goes when the last of them does, so that a
 '' Statement may outlive its Database.
 type Connection
+    declare constructor( )
+    declare destructor( )
+    as any ptr lendMutex                '' one Lend or TakeBack at a time, with the busy handler that goes with it
     as sqlite3 ptr db                   '' nullptr once the Database is closed
     as Guard guard
     as Cache cache
     as int32 users
     as boolean borrowed                 '' db is another Connection's to close
 end type
+
+constructor Connection( )
+    this.lendMutex = mutexcreate( )
+end constructor
+
+destructor Connection( )
+    mutexdestroy( this.lendMutex )
+end destructor
 
 function ConnFailure( byref c as Connection, byval rc as int32 ) as SlFailure
     if c.guard.refusedAttach then
@@ -402,15 +446,36 @@ end function
 
 sub Database.Lend( byval busyMs as int32 )
     if this.m_conn = nullptr then exit sub
-    this.m_conn->guard.noAttach = false
+    dim as Borrower ptr b = new Borrower
+    b->thread = OsThisThread( )
+    mutexlock( this.m_conn->lendMutex )
+    mutexlock( borrowMutex )
+    b->nextOne = this.m_conn->guard.borrowers
+    this.m_conn->guard.borrowers = b
+    mutexunlock( borrowMutex )
     discard api.sqlite3_busy_timeout( this.m_conn->db, busyMs )
+    mutexunlock( this.m_conn->lendMutex )
 end sub
 
 sub Database.TakeBack( byval flags as int32 )
     if this.m_conn = nullptr then exit sub
-    this.m_conn->guard.noAttach = cbool( ( flags and OPEN_NO_ATTACH ) <> 0 )
+    dim as uinteger me = OsThisThread( )
+    mutexlock( this.m_conn->lendMutex )
+    mutexlock( borrowMutex )
+    dim as Borrower ptr ptr p = @this.m_conn->guard.borrowers
+    do while *p <> nullptr andalso ( *p )->thread <> me
+        p = @( *p )->nextOne
+    loop
+    if *p <> nullptr then
+        dim as Borrower ptr b = *p
+        *p = b->nextOne
+        delete b
+    end if
+    dim as boolean isLast = cbool( this.m_conn->guard.borrowers = nullptr )
+    mutexunlock( borrowMutex )
     this.m_conn->guard.schemaChanged = true             '' it may have functions of its own now
-    if ( flags and OPEN_NEVER_WAIT ) <> 0 then discard api.sqlite3_busy_handler( this.m_conn->db, @AskBusy, @this.m_conn->guard )
+    if isLast andalso ( flags and OPEN_NEVER_WAIT ) <> 0 then discard api.sqlite3_busy_handler( this.m_conn->db, @AskBusy, @this.m_conn->guard )
+    mutexunlock( this.m_conn->lendMutex )
 end sub
 
 sub Database.Interrupt( )

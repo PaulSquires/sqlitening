@@ -67,7 +67,7 @@ public type ExitCall
     as int32 Kind                           '' an ExitKind
     as int32 Kind2                          '' an AccessType, for EXIT_ACCESS
     as int64 Connection
-    as const zstring ptr User, Computer, Address, Account
+    as const zstring ptr User, Computer, Address, Account       '' nullptr only when there is no client
     as const zstring ptr Name, Password     '' for EXIT_ACCESS and EXIT_OPEN
     as int32 ReadOnly                       '' for these two
     as uinteger Db                          '' for EXIT_OPEN

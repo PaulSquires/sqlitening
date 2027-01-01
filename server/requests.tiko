@@ -62,11 +62,17 @@ sub DbRelease( byval d as ServerDb ptr )
     loop
 end sub
 
-function DbOf( byval c as Conn ptr, byval id as int64 ) as ServerDb ptr
+function FindDb( byval c as Conn ptr, byval id as int64 ) as ServerDb ptr
     dim as ServerDb ptr d = c->dbs
     do while d <> nullptr andalso d->id <> id
         d = d->nextOfConn
     loop
+    return d
+end function
+
+'' The same for a job that is going to use it. The job ends with SetRunning( c, nullptr ).
+function DbOf( byval c as Conn ptr, byval id as int64 ) as ServerDb ptr
+    dim as ServerDb ptr d = FindDb( c, id )
     SetRunning( c, d )
     return d
 end function
@@ -77,6 +83,7 @@ sub DbClose( byval c as Conn ptr, byval id as int64 )
         if ( *p )->id = id then
             dim as ServerDb ptr d = *p
             *p = d->nextOfConn
+            SetRunning( c, nullptr )            '' nobody may interrupt it once it is gone
             DbRelease( d )
             exit sub
         end if

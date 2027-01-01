@@ -1,5 +1,7 @@
 #module "server"
 #import "std/testing"
+#import "sqlitening/engine"
+#import "sqlitening/wire"
 
 const COUNT_THREADS = 8
 
@@ -27,4 +29,28 @@ test "connections that come and go on several loops are counted right"
     next
     testing.ExpectEq( ConnCount( ), 0 )
     testing.Expect( cbool( firstConn = nullptr ) )
+end test
+
+test "no job's database is kept after the job, nor after it is closed"
+    '' When the client goes, what is kept is interrupted, and it may be gone by then.
+    dim as Conn ptr c = new Conn
+    ConnRegister( c )
+    c->nextConn = loops( 0 ).firstConn
+    loops( 0 ).firstConn = c
+    dim as ServerDb ptr d = new ServerDb
+    testing.Expect( d->db.Open( ":memory:" ).IsOk( ) )
+    d->busyMs = 1234
+    DbAdd( c, d )
+    dim as wire.Packer p
+    p.Number( d->id )
+    c->request.kind = wire.MSG_EXEC
+    c->request.body = p.Bytes( )
+    testing.ExpectEq( PatienceOf( c ), 1234 )
+    testing.Expect( cbool( c->running = nullptr ) )
+    testing.Expect( cbool( DbOf( c, d->id ) = d ) )
+    testing.Expect( cbool( c->running <> nullptr ) )
+    DbClose( c, d->id )
+    testing.Expect( cbool( c->running = nullptr ) )
+    SetRunning( c, nullptr )
+    ConnForget( c )
 end test

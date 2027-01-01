@@ -203,6 +203,13 @@ end sub
 
 const NOBODYS_HASH = "pbkdf2-sha256$600000$00000000000000000000000000000000$0000000000000000000000000000000000000000000000000000000000000000"
 
+'' Is the account of this connection still as it was at its login?
+function IsSameAccount( byval c as Conn ptr ) as boolean
+    dim as Account a
+    if AccountOf( c->account, a ) = false then return false
+    return cbool( a.Hash = c->accountHash andalso a.Role = c->role )
+end function
+
 '' On the thread pool: checks the user and the password in c->request.
 function LoginJob( byval c as Conn ptr ) as boolean
     dim as wire.Unpacker q
@@ -230,7 +237,11 @@ function LoginJob( byval c as Conn ptr ) as boolean
     c->user = a.Name
     c->role = a.Role
     mutexunlock( connMutex )
-    return true
+    '' Checking took its time. A reload in between did not see this connection, as it had no account
+    '' yet; one from here on does.
+    if IsSameAccount( c ) then return true
+    LogLine( "Login failed: the user """ & a.Name & """ was changed meanwhile, from " & c->address )
+    return false
 end function
 
 '' -------------------------------------------------------------- new settings while running
@@ -271,13 +282,10 @@ function ReloadJob( ) as BoolResult
     mutexlock( connMutex )
     dim as Conn ptr c = firstConn
     do while c <> nullptr
-        if len( c->account ) > 0 then
-            dim as Account a
-            if AccountOf( c->account, a ) = false orelse a.Hash <> c->accountHash orelse a.Role <> c->role then
-                redim preserve gone( 0 to count )
-                gone( count ) = c->number
-                count += 1
-            end if
+        if len( c->account ) > 0 andalso IsSameAccount( c ) = false then
+            redim preserve gone( 0 to count )
+            gone( count ) = c->number
+            count += 1
         end if
         c = c->nextOfAll
     loop

@@ -417,8 +417,7 @@ end function
 '' How long the request may wait for a lock on its database.
 function PatienceOf( byval c as Conn ptr ) as int32
     if c->isLegacy then
-        dim as ServerDb ptr old = DbOf( c, codec.UnpackU32( c->request.body, 0 ) )
-        SetRunning( c, nullptr )
+        dim as ServerDb ptr old = FindDb( c, codec.UnpackU32( c->request.body, 0 ) )
         return iif( old = nullptr, engine.DEFAULT_BUSY_MS, old->busyMs )
     end if
     dim as wire.Unpacker q
@@ -429,7 +428,7 @@ function PatienceOf( byval c as Conn ptr ) as int32
         dim as RowSet ptr s = FindSet( c, id )
         if s <> nullptr then return s->d->busyMs
     end if
-    dim as ServerDb ptr d = DbOf( c, id )
+    dim as ServerDb ptr d = FindDb( c, id )
     if d <> nullptr then return d->busyMs
     return engine.DEFAULT_BUSY_MS
 end function

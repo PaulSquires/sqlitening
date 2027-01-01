@@ -265,6 +265,40 @@ test "with OPEN_NO_ATTACH, no pragma changes more than its own connection"
     testing.ExpectEq( Why( db.Exec( "pragma busy_timeout = 50" ) ), 0 )
 end test
 
+dim shared as Database ptr shared_
+dim shared as int32 otherWhy, otherPragma
+
+'' Another client with the same connection, while it is lent to a Proc.
+private sub AttachMeanwhile( byval unused as any ptr )
+    dim as Database b
+    discard b.Adopt( shared_->Handle( ) )
+    otherWhy = Why( b.Exec( "attach ':memory:' as theirs" ) )
+    otherPragma = Why( b.Exec( "pragma busy_timeout = 50" ) )
+end sub
+
+private sub LendMeanwhile( byval unused as any ptr )
+    shared_->Lend( 100 )
+    shared_->TakeBack( OPEN_NO_ATTACH or OPEN_NEVER_WAIT )
+end sub
+
+test "only the thread that a database is lent to may attach"
+    dim as Database db
+    testing.Require( db.Open( ":memory:", OPEN_NO_ATTACH or OPEN_NEVER_WAIT ).IsOk( ) )
+    shared_ = @db
+    db.Lend( 100 )
+    threadwait( threadcreate( @AttachMeanwhile, nullptr, 1000000 ) )
+    testing.ExpectNe( otherWhy, 0 )
+    testing.ExpectEq( otherPragma, 23 )
+    testing.ExpectEq( Why( db.Exec( "attach ':memory:' as mine" ) ), 0 )
+    '' Another that is lent it too, and is done first, takes nothing away.
+    threadwait( threadcreate( @LendMeanwhile, nullptr, 1000000 ) )
+    testing.ExpectEq( Why( db.Exec( "attach ':memory:' as more" ) ), 0 )
+    testing.ExpectEq( Rows( db, "pragma busy_timeout" ), "100;" )
+    db.TakeBack( OPEN_NO_ATTACH or OPEN_NEVER_WAIT )
+    testing.ExpectEq( Why( db.Exec( "attach ':memory:' as again" ) ), SL_ATTACH_IS_INVALID )
+    testing.ExpectEq( Rows( db, "pragma busy_timeout" ), "0;" )
+end test
+
 test "Adopt shares a connection and leaves it open"
     dim as Database a, b
     testing.Require( a.Open( ":memory:" ).IsOk( ) )
