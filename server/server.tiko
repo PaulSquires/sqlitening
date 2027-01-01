@@ -203,10 +203,9 @@ async sub AcceptAll( byval lis as aio.TcpListener, byval isLegacy as boolean )
             delete c
             continue do
         end if
-        ConnRegister( c )
         c->loopIndex = turn
         turn = ( turn + 1 ) mod loopCount
-        async.Post( loops( c->loopIndex ).lp, @Adopt, c )
+        ConnRegister( c, loops( c->loopIndex ).lp )
     loop
 end sub
 

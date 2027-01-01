@@ -185,14 +185,13 @@ public function ImportCommand( byref o as cli.Args ) as int32
 end function
 
 public function CertCommand( byref o as cli.Args ) as int32
-    dim as settings.LoadedResult l = LoadOrDefaults( o )
-    dim as settings.Loaded all
-    if l.IsOk( ) then
+    dim as settings.Loaded all = settings.Defaults( fs.CurrentDir( ).ValueOr( "." ) )
+    dim as ustring path = SettingsFile( o )
+    if len( path ) > 0 then
+        '' Without the secrets: the settings may name a certificate that is about to be made.
+        dim as settings.LoadedResult l = settings.Load( path, false )
+        if l.IsOk( ) = false then return Complain( l.Failure( ).Text( ) )
         all = l.Value( )
-    else
-        '' The settings may name a certificate that is about to be made.
-        all = settings.Defaults( fs.PathParent( SettingsFile( o ) ) )
-        if o.GetBool( "force" ) = false then return Complain( l.Failure( ).Text( ) )
     end if
     dim as ustring cert = settings.Below( all.Folder, all.CertificateFile ), key = settings.Below( all.Folder, all.KeyFile )
     dim as boolean isNew = cbool( fs.Exists( key ) = false )
@@ -227,13 +226,31 @@ end function
 
 '' -------------------------------------------------------------- users
 
+function FindUser( byref s as const server.Settings, byref nm as const string ) as int32
+    for i as int32 = lbound( s.Accounts ) to ubound( s.Accounts )
+        if lcase( s.Accounts( i ).Name ) = lcase( nm ) then return i
+    next
+    return -1
+end function
+
+'' "" when the command can be carried out.
+function WhyNotUser( byref a as cli.Args, byref s as const server.Settings ) as string
+    dim byref as cli.Args o = a.SubArgs( )
+    dim as string nm = o.GetString( "name" )
+    dim as int32 at = FindUser( s, nm )
+    if a.CommandName( ) = "remove" then return iif( at < 0, "There is no user """ & nm & """", "" )
+    if len( trim( nm ) ) = 0 then return "The name is empty"
+    if at >= 0 andalso o.GetBool( "replace" ) = false then return "There is a user """ & nm & """. With --replace the role and the password are replaced."
+    return ""
+end function
+
 public function UserCommand( byref a as cli.Args ) as int32
     dim byref as cli.Args o = a.SubArgs( )
     dim as settings.LoadedResult l = LoadOrDefaults( o )
     if l.IsOk( ) = false then return Complain( l.Failure( ).Text( ) )
     dim as settings.Loaded all = l.Value( )
     dim as ustring file = settings.Below( all.Folder, all.AccountsFile )
-    dim as int32 at = -1, last = ubound( all.Server.Accounts )
+    dim as int32 last = ubound( all.Server.Accounts )
     if a.CommandName( ) = "list" then
         for i as int32 = 0 to last
             print settings.RoleName( all.Server.Accounts( i ).Role ) & "  " & all.Server.Accounts( i ).Name
@@ -241,30 +258,39 @@ public function UserCommand( byref a as cli.Args ) as int32
         if last < 0 then print "There are no users in " & file
         return 0
     end if
-    dim as string nm = o.GetString( "name" )
-    for i as int32 = 0 to last
-        if lcase( all.Server.Accounts( i ).Name ) = lcase( nm ) then at = i
-    next
+    dim as string nm = o.GetString( "name" ), why = WhyNotUser( a, all.Server ), hash
+    if len( why ) > 0 then return Complain( why )
+    if a.CommandName( ) = "add" then
+        dim as string pw
+        if GetPassword( o, true, pw ) = false then return 1
+        dim as security.StringResult h = security.HashPassword( pw )
+        if h.IsOk( ) = false then return Complain( h.Failure( ).Text( ) )
+        hash = h.Value( )
+    end if
+    '' Another of these commands may run at the same time. From here on it waits, and what it has
+    '' changed so far is read again. The file for the lock stays: who removes it could break another's.
+    dim as fs.FileLock only
+    dim as fs.FsResultBool locked = only.Acquire( file & ".lock", true, 20000 )
+    if locked.IsOk( ) = false then return Complain( file & ".lock: " & locked.Failure( ).Message( ) )
+    dim as settings.BoolResult again = settings.LoadAccounts( file, all.Server )
+    if again.IsOk( ) = false then return Complain( again.Failure( ).Text( ) )
+    why = WhyNotUser( a, all.Server )
+    if len( why ) > 0 then return Complain( why )
+    dim as int32 at = FindUser( all.Server, nm )
+    last = ubound( all.Server.Accounts )
     dim as boolean isNew = cbool( fs.Exists( file ) = false )
     if a.CommandName( ) = "remove" then
-        if at < 0 then return Complain( "There is no user """ & nm & """" )
         for i as int32 = at to last - 1
             all.Server.Accounts( i ) = all.Server.Accounts( i + 1 )
         next
         if last = 0 then erase all.Server.Accounts else redim preserve all.Server.Accounts( 0 to last - 1 )
     else
-        if len( trim( nm ) ) = 0 then return Complain( "The name is empty" )
-        if at >= 0 andalso o.GetBool( "replace" ) = false then return Complain( "There is a user """ & nm & """. With --replace the role and the password are replaced." )
-        dim as string pw
-        if GetPassword( o, true, pw ) = false then return 1
-        dim as security.StringResult h = security.HashPassword( pw )
-        if h.IsOk( ) = false then return Complain( h.Failure( ).Text( ) )
         if at < 0 then
             at = last + 1
             redim preserve all.Server.Accounts( 0 to at )
         end if
         all.Server.Accounts( at ).Name = nm
-        all.Server.Accounts( at ).Hash = h.Value( )
+        all.Server.Accounts( at ).Hash = hash
         all.Server.Accounts( at ).Role = settings.RoleOf( o.GetString( "role" ) )
     end if
     dim as settings.BoolResult s = settings.SaveAccounts( file, all.Server )

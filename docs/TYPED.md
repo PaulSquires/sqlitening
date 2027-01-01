@@ -87,7 +87,7 @@ A column is a number from 0, or a name in capitals or not.
 | `Into( x )` | Fills the fields of `x` from the columns with the same names |
 
 A column that the row does not have ends the program with runtime error 6, like an index outside an array.
-`Into` gives failure -13 instead.
+`Into` gives failure -13 instead. It gives -21 when a value does not fit in an `int32` field, which then stays as it was.
 
 ```
 type Part

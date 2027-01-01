@@ -589,7 +589,8 @@ The new protocol shares nothing with the original's.
 - Users have a role: `reader`, `writer` or `admin`. A reader can open, read and download, and change
   nothing. Listing and killing connections needs `admin`. The
   original lets a client that never logged in list all users and disconnect any of them [ran].
-- After three failed logins an address waits: 0.25 s, doubling to 8 s. An unknown user takes as long to
+- After three failed logins for a user an address waits for that user: 0.25 s, doubling to 8 s. After twenty for
+  any users it waits for all that have not logged in from it lately. An unknown user takes as long to
   refuse as a wrong password. A correct password is remembered in memory as a salted hash, so connecting
   again does not cost the 90 ms.
 - `reload` ends the connections of users who were removed or changed. Settings with a mistake are refused,

@@ -173,6 +173,17 @@ private async sub CheckValues( byval o as sldb.Options )
     testing.ExpectEq( w.AsText( 8 ), w.AsText( 9 ) )
     testing.ExpectEq( w.AsInt64( 10 ), w.AsInt64( 11 ) )
     testing.ExpectEq( w.AsText( 12 ), w.AsText( 13 ) )
+    '' Texts that are not quite numbers.
+    dim as ustring almost( 0 to 21 ) = { "&hFF", "0x1F", "99999999999999999999", "-99999999999999999999", "9223372036854775807", "9223372036854775808", "-9223372036854775808", _
+        "  42", "+7", "- 7", "1e3", "1d3", ".5", "5.", ".", "-.25e1", "1e", "1e+", "inf", "nan", "", "--5" }
+    for i as int32 = 0 to ubound( almost )
+        t = await db.QueryOne( "select ?1, cast( ?1 as integer ), cast( ?1 as real )", sldb.Params( ).Add( almost( i ) ) )
+        testing.Expect( t.IsOk( ) )
+        if t.IsOk( ) = false then return
+        w = t.Value( ).Value( )
+        testing.ExpectEq( almost( i ) & "=" & w.AsInt64( 0 ), almost( i ) & "=" & w.AsInt64( 1 ) )
+        testing.ExpectEq( almost( i ) & "=" & w.AsFloat64( 0 ), almost( i ) & "=" & w.AsFloat64( 2 ) )
+    next
     '' Into a type of one's own
     dim as sldb.RowsResult parts = await db.QueryAll( "select 7 as ID, 'Bolt' as nm, 0.25 as price, 1 as sold, null as note union all select 8, 'Nut', 1, 0, 'last'" )
     testing.Expect( parts.IsOk( ) )
@@ -187,6 +198,13 @@ private async sub CheckValues( byval o as sldb.Options )
     testing.Expect( y.id = 8 andalso y.price = 1 andalso y.sold = false andalso y.note.ValueOr( "" ) = "last" )
     dim as Stranger s
     testing.ExpectEq( WhyBool( rows[ 0 ].Into( s ) ), slerror.SL_INVALID_COLUMN )
+    '' More than an int32 field has room for
+    t = await db.QueryOne( "select 5000000000 as id, '' as nm, 0 as price, 0 as sold, '' as note" )
+    testing.Expect( t.IsOk( ) )
+    if t.IsOk( ) = false then return
+    w = t.Value( ).Value( )
+    testing.ExpectEq( WhyBool( w.Into( x ) ), slerror.SL_MISC_ERROR )
+    testing.ExpectEq( x.id, 7 )
 end sub
 
 private async sub CheckChanges( byval o as sldb.Options )

@@ -41,3 +41,81 @@ test "serve --data may not name a folder with the server's secrets"
     testing.ExpectFalse( Serves( file, f ) )
     discard fs.RemoveDirAll( f )
 end test
+
+'' The program's command line, as far as these tests need it.
+private function Words( byref line_ as const string ) as cli.CliResult
+    dim as cli.Parser p = cli.Parser( "x", "" )
+    scope
+        dim byref as cli.Parser c = p.AddCommand( "cert", "" )
+        dim byref as cli.Parser k = c.AddCommand( "create", "" )
+        k.AddOption( "config", "", "", "" )
+        k.AddOption( "name", "n", "", "" ).Many( )
+        k.AddOption( "days", "", "", "" ).AsInt( 3650 )
+        k.AddFlag( "force", "", "" )
+    end scope
+    scope
+        dim byref as cli.Parser c = p.AddCommand( "user", "" )
+        dim byref as cli.Parser k = c.AddCommand( "add", "" )
+        k.AddPositional( "name", "" ).Required( )
+        k.AddOption( "role", "", "", "" ).AsChoice( "reader|writer|admin" ).Default( "writer" )
+        k.AddFlag( "replace", "", "" )
+        k.AddOption( "password-file", "", "", "" )
+        k.AddOption( "config", "", "", "" )
+    end scope
+    dim as Array( of ustring ) list
+    dim as string rest = line_ & "|"
+    do while len( rest ) > 0
+        dim as integer e = instr( rest, "|" )
+        list.Push( left( rest, e - 1 ) )
+        rest = mid( rest, e + 1 )
+    loop
+    return p.ParseArgs( list )
+end function
+
+test "cert create uses the names in the settings, also before the files are there"
+    dim as ustring f = fs.CanonicalPath( fs.CreateTempDir( "sladmin" ).ValueOr( "." ) ).ValueOr( "." )
+    dim as ustring file = fs.PathJoin( f, "sqlitening.toml" )
+    testing.Require( fs.WriteAllText( file, !"[tls]\ncertificate = \"mine.pem\"\nkey = \"mine.key\"\n" ).IsOk( ) )
+    testing.Require( fs.WriteAllText( fs.PathJoin( f, "server.key" ), "another" ).IsOk( ) )
+    dim as cli.CliResult a = Words( "cert|create|--force|--config|" & file )
+    testing.Require( a.IsOk( ) )
+    if a.IsOk( ) = false then return
+    dim as cli.Args o = a.Value( )
+    testing.ExpectEq( CertCommand( o.SubArgs( ).SubArgs( ) ), 0 )
+    testing.Expect( fs.Exists( fs.PathJoin( f, "mine.pem" ) ) )
+    testing.Expect( fs.Exists( fs.PathJoin( f, "mine.key" ) ) )
+    testing.ExpectFalse( fs.Exists( fs.PathJoin( f, "server.pem" ) ) )
+    testing.ExpectEq( fs.ReadAllText( fs.PathJoin( f, "server.key" ) ).ValueOr( "" ), "another" )
+    '' Settings that can not be read: nothing is made, whatever --force says.
+    testing.Require( fs.WriteAllText( file, !"[tls]\nkee = \"mine.key\"\n" ).IsOk( ) )
+    testing.ExpectEq( CertCommand( o.SubArgs( ).SubArgs( ) ), 1 )
+    testing.ExpectFalse( fs.Exists( fs.PathJoin( f, "server.pem" ) ) )
+    discard fs.RemoveDirAll( f )
+end test
+
+dim shared as ustring userFolder
+
+private sub AddOne( byval p as any ptr )
+    dim as cli.CliResult a = Words( "user|add|user" & cast( integer, p ) & "|--password-file|" & fs.PathJoin( userFolder, "pw.txt" ) _
+        & "|--config|" & fs.PathJoin( userFolder, "sqlitening.toml" ) )
+    if a.IsOk( ) = false then exit sub
+    dim as cli.Args o = a.Value( )
+    discard UserCommand( o.SubArgs( ) )
+end sub
+
+test "users that are added at the same time are all there"
+    userFolder = fs.CanonicalPath( fs.CreateTempDir( "sladmin" ).ValueOr( "." ) ).ValueOr( "." )
+    testing.Require( fs.WriteAllText( fs.PathJoin( userFolder, "sqlitening.toml" ), "" ).IsOk( ) )
+    testing.Require( fs.WriteAllText( fs.PathJoin( userFolder, "pw.txt" ), "secret" ).IsOk( ) )
+    dim as any ptr t( 1 to 6 )
+    for i as integer = 1 to 6
+        t( i ) = threadcreate( @AddOne, cast( any ptr, i ), 1000000 )
+    next
+    for i as integer = 1 to 6
+        threadwait( t( i ) )
+    next
+    dim as settings.LoadedResult l = settings.Load( fs.PathJoin( userFolder, "sqlitening.toml" ) )
+    testing.Expect( l.IsOk( ) )
+    if l.IsOk( ) then testing.ExpectEq( ubound( l.Value( ).Server.Accounts ), 5 )
+    discard fs.RemoveDirAll( userFolder )
+end test

@@ -70,15 +70,20 @@ end function
 
 '' -------------------------------------------------------------- slowing down who guesses
 
+'' Counted for an address with a user name, so that a login of one's own does not pay for guesses at
+'' another's. And for the address alone, against trying one password on many names; whoever has logged
+'' in from there lately does not wait for that.
 const FREE_FAILURES = 3
+const FREE_OF_ADDRESS = 20
 const LONGEST_PENALTY = 8.0             '' seconds
 const FORGET_AFTER = 900.0
 const CHECKS_AT_ONCE = 4                '' for one address
 
 type Guesser
-    as string address
+    as string who                       '' the address, or that and the user
     as int32 failures, checking
-    as float64 notBefore, lastTime
+    as boolean isKnown                  '' the last login was good
+    as float64 notBefore, lastTime, lastFailure
     as Guesser ptr nextOne
 end type
 
@@ -86,18 +91,36 @@ dim shared as any ptr guessMutex
 dim shared as Guesser ptr firstGuesser
 guessMutex = mutexcreate( )
 
-function PenaltyOf( byval failures as int32 ) as float64
-    if failures < FREE_FAILURES then return 0
-    if failures > FREE_FAILURES + 5 then return LONGEST_PENALTY
-    return 0.25 * ( 1 shl ( failures - FREE_FAILURES ) )
+function PenaltyOf( byval failures as int32, byval free as int32 ) as float64
+    if failures < free then return 0
+    if failures > free + 5 then return LONGEST_PENALTY
+    return 0.25 * ( 1 shl ( failures - free ) )
 end function
 
-'' May a password from this address be checked now? If not: ask again. Followed by CheckEnds.
-function CheckBegins( byref address as const string ) as boolean
+function UserAt( byref address as const string, byref nm as const string ) as string
+    return address & chr( 0 ) & lcase( nm )
+end function
+
+'' With guessMutex. nullptr when it is new and make is false.
+function GuesserOf( byref who as const string, byval make as boolean ) as Guesser ptr
+    dim as Guesser ptr g = firstGuesser
+    do while g <> nullptr andalso g->who <> who
+        g = g->nextOne
+    loop
+    if g = nullptr andalso make then
+        g = new Guesser
+        g->who = who
+        g->nextOne = firstGuesser
+        firstGuesser = g
+    end if
+    return g
+end function
+
+'' May a password for this user from this address be checked now? If not: ask again. Followed by CheckEnds.
+function CheckBegins( byref address as const string, byref nm as const string ) as boolean
     mutexlock( guessMutex )
     defer mutexunlock( guessMutex )
     dim as float64 t = timer
-    dim as Guesser ptr g
     dim as Guesser ptr ptr p = @firstGuesser
     do while *p <> nullptr
         dim as Guesser ptr one = *p
@@ -106,40 +129,53 @@ function CheckBegins( byref address as const string ) as boolean
             delete one
             continue do
         end if
-        if one->address = address then g = one
+        if one->failures > 0 andalso t - one->lastFailure > FORGET_AFTER then one->failures = 0
         p = @one->nextOne
     loop
-    if g = nullptr then
-        g = new Guesser
-        g->address = address
-        g->nextOne = firstGuesser
-        firstGuesser = g
+    dim as Guesser ptr a = GuesserOf( address, true ), u = GuesserOf( UserAt( address, nm ), true )
+    if a->checking >= CHECKS_AT_ONCE orelse t < u->notBefore then return false
+    if u->isKnown = false then
+        if t < a->notBefore then return false
+        a->notBefore = t + PenaltyOf( a->failures, FREE_OF_ADDRESS )
     end if
-    if g->checking >= CHECKS_AT_ONCE orelse t < g->notBefore then return false
-    g->checking += 1
-    g->lastTime = t
-    g->notBefore = t + PenaltyOf( g->failures )
+    u->notBefore = t + PenaltyOf( u->failures, FREE_FAILURES )
+    a->checking += 1
+    u->checking += 1
+    a->lastTime = t
+    u->lastTime = t
     return true
 end function
 
-sub CheckEnds( byref address as const string, byval good as boolean )
+sub CheckEnds( byref address as const string, byref nm as const string, byval good as boolean )
     mutexlock( guessMutex )
-    dim as Guesser ptr g = firstGuesser
-    do while g <> nullptr andalso g->address <> address
-        g = g->nextOne
-    loop
-    if g <> nullptr then
-        g->checking -= 1
+    dim as float64 t = timer
+    dim as Guesser ptr a = GuesserOf( address, false ), u = GuesserOf( UserAt( address, nm ), false )
+    if a <> nullptr andalso u <> nullptr then
+        a->checking -= 1
+        u->checking -= 1
         if good then
-            g->failures = 0
-            g->notBefore = 0
+            u->failures = 0
+            u->notBefore = 0
+            u->isKnown = true
         else
-            g->failures += 1
-            g->notBefore = timer + PenaltyOf( g->failures )
+            a->failures += 1
+            a->lastFailure = t
+            a->notBefore = t + PenaltyOf( a->failures, FREE_OF_ADDRESS )
+            u->failures += 1
+            u->lastFailure = t
+            u->notBefore = t + PenaltyOf( u->failures, FREE_FAILURES )
         end if
     end if
     mutexunlock( guessMutex )
 end sub
+
+'' The user that the login in c->request is for.
+function LoginName( byval c as Conn ptr ) as string
+    dim as wire.Unpacker q
+    dim as string body = c->request.body            '' Load takes what it gets
+    q.Load( body )
+    return q.Text( )
+end function
 
 '' -------------------------------------------------------------- checking a password
 

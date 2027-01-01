@@ -12,6 +12,13 @@ type ServiceStatus                      '' SERVICE_STATUS
     as uint32 kind, state, accepts, exitCode, ownCode, checkPoint, waitHint
 end type
 
+type ServiceConfig                      '' QUERY_SERVICE_CONFIGW
+    as uint32 kind, start, onError
+    as wstring ptr program, group
+    as uint32 tag
+    as wstring ptr needs, account, title
+end type
+
 type ServiceEntry                       '' SERVICE_TABLE_ENTRYW
     as any ptr nm, main
 end type
@@ -33,6 +40,10 @@ extern "Windows"
         byval access as uint32, byval kind as uint32, byval start as uint32, byval onError as uint32, byval program as const any ptr, _
         byval group as any ptr, byval tag as any ptr, byval needs as any ptr, byval account as const any ptr, byval pw as any ptr ) as any ptr
     declare function OsOpenService alias "OpenServiceW" ( byval m as any ptr, byval nm as const any ptr, byval access as uint32 ) as any ptr
+    declare function OsQueryConfig alias "QueryServiceConfigW" ( byval s as any ptr, byval c as any ptr, byval size as uint32, byval needed as uint32 ptr ) as int32
+    declare function OsChangeService alias "ChangeServiceConfigW" ( byval s as any ptr, byval kind as uint32, byval start as uint32, byval onError as uint32, _
+        byval program as const any ptr, byval group as any ptr, byval tag as any ptr, byval needs as any ptr, byval account as const any ptr, _
+        byval pw as any ptr, byval title as any ptr ) as int32
     declare function OsDeleteService alias "DeleteService" ( byval s as any ptr ) as int32
     declare function OsStartService alias "StartServiceW" ( byval s as any ptr, byval n as uint32, byval args as any ptr ) as int32
     declare function OsControlService alias "ControlService" ( byval s as any ptr, byval what as uint32, byval st as ServiceStatus ptr ) as int32
@@ -79,7 +90,35 @@ function Grant( byref path as const ustring, byref account as const ustring, byr
     return RunTool( c )
 end function
 
-'' Installs the service; for one that is there already, only gives it the right to its files again.
+'' What a service runs, and as whom.
+function ReadConfig( byval s as any ptr, byref program as ustring, byref account as ustring ) as boolean
+    dim as ubyte b( 0 to 8191 )                     '' it is never more
+    dim as uint32 needed
+    if OsQueryConfig( s, @b( 0 ), 8192, @needed ) = 0 then return false
+    dim as ServiceConfig ptr c = cast( ServiceConfig ptr, @b( 0 ) )
+    if c->program <> nullptr then program = *c->program
+    if c->account <> nullptr then account = *c->account
+    return true
+end function
+
+'' For a service that is there: the program and the settings file, and the account if one is asked
+'' for. Else account becomes the one that it has.
+function Change( byval m as any ptr, byref p as Plan, byref program as const ustring, byref account as ustring ) as BoolResult
+    dim as ustring nm = p.Name, now_, runsAs, command_ = program
+    dim as any ptr s = OsOpenService( m, strptr( nm ), 3 )              '' query and change
+    if s = nullptr then return Why( "Installing", OsLastError( ) )
+    defer OsCloseService( s )
+    if ReadConfig( s, now_, runsAs ) = false then return Why( "Installing", OsLastError( ) )
+    if IsOurs( now_, p.Name ) = false then return Refuse( "There is another service with the name " & p.Name & ". Choose one with --name." )
+    dim as any ptr newAccount = nullptr             '' stays
+    if len( p.Account ) > 0 andalso lcase( p.Account ) <> lcase( runsAs ) then newAccount = strptr( account ) else account = runsAs
+    if OsChangeService( s, FOREVER, FOREVER, FOREVER, strptr( command_ ), nullptr, nullptr, nullptr, newAccount, nullptr, nullptr ) = 0 then
+        return Why( "Installing", OsLastError( ) )
+    end if
+    return Done( )
+end function
+
+'' Installs the service. One that is there already gets these settings, and the right to its files.
 public function Install( byref p as Plan ) as BoolResult
     if IsGoodName( p.Name ) = false then return Refuse( "A service name has only letters, digits, - _ and ." )
     dim as any ptr m = OsOpenManager( nullptr, nullptr, 3 )            '' connect and create
@@ -95,6 +134,8 @@ public function Install( byref p as Plan ) as BoolResult
     if s = nullptr then
         dim as uint32 e = OsLastError( )
         if e <> 1073 then return Why( "Installing", e )                 '' 1073: there is one
+        dim as BoolResult changed = Change( m, p, program, account )
+        if changed.IsOk( ) = false then return changed
     else
         dim as ustring about = "Lets SQLitening programs share SQLite databases."
         dim as any ptr text = strptr( about )

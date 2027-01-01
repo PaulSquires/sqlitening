@@ -78,18 +78,63 @@ function MakePrivate( byref path as const ustring ) as boolean
 #endif
 end function
 
-'' Writes a file with a secret. A new one is made private before the secret is in it; one that
-'' exists keeps the rights it has, such as the right of a service to read it.
-public function WritePrivate( byref path as const ustring, byref text as const ustring ) as BoolResult
-    if fs.Exists( path ) = false then
-        dim as fs.FsResultBool e = fs.WriteAllText( path, "" )
-        if e.IsOk( ) = false then return Refuse( path & ": " & e.Failure( ).Message( ) )
-        if MakePrivate( path ) = false then
-            discard fs.RemoveFile( path )
-            return Refuse( "Can not limit who may read " & path )
-        end if
+'' The owner, the group and the rights of another file. Windows' ReplaceFile does this itself.
+function TakeRights( byref path as const ustring, byref other as const ustring ) as boolean
+#ifndef TIKO_OS_WINDOWS
+    dim as fs.FsResultInfo a = fs.Stat( other ), b = fs.Stat( path )
+    dim as fs.FsResultULong mode = fs.GetPosixMode( other )
+    if a.IsOk( ) = false orelse b.IsOk( ) = false orelse mode.IsOk( ) = false then return false
+    if a.Value( ).OwnerUid( ) <> b.Value( ).OwnerUid( ) orelse a.Value( ).OwnerGid( ) <> b.Value( ).OwnerGid( ) then
+        if fs.Chown( path, a.Value( ).OwnerUid( ), a.Value( ).OwnerGid( ) ).IsOk( ) = false then return false
     end if
+    return fs.SetPosixMode( path, mode.Value( ) and &o7777 ).IsOk( )
+#else
+    return true
+#endif
+end function
+
+function WriteSynced( byref path as const ustring, byref text as const ustring ) as fs.FsResultBool
     dim as fs.FsResultBool w = fs.WriteAllText( path, text )
-    if w.IsOk( ) = false then return Refuse( path & ": " & w.Failure( ).Message( ) )
-    return Done( )
+    if w.IsOk( ) = false then return w
+    dim as fs.File f
+    dim as fs.OpenOptions o
+    o.Read = true : o.Write = true
+    w = f.Open( path, o )
+    if w.IsOk( ) then w = f.Sync( )
+    return w
+end function
+
+'' Writes a file with a secret. It is written beside the old one and then takes its place, so that
+'' whatever happens there is a whole file, the old or the new. A new one is private before the secret
+'' is in it; one that exists keeps the rights it has, such as the right of a service to read it.
+public function WritePrivate( byref path as const ustring, byref text as const ustring ) as BoolResult
+    dim as ustring same = path
+    dim as boolean isNew = cbool( fs.Exists( path ) = false )
+    dim as ustring target = iif( isNew, same, fs.CanonicalPath( path ).ValueOr( same ) )          '' not in place of a link
+    dim as ustring beside = target & ".new"
+    discard fs.RemoveFile( beside )                 '' from a time that it went wrong
+    dim as fs.FsResultBool w = fs.WriteAllText( beside, "" )
+    if w.IsOk( ) andalso MakePrivate( beside ) = false then
+        discard fs.RemoveFile( beside )
+        return Refuse( "Can not limit who may read " & beside )
+    end if
+    if isNew = false andalso ( w.IsOk( ) = false orelse TakeRights( beside, target ) = false ) then
+        '' No right to make a file here, or to give it to the old one's owner. The rights matter more.
+        discard fs.RemoveFile( beside )
+        w = fs.WriteAllText( target, text )
+        if w.IsOk( ) = false then return Refuse( path & ": " & w.Failure( ).Message( ) )
+        return Done( )
+    end if
+    if w.IsOk( ) then w = WriteSynced( beside, text )
+    if w.IsOk( ) then
+        '' A server that is reading it is soon done.
+        for i as int32 = 1 to 20
+            w = fs.ReplaceFile( target, beside )
+            if w.IsOk( ) orelse w.Failure( ).Code <> fs.FS_IN_USE then exit for
+            sleep 50, 1
+        next
+    end if
+    if w.IsOk( ) then return Done( )
+    discard fs.RemoveFile( beside )
+    return Refuse( path & ": " & w.Failure( ).Message( ) )
 end function

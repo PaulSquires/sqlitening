@@ -1,7 +1,13 @@
 #module "server"
 #import "std/testing"
+#import "std/fs"
+#import "std/net"
+#import "std/outcome"
 #import "sqlitening/engine"
+#import "sqlitening/slerror"
 #import "sqlitening/wire"
+using outcome
+using slerror
 
 const COUNT_THREADS = 8
 
@@ -53,4 +59,82 @@ test "no job's database is kept after the job, nor after it is closed"
     testing.Expect( cbool( c->running = nullptr ) )
     SetRunning( c, nullptr )
     ConnForget( c )
+end test
+
+test "a failure that ends a set is given once, not tried again"
+    '' The set is gone with it: trying again would find no set, and say that instead of "busy".
+    dim as Conn ptr c = new Conn
+    ConnRegister( c )
+    c->nextConn = loops( 0 ).firstConn
+    loops( 0 ).firstConn = c
+    dim as engine.Database other
+    testing.Expect( other.Open( ":memory:" ).IsOk( ) )
+    dim as ServerDb ptr d = new ServerDb
+    testing.Expect( d->db.Adopt( other.Handle( ) ).IsOk( ) )
+    DbAdd( c, d )
+    dim as RowSet ptr s = new RowSet
+    s->id = 5
+    s->d = d
+    d->users += 1
+    s->finished = true
+    s->failure = SlFailure( SQLITE_BUSY_CODE )
+    c->sets = s
+    dim as wire.Packer p
+    p.Number( 5 )
+    c->request.kind = wire.MSG_FETCH
+    c->request.body = p.Bytes( )
+    dim as BoolResult r = RequestJob( c )
+    testing.ExpectFalse( r.IsOk( ) )
+    if r.IsOk( ) = false then testing.ExpectEq( r.Failure( ).Number( ), SQLITE_BUSY_CODE )
+    testing.ExpectFalse( c->waitHelps )
+    testing.Expect( cbool( c->sets = nullptr ) )
+    DbClose( c, d->id )
+    ConnForget( c )
+end test
+
+dim shared as Settings slowSettings
+
+private sub RunSlow( byval unused as any ptr )
+    discard Run( slowSettings )
+end sub
+
+'' Asks for the file of 30 MB, and takes it in so many pieces with a pause after each. What came.
+private function TakeSlowly( byval pauseMs as int32, byval pieces as int32 ) as int64
+    dim as net.TcpStream s
+    if s.ConnectHost( "127.0.0.1", Port( ), 2000 ).IsOk( ) = false then return -1
+    discard s.SetReadTimeout( 1500 )
+    dim as wire.Packer h, f
+    h.Text( wire.MAGIC ) : h.Number( 1 ) : h.Number( 2 ) : h.Text( "u" ) : h.Text( "c" ) : h.Number( 0 )
+    f.Text( "slow.bin" )
+    dim as string m = wire.Frame( wire.MSG_HELLO, 1, h.Bytes( ) ) & wire.Frame( wire.MSG_GET_FILE, 2, f.Bytes( ) )
+    if s.Write( strptr( m ), len( m ) ).IsOk( ) = false then return -1
+    dim as string b = space( 65536 )
+    dim as int64 got = 0, piece = 30000000 \ pieces
+    do
+        dim as fs.FsResultI64 r = s.Read( strptr( b ), len( b ) )
+        if r.IsOk( ) = false orelse r.Value( ) = 0 then return got
+        if ( got + r.Value( ) ) \ piece > got \ piece then sleep pauseMs, 1
+        got += r.Value( )
+    loop until got >= 30000000
+    return got
+end function
+
+test "an answer may take long as long as it moves"
+    dim as string folder = fs.CreateTempDir( "slslow" ).Value( )
+    slowSettings.DataFolder = folder
+    slowSettings.Port = 0
+    scope
+        dim as fs.File f
+        testing.Require( f.Open( folder & "/slow.bin", fs.OpenOptionsWrite( ) ).IsOk( ) )
+        testing.Require( f.SetSize( 30000000 ).IsOk( ) )
+    end scope
+    writeSeconds = 1
+    dim as any ptr t = threadcreate( @RunSlow, nullptr, 1000000 )
+    testing.Expect( WaitUntilReady( ) )
+    testing.Expect( cbool( TakeSlowly( 100, 40 ) >= 30000000 ) )            '' four seconds, and never still
+    testing.Expect( cbool( TakeSlowly( 3500, 2 ) < 30000000 ) )             '' it stands still: ended
+    writeSeconds = 60
+    Stop( )
+    threadwait( t )
+    discard fs.RemoveDirAll( folder )
 end test

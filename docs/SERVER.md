@@ -97,7 +97,8 @@ sqlitening service start
 - On Linux it makes a user `sqlitening` and a systemd unit. `service install --print` shows the unit
   without installing anything.
 - If you make a certificate or the first user later, run `service install` again. It gives the service the
-  right to read the new files.
+  right to read the new files. It also gives the service the program and the settings file of this command;
+  on Windows its account stays, unless you give another with `--account`. Then stop and start it.
 - For a second server on one computer use another folder, another port, and `--name` with each `service`
   command.
 - If it does not start, look in `logs/sqlitening.log`, then in Windows' event viewer (Windows logs,
@@ -119,7 +120,8 @@ Windows made for the service's account, in `C:\Windows\ServiceProfiles`.
 - `--json` gives `status`, `connections` and `locks` in a form for scripts.
 - From another computer add `--server NAME --certificate server.pem --user ann`.
 - The log is `logs/sqlitening.log`. After 1000 KB a new one begins, and five old ones are kept.
-- Several wrong passwords from one address make the next attempts wait, up to 8 seconds each.
+- After three wrong passwords for a user from one address the next attempts wait, up to 8 seconds each. The
+  same goes for an address after twenty for any users, except for those who have logged in from it lately.
 - To back up a database while the server runs, use `slCopyDatabase`. Copying the file itself can miss
   recent changes.
 

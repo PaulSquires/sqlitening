@@ -27,3 +27,36 @@ test "a certificate is one that TLS accepts, with its key"
     testing.ExpectEq( cfg.RootCount( ), 1 )
     testing.ExpectEq( len( c.Value( ).LastDay ), 10 )
 end test
+
+'' The bytes of a PEM text.
+private function Unpem( byref pem_ as const string ) as string
+    dim as string digits = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/", r
+    dim as integer a = instr( pem_, chr( 10 ) ) + 1, e = instr( a, pem_, "-----END" )
+    dim as uint32 v, bits
+    for i as integer = a to e - 1
+        dim as integer d = instr( digits, mid( pem_, i, 1 ) )
+        if d = 0 then continue for
+        v = ( v shl 6 ) or ( d - 1 )
+        bits += 6
+        if bits >= 8 then
+            bits -= 8
+            r &= chr( ( v shr bits ) and 255 )
+        end if
+    next
+    return r
+end function
+
+test "a certificate that ends in 2050 or later says so with four digits"
+    dim as containers.Array( of string ) names
+    names.Push( "dbserver" )
+    dim as CertificateResult late = MakeCertificate( names, 10000 ), soon = MakeCertificate( names, 30 )
+    testing.Require( late.IsOk( ) andalso soon.IsOk( ) )
+    if late.IsOk( ) = false orelse soon.IsOk( ) = false then return
+    dim as string y = late.Value( ).LastDay
+    testing.Expect( cbool( val( left( y, 4 ) ) >= 2050 ) )
+    testing.Expect( cbool( instr( Unpem( late.Value( ).CertPem ), chr( &h18, 15 ) & left( y, 4 ) & mid( y, 6, 2 ) & right( y, 2 ) & "000000Z" ) > 0 ) )
+    y = soon.Value( ).LastDay
+    testing.Expect( cbool( instr( Unpem( soon.Value( ).CertPem ), chr( &h17, 13 ) & mid( y, 3, 2 ) & mid( y, 6, 2 ) & right( y, 2 ) & "000000Z" ) > 0 ) )
+    dim as tls.TlsConfig cfg
+    testing.Expect( cfg.SetIdentityPem( late.Value( ).CertPem, late.Value( ).KeyPem ).IsOk( ) )
+end test

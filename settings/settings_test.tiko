@@ -2,6 +2,8 @@
 #import "std/testing"
 #import "std/fs"
 #import "std/containers"
+#import "std/process"
+#import "std/os"
 #import "sqlitening/server"
 using containers
 
@@ -86,6 +88,45 @@ test "accounts are kept, and a secret in the data folder is refused"
     dim as ustring root = left( f, instr( f, fs.PathSeparator( ) ) )
     testing.Expect( IsInside( fs.PathJoin( f, "accounts.toml" ), root ) )
     testing.ExpectFalse( IsInside( f & "2", f ) )
+    discard fs.RemoveDirAll( f )
+end test
+
+#ifdef TIKO_OS_WINDOWS
+private function RightsOf( byref path as const ustring ) as ustring
+    dim as process.Command c = process.Command( os.GetEnv( "SystemRoot" ).ValueOr( "C:\Windows" ) & "\System32\icacls.exe" )
+    c.Arg( path ).HideWindow( )
+    dim as process.ProcResultOutput r = process.Capture( c )
+    if r.IsOk( ) = false then return ""
+    return r.Value( ).StdoutText( )
+end function
+#endif
+
+test "a file with secrets is replaced as a whole, and keeps its rights"
+    dim as ustring f = NewFolder( )
+    dim as ustring file = fs.PathJoin( f, "accounts.toml" ), link = fs.PathJoin( f, "link" )
+    testing.Require( WritePrivate( file, "first" ).IsOk( ) )
+#ifdef TIKO_OS_WINDOWS
+    '' As 'service install' does it.
+    dim as process.Command c = process.Command( os.GetEnv( "SystemRoot" ).ValueOr( "C:\Windows" ) & "\System32\icacls.exe" )
+    c.Arg( file ).Arg( "/grant" ).Arg( "*S-1-5-19:R" ).HideWindow( )
+    testing.Require( process.Capture( c ).IsOk( ) )
+    dim as ustring before = RightsOf( file )
+    testing.Expect( cbool( len( before ) > 0 ) )
+#else
+    testing.Require( fs.SetPosixMode( file, &o640 ).IsOk( ) )
+#endif
+    '' Another name for the old file: it must not change.
+    testing.Require( fs.CreateHardLink( file, link ).IsOk( ) )
+    testing.Expect( WritePrivate( file, "second" ).IsOk( ) )
+    testing.ExpectEq( fs.ReadAllText( file ).ValueOr( "" ), "second" )
+    testing.ExpectEq( fs.ReadAllText( link ).ValueOr( "" ), "first" )
+#ifdef TIKO_OS_WINDOWS
+    testing.ExpectEq( RightsOf( file ), before )
+#else
+    testing.ExpectEq( fs.GetPosixMode( file ).ValueOr( 0 ) and &o777, &o640 )
+#endif
+    dim as Array( of fs.DirEntry ) list
+    testing.ExpectEq( fs.ListDir( f, list ).ValueOr( 0 ), 2 )               '' nothing is left over
     discard fs.RemoveDirAll( f )
 end test
 

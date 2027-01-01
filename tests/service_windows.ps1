@@ -163,6 +163,15 @@ try {
         Check 'it is started again after a crash' $back ( Service-Info ).State
         $r = Work $login;                           Check 'TLS after the crash' ( $r.Text -match 'rows: 5' ) $r.Text
         $r = Run "service install --name $name";    Check 'install a second time' ( $r.Code -eq 0 ) $r.Text
+        Copy-Item -LiteralPath "$folder\sqlitening.toml" -Destination "$folder\other.toml"
+        $r = Run "service install --name $name --config other.toml"
+        $s = Service-Info
+        Check 'install with other settings changes the service' ( $r.Code -eq 0 -and $s.PathName -like '*other.toml*' ) "$( $r.Text ) $( $s.PathName )"
+        Check 'its account stays' ( $s.StartName -eq "NT SERVICE\$name" ) $s.StartName
+        $r = Run "service install --name $name"
+        Check 'and back' ( $r.Code -eq 0 -and ( Service-Info ).PathName -like '*sqlitening.toml*' ) $r.Text
+        $r = Run 'service install --name EventLog'
+        Check 'another program''s service is left alone' ( $r.Code -ne 0 -and $r.Text -match 'another service' ) $r.Text
         $r = Run "service stop --name $name";       Check 'service stop' ( $r.Code -eq 0 -and ( Service-Info ).State -eq 'Stopped' ) $r.Text
 
         # -------------------------------------------------------- a mistake in the settings

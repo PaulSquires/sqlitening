@@ -110,6 +110,7 @@ const DER_OCTETS = 4
 const DER_OID = 6
 const DER_UTF8 = 12
 const DER_UTC_TIME = &h17
+const DER_TIME = &h18
 const DER_SEQUENCE = &h30
 const DER_SET = &h31
 
@@ -128,6 +129,14 @@ end function
 
 function Seq( byref b as const string ) as string
     return Tlv( DER_SEQUENCE, b )
+end function
+
+'' The beginning of a day. UTCTime has two digits for the year, and 50 means 1950; from then on
+'' RFC 5280 asks for the other kind.
+function DerDay( byval d as chrono.DateTime ) as string
+    dim as string day_ = d.ToString( "yyyyMMdd" ) & "000000Z"
+    if val( left( day_, 4 ) ) >= 2050 then return Tlv( DER_TIME, day_ )
+    return Tlv( DER_UTC_TIME, mid( day_, 3 ) )
 end function
 
 function Pem( byref kind as const string, byref der as const string ) as string
@@ -178,8 +187,7 @@ public function MakeCertificate( byref names as const containers.Array( of strin
     dim as string subject = Seq( Tlv( DER_SET, Seq( Oid( "550403" ) & Tlv( DER_UTF8, left( first, 64 ) ) ) ) )
     '' From yesterday, because clocks differ.
     dim as chrono.DateTime today = chrono.WallClock.Now( )
-    dim as string fromDay = today.AddDays( -1 ).ToString( "yyMMdd" ), untilDay = today.AddDays( days ).ToString( "yyMMdd" )
-    dim as string valid = Seq( Tlv( DER_UTC_TIME, fromDay & "000000Z" ) & Tlv( DER_UTC_TIME, untilDay & "000000Z" ) )
+    dim as string valid = Seq( DerDay( today.AddDays( -1 ) ) & DerDay( today.AddDays( days ) ) )
     dim as string extensions = Seq( Oid( "551D11" ) & Tlv( DER_OCTETS, Seq( alt ) ) ) _
         & Seq( Oid( "551D13" ) & Tlv( 1, chr( 255 ) ) & Tlv( DER_OCTETS, Seq( "" ) ) ) _
         & Seq( Oid( "551D25" ) & Tlv( DER_OCTETS, Seq( Oid( "2B06010505070301" ) ) ) )

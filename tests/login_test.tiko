@@ -191,6 +191,21 @@ test "guessing passwords gets slow, and a right one ends that"
     StopServer( )
 end test
 
+test "logging in oneself does not make guessing another's password faster"
+    StartServer( )
+    dim as float64 t = timer
+    for i as integer = 1 to 7
+        testing.ExpectEq( ConnectAs( "will", "wrong" & i ), -8 )
+        testing.ExpectEq( ConnectAs( "rita" ), 0 )
+    next
+    testing.Expect( cbool( timer - t > 3.5 ) )              '' 0.25 + 0.5 + 1 + 2
+    '' Who is logged in from here anyway does not wait for it.
+    t = timer
+    testing.ExpectEq( ConnectAs( "rita" ), 0 )
+    testing.Expect( cbool( timer - t < 1 ) )
+    StopServer( )
+end test
+
 test "a reader reads"
     StartServer( )
     redim settings.Files( 0 to 0 )

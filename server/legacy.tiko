@@ -457,6 +457,7 @@ end function
 '' On the thread pool.
 function OldJob( byval c as Conn ptr ) as BoolResult
     c->waitHelps = false
+    c->isFinal = false
     dim as BoolResult r = DoOldRequest( c )
     dim as int32 kind = c->request.kind
     if kind <= OLD_TYPES andalso kind <> OLD_ERROR_TEXT andalso kind <> OLD_ERROR_NUMBER andalso kind <> OLD_BUSY_MS then

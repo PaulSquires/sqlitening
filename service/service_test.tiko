@@ -63,3 +63,23 @@ test "a service never gets a folder of the system"
     testing.ExpectEq( Given( f, "/var/lib/sqlitening-none", "/var/log/sqlitening-none/sqlitening.log" ), 2 )
 #endif
 end test
+
+test "a service of another program is never changed"
+    testing.Expect( IsOurs( """C:\SQLitening\sqlitening.exe"" serve --as-service ""SQLitening"" --config ""C:\SQLitening\sqlitening.toml""", "sqlitening" ) )
+    testing.ExpectFalse( IsOurs( """C:\SQLitening\sqlitening.exe"" serve --as-service ""Other"" --config ""C:\x.toml""", "SQLitening" ) )
+    testing.ExpectFalse( IsOurs( "C:\Windows\System32\svchost.exe -k netsvcs", "SQLitening" ) )
+    testing.ExpectFalse( IsOurs( "", "SQLitening" ) )
+#ifdef TIKO_OS_WINDOWS
+    '' One that every Windows has. Only looked at, which needs no rights.
+    dim as ustring nm = "EventLog", program, account
+    dim as any ptr m = OsOpenManager( nullptr, nullptr, 1 )
+    dim as any ptr s = OsOpenService( m, strptr( nm ), 1 )
+    testing.Expect( cbool( s <> nullptr ) )
+    testing.Expect( ReadConfig( s, program, account ) )
+    testing.Expect( cbool( instr( lcase( program ), "svchost.exe" ) > 0 ) )
+    testing.Expect( cbool( instr( lcase( account ), "localservice" ) > 0 ) )
+    testing.ExpectFalse( IsOurs( program, nm ) )
+    discard OsCloseService( s )
+    discard OsCloseService( m )
+#endif
+end test

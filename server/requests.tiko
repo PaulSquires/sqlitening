@@ -299,6 +299,7 @@ function DoFetch( byval c as Conn ptr, byref q as wire.Unpacker, byref a as wire
     if r.IsOk( ) = false orelse more = false then
         SetRunning( c, nullptr )
         DropSet( c, id )
+        c->isFinal = true
     end if
     return r
 end function

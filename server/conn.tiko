@@ -17,7 +17,8 @@ using slerror
 '' A connection's two tasks, and the list of connections.
 
 const HELLO_SECONDS = 10                '' to say hello, and log in, after connecting
-const WRITE_SECONDS = 60                '' for one answer to go out
+dim shared as int32 writeSeconds = 60   '' for WRITE_PART of an answer to go out; not a constant, for the tests
+const WRITE_PART = 524288               '' bytes
 const MOST_BEFORE_LOGIN = 4096          '' bytes of a message
 const LOGIN_SECONDS = 10                '' a login may be held back for so long
 
@@ -60,6 +61,7 @@ type Conn
     as integer at                       '' where an SQL text or BindDats go on after a wait
     as int64 changed                    '' rows, by the request
     as boolean waitHelps
+    as boolean isFinal                  '' the failure: what was asked for is gone, so trying again makes no sense
     as int64 cancelId                   '' the last request that the client no longer wants
     as boolean cancelled                '' it is this one
     as boolean isWorking
@@ -83,7 +85,15 @@ function ConnCount( ) as int32
     return __tko_atomic_load( @openCount, 2 )
 end function
 
-sub ConnRegister( byval c as Conn ptr )
+'' c->loopIndex is set. lp: the loop that gets it, by Adopt; after this it may be gone already.
+sub ConnRegister( byval c as Conn ptr, byval lp as async.EventLoop ptr = nullptr )
+    '' Complete before others can see it.
+    c->since = date( ) & " " & time( )
+    c->lastTime = timer
+    c->startTime = c->lastTime
+    c->heardTime = c->lastTime
+    c->runMutex = mutexcreate( )
+    c->inbox = tasks.Channel( of Request )( 4 )
     mutexlock( connMutex )
     lastNumber += 1
     '' ConnForget subtracts without this mutex, so the plain += would lose some of it.
@@ -92,13 +102,9 @@ sub ConnRegister( byval c as Conn ptr )
     c->refused = cbool( config.MaxConnections > 0 andalso open_ > config.MaxConnections )
     c->nextOfAll = firstConn
     firstConn = c
+    '' Inside the mutex: who finds it in the list, such as KillNumber, posts to this loop later than this.
+    if lp <> nullptr then async.Post( lp, @Adopt, c )
     mutexunlock( connMutex )
-    c->since = date( ) & " " & time( )
-    c->lastTime = timer
-    c->startTime = c->lastTime
-    c->heardTime = c->lastTime
-    c->runMutex = mutexcreate( )
-    c->inbox = tasks.Channel( of Request )( 4 )
 end sub
 
 sub ConnForget( byval c as Conn ptr )
@@ -155,7 +161,7 @@ sub Sweep( byval c as Conn ptr )
         if c->gone then
             InterruptJob( c )                   '' again: the first time may have been too early
         elseif c->isWriting then
-            if quiet > WRITE_SECONDS then ConnDrop( c )
+            if quiet > writeSeconds then ConnDrop( c )
         elseif c->allowed = false then
             if c->isWorking = false andalso timer - c->startTime > HELLO_SECONDS then ConnDrop( c )
         elseif c->isWorking = false andalso config.IdleMinutes > 0 andalso quiet > config.IdleMinutes * 60.0 then
@@ -368,6 +374,7 @@ end sub
 '' On the thread pool.
 function RequestJob( byval c as Conn ptr ) as BoolResult
     c->waitHelps = false
+    c->isFinal = false
     dim as BoolResult r = DoRequest( c )
     SetRunning( c, nullptr )
     if r.IsOk( ) andalso len( c->answer ) > wire.MOST_BODY then
@@ -390,9 +397,10 @@ sub NoteWait( byval c as Conn ptr, byref r as BoolResult )
     if r.Failure( ).Number( ) <> SQLITE_BUSY_CODE then exit sub
     dim as ServerDb ptr d = c->dbs
     do while d <> nullptr
-        if d->db.WaitHelps( ) then c->waitHelps = true
+        if d->db.WaitHelps( ) then c->waitHelps = true              '' asks all of them: that clears it
         d = d->nextOfConn
     loop
+    if c->isFinal then c->waitHelps = false
 end sub
 
 function ReadAheadJob( byval c as Conn ptr ) as boolean
@@ -433,28 +441,39 @@ function PatienceOf( byval c as Conn ptr ) as int32
     return engine.DEFAULT_BUSY_MS
 end function
 
-async function WriteAll( byval c as Conn ptr, byval b as Array( of ubyte ) ) as boolean
-    dim as boolean good
-    if c->isTls then
-        dim as aio.BufResult s = await c->secure.WriteAll( move( b ) )
-        good = s.IsOk( )
-    else
-        dim as aio.BufResult r = await c->stream.WriteAll( move( b ) )
-        good = r.IsOk( )
-    end if
-    if good = false then c->gone = true
-    return good
+'' In parts, so that Sweep sees a long answer move.
+async function WriteAll( byval c as Conn ptr, byval m as string ) as boolean
+    dim as integer at = 0
+    do while at < len( m )
+        dim as integer n = len( m ) - at
+        if n > WRITE_PART then n = WRITE_PART
+        dim as Array( of ubyte ) b
+        b.Reserve( n )
+        b.SetCount( n )
+        fb_memcopy( b[ 0 ], m[ at ], n )
+        dim as boolean good
+        if c->isTls then
+            dim as aio.BufResult s = await c->secure.WriteAll( move( b ) )
+            good = s.IsOk( )
+        else
+            dim as aio.BufResult r = await c->stream.WriteAll( move( b ) )
+            good = r.IsOk( )
+        end if
+        if good = false then
+            c->gone = true
+            return false
+        end if
+        at += n
+        c->lastTime = timer
+    loop
+    return true
 end function
 
 async sub Send( byval c as Conn ptr, byval m as string )
     if c->gone then return
-    dim as Array( of ubyte ) b
-    b.Reserve( len( m ) )
-    b.SetCount( len( m ) )
-    fb_memcopy( b[ 0 ], m[ 0 ], len( m ) )
     '' A client that does not read holds this up for ever: a task of its own can be cancelled.
     c->lastTime = timer
-    c->writer = async.Start( WriteAll( c, move( b ) ) )
+    c->writer = async.Start( WriteAll( c, move( m ) ) )
     c->isWriting = true
     discard await async.Outcome( of boolean )( c->writer )
     c->isWriting = false
@@ -480,7 +499,8 @@ async function Login( byval c as Conn ptr ) as boolean
         return false
     end if
     dim as float64 t = timer
-    do until CheckBegins( c->address )
+    dim as string nm = LoginName( c )
+    do until CheckBegins( c->address, nm )
         if timer - t > LOGIN_SECONDS orelse c->gone then
             await Send( c, FailedMessage( c, c->request.id, SlFailure( SL_ACCESS_DENIED, "Access denied. Too many failed logins; try again later." ) ) )
             return false
@@ -488,7 +508,7 @@ async function Login( byval c as Conn ptr ) as boolean
         await async.Delay( 25 )
     loop
     dim as boolean good = await async.Offload( of boolean, Conn ptr )( @LoginJob, c )
-    CheckEnds( c->address, good )
+    CheckEnds( c->address, nm, good )
     if good = false then
         await Send( c, FailedMessage( c, c->request.id, SlFailure( SL_ACCESS_DENIED, "Access denied. Wrong user or password." ) ) )
         return false

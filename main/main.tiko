@@ -157,7 +157,10 @@ function ServiceCommand( byref a as cli.Args ) as int32
         end if
 #endif
         r = service.Install( p )
-        if r.IsOk( ) then print "Installed: " & p.Name & ". It starts with the system; 'sqlitening service start' starts it now."
+        if r.IsOk( ) then
+            print "Installed: " & p.Name & ", with the settings in " & p.SettingsFile & ". It starts with the system; 'sqlitening service start' starts it now."
+            print "If it is running already: new settings of the service count after 'service stop' and 'service start'."
+        end if
     case "remove"
         r = service.Remove( p.Name )
         if r.IsOk( ) then print "Removed: " & p.Name & ". Its files are where they were."
@@ -250,7 +253,7 @@ end scope
 scope
     dim byref as cli.Parser c = p.AddCommand( "service", "The server as a service, started with the system" )
     scope
-        dim byref as cli.Parser k = c.AddCommand( "install", "Install it, or give it the right to its files again" )
+        dim byref as cli.Parser k = c.AddCommand( "install", "Install it; or change it, and give it the right to its files again" )
         k.AddOption( "config", "", "FILE", CONFIG_HELP )
         k.AddOption( "name", "n", "NAME", "Name of the service" ).Default( "SQLitening" )
         k.AddOption( "account", "", "ACCOUNT", "Run it under this account, instead of one of its own with few rights" )

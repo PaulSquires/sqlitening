@@ -55,6 +55,11 @@ function RunTool( byref c as process.Command ) as BoolResult
     return Refuse( c.ToString( ) & ": " & said )
 end function
 
+'' Is this the command line of a service that Install made?
+function IsOurs( byref command_ as const ustring, byref nm as const ustring ) as boolean
+    return cbool( left( command_, 1 ) = """" andalso instr( lcase( command_ ), lcase( """ serve --as-service """ & nm & """ --config """ ) ) > 0 )
+end function
+
 function MakeFolders( byref p as Plan ) as BoolResult
     for i as int32 = 0 to p.WriteFolders.Count( ) - 1
         dim as fs.FsResultBool r = fs.CreateDirAll( p.WriteFolders[ i ] )

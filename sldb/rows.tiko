@@ -241,6 +241,62 @@ const function Row.IsNull( byref column as const ustring ) as boolean
     return this.IsNull( this.Must( column ) )
 end function
 
+'' As SQLite's CAST: what the text begins with, after spaces, and 0 when that is no number. vallng and
+'' val would also take &hFF, 1d3, inf and nan.
+function SkipSpaces( byref s as const string ) as integer
+    dim as integer i = 0
+    do while i < len( s ) andalso ( s[ i ] = 32 orelse ( s[ i ] >= 9 andalso s[ i ] <= 13 ) )
+        i += 1
+    loop
+    return i
+end function
+
+function SkipDigits( byref s as const string, byval from as integer ) as integer
+    dim as integer i = from
+    do while i < len( s ) andalso s[ i ] >= asc( "0" ) andalso s[ i ] <= asc( "9" )
+        i += 1
+    loop
+    return i
+end function
+
+function TextToInt64( byref s as const string ) as int64
+    dim as integer i = SkipSpaces( s )
+    dim as boolean minus = false
+    if i < len( s ) andalso ( s[ i ] = asc( "-" ) orelse s[ i ] = asc( "+" ) ) then
+        minus = cbool( s[ i ] = asc( "-" ) )
+        i += 1
+    end if
+    '' Below zero, where there is room for one more.
+    const LOWEST = -9223372036854775807ll - 1
+    dim as int64 n = 0
+    for k as integer = i to SkipDigits( s, i ) - 1
+        dim as int64 digit = s[ k ] - asc( "0" )
+        if n < ( LOWEST + digit ) \ 10 then return iif( minus, LOWEST, 9223372036854775807ll )
+        n = n * 10 - digit
+    next
+    if minus then return n
+    if n = LOWEST then return 9223372036854775807ll
+    return -n
+end function
+
+function TextToFloat64( byref s as const string ) as float64
+    dim as integer a = SkipSpaces( s ), i = a
+    if i < len( s ) andalso ( s[ i ] = asc( "-" ) orelse s[ i ] = asc( "+" ) ) then i += 1
+    dim as integer e = SkipDigits( s, i ), digits = e - i
+    if e < len( s ) andalso s[ e ] = asc( "." ) then
+        i = e + 1
+        e = SkipDigits( s, i )
+        digits += e - i
+    end if
+    if digits = 0 then return 0
+    if e < len( s ) andalso ( s[ e ] = asc( "e" ) orelse s[ e ] = asc( "E" ) ) then
+        i = e + 1
+        if i < len( s ) andalso ( s[ i ] = asc( "-" ) orelse s[ i ] = asc( "+" ) ) then i += 1
+        if SkipDigits( s, i ) > i then e = SkipDigits( s, i )
+    end if
+    return val( mid( s, a + 1, e - a ) )
+end function
+
 const function Row.AsInt64( byval column as int32 ) as int64
     dim as const engine.Value ptr v = this.At( column )
     select case v->Kind
@@ -252,7 +308,7 @@ const function Row.AsInt64( byval column as int32 ) as int64
         return clngint( fix( v->Real ) )
     case engine.COLUMN_NULL    : return 0
     end select
-    return vallng( this.Raw( column ) )
+    return TextToInt64( this.Raw( column ) )
 end function
 
 const function Row.AsInt64( byref column as const ustring ) as int64
@@ -266,7 +322,7 @@ const function Row.AsFloat64( byval column as int32 ) as float64
     case engine.COLUMN_FLOAT64 : return v->Real
     case engine.COLUMN_NULL    : return 0
     end select
-    return val( this.Raw( column ) )
+    return TextToFloat64( this.Raw( column ) )
 end function
 
 const function Row.AsFloat64( byref column as const ustring ) as float64
@@ -324,6 +380,7 @@ end function
 type FieldFiller
     as const Row ptr source
     as ustring missing                          '' the first field without a column
+    as ustring tooSmall                         '' the first field that has no room for its value
     declare function Has( byref nm as const ustring, byref column as int32 ) as boolean
     declare sub Visit( byval nm as ustring, byref x as int32 )
     declare sub Visit( byval nm as ustring, byref x as int64 )
@@ -345,7 +402,13 @@ end function
 
 sub FieldFiller.Visit( byval nm as ustring, byref x as int32 )
     dim as int32 c
-    if this.Has( nm, c ) then x = this.source->AsInt64( c )
+    if this.Has( nm, c ) = false then exit sub
+    dim as int64 v = this.source->AsInt64( c )
+    if v >= -2147483648ll andalso v <= 2147483647ll then
+        x = v
+    elseif len( this.tooSmall ) = 0 then
+        this.tooSmall = nm
+    end if
 end sub
 
 sub FieldFiller.Visit( byval nm as ustring, byref x as int64 )
@@ -405,5 +468,6 @@ function Row.Into( of T )( byref x as T ) as BoolResult
     f.source = @this
     visitfields( x, f )
     if len( f.missing ) > 0 then return Refuse( SlFailure( SL_INVALID_COLUMN, "Invalid column name or number: the row has no column " & f.missing ) )
+    if len( f.tooSmall ) > 0 then return Refuse( SlFailure( SL_MISC_ERROR, "The value of " & f.tooSmall & " does not fit in an int32: make the field an int64" ) )
     return Done( )
 end function
