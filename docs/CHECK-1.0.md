@@ -1,6 +1,6 @@
 # Checks before version 1.0
 
-**Version 1.0 no longer waits for this list** (2026-12-28). It stays for whoever wants to do it.
+**Version 1.0 was released without the rest of this list** (2027-01-01). It stays for whoever wants to do it.
 
 What is left to test needs clean machines, and a person who follows the guide. Part 1 takes most of the time; do it
 once on Windows and once on Linux.

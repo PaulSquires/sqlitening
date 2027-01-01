@@ -4,8 +4,8 @@ SQLitening gives a program one small set of `sl*` calls that work the same on a 
 database and on a server shared by many users. This is a new implementation, written in
 [tiko](https://tiko-lang.net), of the original SQLitening for PowerBASIC by Fred Meier.
 
-**Status: 1.0 beta.** Everything planned for 1.0 is there, and its tests pass. What is missing is experience with
-databases and programs in real use: please try yours, **on a copy of the database**, and
+**Status: version 1.0.** Everything planned for it is there, and its tests pass. There is little experience yet with
+databases and programs of SQLitening 1.70 in real use: try yours **on a copy of the database** first, and please
 [report](https://github.com/PaulSquires/sqlitening/issues) what goes wrong.
 
 The `sl*` calls work on local databases and through the new server, on
@@ -38,7 +38,7 @@ PowerBASIC can use it [as they are](docs/MIGRATING.md).
 **For a program in tiko** (0.2.4 or later), add the package in the folder with the program's `tiko.toml`:
 
 ```
-tiko add paulsquires/sqlitening@1.0.0-beta.3
+tiko add --git https://github.com/PaulSquires/sqlitening --tag v1.0.0 --as sqlitening
 ```
 
 Build it with `-mt`, or put `#cmdline "-mt"` in its first line.

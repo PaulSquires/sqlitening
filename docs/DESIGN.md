@@ -3,7 +3,7 @@
 Status: **all phases built, 2026-12-28: the `sl*` calls work in local mode and through the new server,
 with encryption and accounts, Procs and exits, and as a Windows service. Unmodified programs can use it with
 the 1.70 DLLs. It also runs as a systemd service.
-New programs have a second, typed API with `await`. Version 1.0 does not wait for the tests that are left (section 9).**
+New programs have a second, typed API with `await`. Version 1.0 was released on 2027-01-01, without the tests that are left (section 9).**
 
 Section 2 records those decisions. The rest of the document follows them.
 
