@@ -148,8 +148,8 @@ function ServiceCommand( byref a as cli.Args ) as int32
             p.ReadFiles.Push( all.Server.ProcLibraries( i ).Path )
         next
         if len( all.Server.ExitLibrary ) > 0 then p.ReadFiles.Push( all.Server.ExitLibrary )
-        p.WriteFolders.Push( all.Server.DataFolder )
-        if len( all.LogFile ) > 0 then p.WriteFolders.Push( fs.PathParent( all.LogFile ) )
+        r = service.SetFolders( p, all.Server.DataFolder, all.LogFile )
+        if r.IsOk( ) = false then return admin.Complain( r.Failure( ).Text( ) )
 #ifndef TIKO_OS_WINDOWS
         if o.GetBool( "print" ) then
             print service.UnitText( p );

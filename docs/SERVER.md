@@ -91,6 +91,9 @@ sqlitening service start
 
 - On Windows this makes a service named `SQLitening`. It runs under an account of its own that may read
   the server's files and write only to the data and log folders.
+- The service gets the whole data folder and the whole folder of the log, so both must be the server's own.
+  `service install` refuses folders of the system, and a log folder that has other files in it. For a log in
+  `/var/log` use `/var/log/sqlitening/sqlitening.log`.
 - On Linux it makes a user `sqlitening` and a systemd unit. `service install --print` shows the unit
   without installing anything.
 - If you make a certificate or the first user later, run `service install` again. It gives the service the

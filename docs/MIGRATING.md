@@ -63,6 +63,7 @@ port out. Over a network it needs a login: add `slSetCredentials` before `slConn
 | Decrypting with the wrong key, uncompressing what is not compressed | Give -17 and -19. 1.70 gave rubbish and success |
 | Fractional numbers as text | Show up to 17 digits: a third is `0.33333333333333332` |
 | `slGetError` after a success | Is always `0 = No error` |
+| `slBuildInsertOrUpdate` with a value like `'a' \|\| 'b'` | Is a text, and put in quotes. 1.70 used it as SQL. End it with `slVT` for that |
 | `ATTACH` in SQL, at a server | Gives -15. Use `slAttach` |
 | `pragma busy_timeout = N` in SQL, at a server | Gives 23. Use the ModChar `T` of `slOpen` |
 | `slGetFile` on an open database | Is refused. Use `slCopyDatabase` |

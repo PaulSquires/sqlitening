@@ -69,10 +69,24 @@ public function slBuildBindDat( byref dat as const string, byref mods as const s
     return codec.BindDat( v, cast( codec.BindKind, asc( kind ) ) )
 end function
 
+'' Is it one whole text literal? Every ' inside must be doubled, or the rest would be SQL of its own.
+function IsQuoted( byref v as const string ) as boolean
+    if len( v ) < 2 orelse left( v, 1 ) <> "'" orelse right( v, 1 ) <> "'" then return false
+    dim as integer i = 1
+    do while i < len( v ) - 1
+        if v[ i ] = asc( "'" ) then
+            i += 1
+            if i = len( v ) - 1 orelse v[ i ] <> asc( "'" ) then return false
+        end if
+        i += 1
+    loop
+    return true
+end function
+
 '' Is it to go into SQL as it is: a number, ?, null, or quoted already?
 function IsPlain( byref v as const string ) as boolean
     if v = "?" orelse ucase( v ) = "NULL" then return true
-    if left( v, 1 ) = "'" andalso right( v, 1 ) = "'" then return true
+    if IsQuoted( v ) then return true
     if OnlyOf( v, "+-.0123456789" ) = false orelse OnlyOf( v, "+-." ) then return false
     if CountOf( v, "." ) > 1 orelse CountOf( v, "+-" ) > 1 then return false
     return cbool( CountOf( v, "+-" ) = 0 orelse instr( "+-", left( v, 1 ) ) > 0 )

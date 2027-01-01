@@ -74,7 +74,7 @@ If a server has a password for a file, it follows the name: `slOpen( "orders.db3
 | `slExe( statements, [mods] )` | Runs one or more statements. `C`: -12 when no row changed. `R`: releases named locks afterwards |
 | `slExeBind( statement, bindDats, [mods] )` | Runs one with values for its `?`. `Vn`: once for every n values |
 | `slBuildBindDat( data, [mods] )` | One such value. `B` blob (as without ModChars), `T` text, `i` 32-bit and `I` 64-bit integer, `D` floating point, `Z` null. With `B` or `T` also `C`, `N` and `A` as in `slConvertDat` |
-| `slBuildInsertOrUpdate( table, values, [columns], [where] )` | The SQL for an insert, or with `where` for an update (`"*"` is every row). Values are separated by `slNUL`. One that ends with `slVT` is used as it is, without quotes |
+| `slBuildInsertOrUpdate( table, values, [columns], [where] )` | The SQL for an insert, or with `where` for an update (`"*"` is every row). Values are separated by `slNUL`. Numbers, `?`, `Null` and a whole `'text'` with its inner quotes doubled go in as they are, other values in quotes; so `00123` is the number 123. One that ends with `slVT` is used as it is, whatever it is. For what people type use `slExeBind` |
 | `slGetChangeCount( [mods] )` | Rows changed by the last statement. `T`: since the database was opened |
 | `slGetInsertID( )` | The row number of the last insert |
 

@@ -2,6 +2,7 @@
 #import "std/outcome"
 #import "std/containers"
 #import "std/fs"
+#import "std/os"
 #import "std/process"
 #import "sqlitening/slerror"
 using containers
@@ -59,5 +60,91 @@ function MakeFolders( byref p as Plan ) as BoolResult
         dim as fs.FsResultBool r = fs.CreateDirAll( p.WriteFolders[ i ] )
         if r.IsOk( ) = false then return Refuse( p.WriteFolders[ i ] & ": " & r.Failure( ).Message( ) )
     next
+    return Done( )
+end function
+
+'' The folder without links, and ending with a separator.
+function Real( byref folder as const ustring ) as ustring
+    dim as ustring same = folder
+    dim as ustring r = fs.CanonicalPath( folder, true ).ValueOr( same )
+    if right( r, 1 ) <> fs.PathSeparator( ) then r &= fs.PathSeparator( )
+#ifdef TIKO_OS_WINDOWS
+    r = lcase( r )
+#endif
+    return r
+end function
+
+'' Is folder 'inner' the folder 'outer', or below it?
+function IsWithin( byref inner as const ustring, byref outer as const ustring ) as boolean
+    dim as ustring o = Real( outer )
+    return cbool( left( Real( inner ), len( o ) ) = o )
+end function
+
+'' Is it a folder of the system, or one that has such folders in it?
+function IsOfSystem( byref folder as const ustring ) as boolean
+    dim as ustring same = folder
+    dim as ustring full = fs.CanonicalPath( folder, true ).ValueOr( same )
+    dim as ustring above = fs.PathParent( full )
+    if len( above ) = 0 orelse above = full then return true            '' a whole disk
+    dim as Array( of ustring ) known
+#ifdef TIKO_OS_WINDOWS
+    dim as ustring names( 0 to 5 ) = { "SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData", "PUBLIC", "USERPROFILE" }
+    for i as int32 = 0 to 5
+        dim as ustring v = os.GetEnv( names( i ) ).ValueOr( "" )
+        if len( v ) > 0 then known.Push( v )
+    next
+    if known.Count( ) > 0 andalso IsWithin( full, known[ 0 ] ) then return true
+#else
+    dim as ustring names( 0 to 15 ) = { "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/opt", "/proc", "/root", "/run", "/sys", "/tmp", "/usr/local", "/var/lib", "/var/log", "/var/tmp" }
+    for i as int32 = 0 to 15
+        known.Push( names( i ) )
+    next
+#endif
+    for i as int32 = 0 to known.Count( ) - 1
+        if IsWithin( known[ i ], full ) then return true
+    next
+    return false
+end function
+
+'' Does nm belong to the log file 'logName'? app.log has the older ones app.1.log, app.2.log and so on.
+function IsOfLog( byref nm as const ustring, byref logName as const ustring ) as boolean
+    if nm = logName then return true
+    dim as integer dot = instrrev( logName, "." )
+    dim as ustring before = logName, after
+    if dot > 1 then before = left( logName, dot - 1 ) : after = mid( logName, dot )
+    before &= "."
+    dim as integer n = len( nm ) - len( before ) - len( after )
+    if n < 1 orelse left( nm, len( before ) ) <> before orelse right( nm, len( after ) ) <> after then return false
+    for i as integer = 1 to n
+        if instr( "0123456789", mid( nm, len( before ) + i, 1 ) ) = 0 then return false
+    next
+    return true
+end function
+
+'' Puts the folders in the plan that the service may write to, with all that is in them. So they must
+'' not be anybody else's. The server makes and renames files beside its log: it needs that whole folder.
+public function SetFolders( byref p as Plan, byref dataFolder as const ustring, byref logFile as const ustring ) as BoolResult
+    if IsOfSystem( dataFolder ) then return Refuse( "The data folder " & dataFolder & " is not only the server's: the service would get all of it. Use a folder below it." )
+    if IsWithin( fs.PathParent( p.Program ), dataFolder ) then
+        return Refuse( "The program is in the data folder " & dataFolder & ", where the service could change it. Move one of them." )
+    end if
+    dim as ustring logs = fs.PathParent( logFile )
+    dim as boolean apart = cbool( len( logFile ) > 0 andalso IsWithin( logs, dataFolder ) = false )
+    if apart then
+        dim as boolean shared_ = IsOfSystem( logs )
+        if shared_ = false andalso fs.Exists( logs ) then
+            dim as Array( of fs.DirEntry ) found
+            if fs.ListDir( logs, found ).IsOk( ) = false then return Refuse( "Can not read the log folder " & logs )
+            for i as int32 = 0 to found.Count( ) - 1
+                if found[ i ].IsFile( ) = false orelse IsOfLog( found[ i ].Name( ), fs.PathFileName( logFile ) ) = false then shared_ = true
+            next
+        end if
+        if shared_ then
+            return Refuse( "The log folder " & logs & " has other files in it, or is the system's, and the service would get all of it. " _
+                & "In the settings give the log a folder of its own, like " & fs.PathJoin( fs.PathJoin( logs, "sqlitening" ), fs.PathFileName( logFile ) ) )
+        end if
+    end if
+    p.WriteFolders.Push( dataFolder )
+    if apart then p.WriteFolders.Push( logs )
     return Done( )
 end function

@@ -374,7 +374,7 @@ public function ToText( byref all as const Loaded ) as ustring
     t &= "loginAlways = " & TrueFalse( all.Server.LoginAlways ) & "           # programs on this computer need a login too" & n
     t &= "insecure = " & TrueFalse( all.Server.Insecure ) & "              # true: the network needs no encryption, and no login if there are no users" & n & n
     t &= "[log]" & n
-    t &= "file = " & Quoted( all.LogFile ) & n
+    t &= "file = " & Quoted( all.LogFile ) & "      # in a folder of its own: a service may write to all of it" & n
     t &= "maxKB = " & all.LogMaxKB & "                  # then a new file begins" & n
     t &= "keep = " & all.LogKeep & "                      # older ones" & n
     t &= "connections = " & TrueFalse( all.Server.LogConnections ) & n

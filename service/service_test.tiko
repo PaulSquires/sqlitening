@@ -1,0 +1,65 @@
+#module "service"
+#import "std/fs"
+#import "std/os"
+#import "std/testing"
+
+'' How many folders the service would get, or -1 when they are refused. Nothing is installed.
+private function Given( byref root as const ustring, byref dataFolder as const ustring, byref logFile as const ustring ) as int32
+    dim as Plan p
+    p.Program = fs.PathJoin( root, "program/sqlitening" )
+    dim as BoolResult r = SetFolders( p, dataFolder, logFile )
+    if r.IsOk( ) then return p.WriteFolders.Count( )
+    testing.ExpectEq( p.WriteFolders.Count( ), 0 )
+    return -1
+end function
+
+test "a service gets the data folder and a log folder of its own, and no other"
+    dim as ustring f = fs.CanonicalPath( fs.CreateTempDir( "slservice" ).ValueOr( "." ) ).ValueOr( "." )
+    dim as ustring data_ = fs.PathJoin( f, "data" ), logs = fs.PathJoin( f, "logs" )
+    dim as ustring log_ = fs.PathJoin( logs, "sqlitening.log" )
+    testing.ExpectEq( Given( f, data_, log_ ), 2 )                              '' they will be made
+    testing.ExpectEq( Given( f, data_, "" ), 1 )
+    testing.Require( fs.CreateDirAll( logs ).IsOk( ) )
+    testing.ExpectEq( Given( f, data_, log_ ), 2 )
+    '' Installed again, after some time
+    testing.Require( fs.WriteAllText( log_, "x" ).IsOk( ) )
+    testing.Require( fs.WriteAllText( fs.PathJoin( logs, "sqlitening.1.log" ), "x" ).IsOk( ) )
+    testing.Require( fs.WriteAllText( fs.PathJoin( logs, "sqlitening.12.log" ), "x" ).IsOk( ) )
+    testing.ExpectEq( Given( f, data_, log_ ), 2 )
+    '' Somebody else's
+    dim as ustring others( 0 to 4 ) = { "syslog", "sqlitening.toml", "sqlitening.x.log", "sqlitening..log", "sqlitening.log.old" }
+    for i as int32 = 0 to 4
+        dim as ustring other = fs.PathJoin( logs, others( i ) )
+        testing.Require( fs.WriteAllText( other, "x" ).IsOk( ) )
+        testing.ExpectEq( Given( f, data_, log_ ), -1 )
+        testing.Require( fs.RemoveFile( other ).IsOk( ) )
+    next
+    testing.Require( fs.CreateDirAll( fs.PathJoin( logs, "sqlitening.2.log" ) ).IsOk( ) )
+    testing.ExpectEq( Given( f, data_, log_ ), -1 )
+    '' The data folder is the service's anyway.
+    testing.Require( fs.CreateDirAll( data_ ).IsOk( ) )
+    testing.Require( fs.WriteAllText( fs.PathJoin( data_, "a.db3" ), "x" ).IsOk( ) )
+    testing.ExpectEq( Given( f, data_, fs.PathJoin( data_, "sqlitening.log" ) ), 1 )
+    '' It must not be able to change its program.
+    testing.ExpectEq( Given( f, f, "" ), -1 )
+    testing.ExpectEq( Given( f, fs.PathJoin( f, "program" ), "" ), -1 )
+    discard fs.RemoveDirAll( f )
+end test
+
+test "a service never gets a folder of the system"
+    dim as ustring f = fs.CurrentDir( ).ValueOr( "." )
+#ifdef TIKO_OS_WINDOWS
+    dim as ustring windows_ = os.GetEnv( "SystemRoot" ).ValueOr( "C:\Windows" )
+    dim as ustring bad( 0 to 4 ) = { left( windows_, 3 ), windows_, windows_ & "\System32", _
+        os.GetEnv( "ProgramFiles" ).ValueOr( "" ), os.GetEnv( "ProgramData" ).ValueOr( "" ) }
+#else
+    dim as ustring bad( 0 to 4 ) = { "/", "/var", "/var/log", "/etc", "/usr/../var/lib/" }
+#endif
+    for i as int32 = 0 to 4
+        testing.ExpectEq( Given( f, bad( i ), "" ), -1 )
+        testing.ExpectEq( Given( f, fs.PathJoin( f, "no-data" ), fs.PathJoin( bad( i ), "sqlitening.log" ) ), -1 )
+    next
+#ifndef TIKO_OS_WINDOWS
+    testing.ExpectEq( Given( f, "/var/lib/sqlitening-none", "/var/log/sqlitening-none/sqlitening.log" ), 2 )
+#endif
+end test

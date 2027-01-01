@@ -135,6 +135,29 @@ test "slNUL keeps its zero byte wherever it is used"
     testing.ExpectEq( slBuildInsertOrUpdate( "T", "1" & slNUL & "it's" ), "Insert into T Values(1,'it''s')" )
 end test
 
+private function Built( byref v as const string ) as string
+    return slBuildInsertOrUpdate( "T", v )
+end function
+
+test "slBuildInsertOrUpdate leaves only a whole literal as it is"
+    testing.ExpectEq( Built( "'it''s'" ), "Insert into T Values('it''s')" )
+    testing.ExpectEq( Built( "''" ), "Insert into T Values('')" )
+    testing.ExpectEq( Built( "''''" ), "Insert into T Values('''')" )
+    testing.ExpectEq( Built( "'" ), "Insert into T Values('''')" )
+    testing.ExpectEq( Built( "'''" ), "Insert into T Values('''''''')" )
+    testing.ExpectEq( Built( "'Tis the Joneses'" ), "Insert into T Values('Tis the Joneses')" )             '' it is one
+    testing.ExpectEq( Built( "'a' || 'b'" ), "Insert into T Values('''a'' || ''b''')" )
+    testing.ExpectEq( Built( "'a' || 'b'" & slVT ), "Insert into T Values('a' || 'b')" )
+    '' Two statements, if it went in as it is.
+    dim as string evil = "'a'); delete from T; --'"
+    slOpen( )
+    testing.ExpectEq( slExe( "create table T( t ); insert into T values( 'kept' )" ), 0 )
+    testing.ExpectEq( slExe( Built( evil ) ), 0 )
+    testing.ExpectEq( slExe( slBuildInsertOrUpdate( "T", evil, "t", "t = 'kept'" ) ), 0 )
+    testing.ExpectEq( slSelStr( "select count(*) from T where t = '''a''); delete from T; --'''" ), "2" )
+    slClose( )
+end test
+
 test "a large result comes back whole"
     dim as string a( )
     slOpen( )
