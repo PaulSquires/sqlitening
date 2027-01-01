@@ -38,7 +38,7 @@ PowerBASIC can use it [as they are](docs/MIGRATING.md).
 **For a program in tiko** (0.2.4 or later), add the package in the folder with the program's `tiko.toml`:
 
 ```
-tiko add paulsquires/sqlitening@1.0.0-beta.2
+tiko add paulsquires/sqlitening@1.0.0-beta.3
 ```
 
 Build it with `-mt`, or put `#cmdline "-mt"` in its first line.
