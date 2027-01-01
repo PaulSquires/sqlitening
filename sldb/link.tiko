@@ -159,6 +159,7 @@ end function
 '' The body of the answer is then in k->answer. extraMs: how much longer than usual it may take.
 async function LinkRequest( byval k as Link ptr, byval kind as wire.MessageKind, byval body as string, byval extraMs as int64 = 0 ) as BoolResult
     if k->isOpen = false then return Refuse( SlFailure( SL_SEND_OR_RECEIVE_ERROR ) )
+    if len( body ) > wire.MOST_BODY then return Refuse( SlFailure( SL_INVALID_STRING_OR_REQUEST, wire.TOO_LARGE ) )
     k->lastId += 1
     k->cancelAsked = false
     dim as string message = wire.Frame( kind, k->lastId, body, k->compress )

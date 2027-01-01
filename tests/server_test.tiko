@@ -476,6 +476,66 @@ test "too many connections, a wrong port, and one that is ended by another"
     StopServer( )
 end test
 
+test "idleMinutes 0 is no limit, like -1"
+    settings.IdleMinutes = 0
+    StartServer( )
+    testing.RequireEq( Connect( ), 0 )
+    sleep 2200, 1                                   '' the server looks once a second
+    testing.ExpectEq( slOpen( ":memory:" ), 0 )
+    slClose( )
+    StopServer( )
+end test
+
+test "what is too large for one message is refused, and the connection goes on"
+    redim settings.Files( 0 to 0 )
+    settings.Files( 0 ).Name = "put.bin" : settings.Files( 0 ).Passwords = "*"
+    StartServer( )
+    dim as string number, d
+    testing.RequireEq( slConnect( "", port, "", number ), 0 )
+    testing.ExpectEq( slOpen( ":memory:" ), 0 )
+    testing.ExpectEq( slExe( "create temp table Mine( n )" ), 0 )
+    scope
+        dim as fs.File f
+        testing.Require( f.Open( folder & "/data/big.bin", fs.OpenOptionsWrite( ) ).IsOk( ) )
+        testing.Require( f.SetSize( 300000000 ).IsOk( ) )
+    end scope
+    testing.ExpectEq( slGetFile( "big.bin", d ), -19 )
+    testing.ExpectEq( slGetFile( "big.bin" & slBS & slBS & "299999991,100", d ), 0 )
+    testing.ExpectEq( len( d ), 10 )
+    d = string( 269000000, "x" )
+    testing.ExpectEq( slPutFile( "put.bin", d, "C" ), -19 )
+    d = ""
+    testing.ExpectFalse( fs.Exists( folder & "/data/put.bin" ) )
+    testing.ExpectEq( slSel( "select zeroblob( 269000000 )" ), -19 )
+    testing.ExpectEq( slSel( "select zeroblob( 40000 ) union all select zeroblob( 269000000 )" ), 0 )
+    testing.ExpectEq( slGetRow( ), -1 )
+    testing.ExpectEq( slGetRow( ), 0 )
+    testing.ExpectEq( slGetErrorNumber( ), -19 )
+    testing.ExpectEq( slSelStr( "select count(*) from Mine" ), "0" )        '' the same connection
+    testing.Expect( cbool( instr( slGetStatus( 2 ), slVT ) = 0 ) )
+    slClose( )
+    StopServer( )
+end test
+
+test "a connected thread is told when it asks for another server"
+    StartServer( )
+    dim as string number, again
+    testing.RequireEq( slConnect( "localhost", port, "", number ), 0 )
+    testing.ExpectEq( slOpen( ":memory:" ), 0 )
+    testing.ExpectEq( slExe( "create table Mine( n )" ), 0 )
+    testing.ExpectEq( slConnect( "localhost", 1 ), -16 )
+    testing.Expect( cbool( instr( slGetError( ), "slDisconnect" ) > 0 ) )
+    testing.ExpectEq( slConnect( "another.example", port ), -16 )
+    testing.ExpectEq( slSelStr( "select count(*) from Mine" ), "0" )        '' all is as it was
+    testing.ExpectEq( slConnect( " LocalHost", port, "", again ), 0 )       '' the same one
+    testing.ExpectEq( again, number )
+    testing.ExpectEq( slConnect( "127.0.0.1", port ), 0 )
+    slDisconnect( )
+    testing.ExpectEq( slConnect( "localhost", 1 ), -16 )
+    testing.ExpectFalse( cbool( instr( slGetError( ), "slDisconnect" ) > 0 ) )
+    StopServer( )
+end test
+
 '' -------------------------------------------------------------- what is not a client
 
 function RawConnect( byref s as net.TcpStream ) as boolean

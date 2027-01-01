@@ -113,6 +113,10 @@ test "an encrypted connection carries everything"
         sum += vallng( slF( 1 ) )
     loop
     testing.ExpectEq( sum, 1250025000ll )
+    testing.ExpectEq( slConnect( "localhost", port, "S" ), 0 )                  '' the same login: still connected
+    slSetCredentials( "rita", "rita's", certFile )
+    testing.ExpectEq( slConnect( "localhost", port, "S" ), -16 )
+    testing.Expect( cbool( instr( slGetError( ), "another login" ) > 0 ) )
     testing.Expect( Logged( "(TLSv1." ) )
     StopServer( )
 end test

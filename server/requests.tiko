@@ -220,6 +220,7 @@ function DoSelect( byval c as Conn ptr, byref q as wire.Unpacker, byref a as wir
     else
         rows = ReadFirst( s, firstSize, a, isEmpty )
         if rows.IsOk( ) then bytes = s->writer.Bytes( )
+        if IsTooLarge( c, bytes ) then rows = Refuse( SlFailure( SL_INVALID_STRING_OR_REQUEST, wire.TOO_LARGE ) )
         '' SQLite gives the rows of a change before it commits. So it is done to its end first, and
         '' when that fails the client gets no row: nothing was changed.
         if rows.IsOk( ) andalso changes then
@@ -252,6 +253,11 @@ function DoSelect( byval c as Conn ptr, byref q as wire.Unpacker, byref a as wir
     return Done( )
 end function
 
+'' Would these rows end the connection? One row can be that large. The protocol of 1.70 has no such limit here.
+function IsTooLarge( byval c as Conn ptr, byref bytes as const string ) as boolean
+    return cbool( c->isLegacy = false andalso len( bytes ) > wire.MOST_TEXT )
+end function
+
 '' The first chunk, with the start of the answer: is there a set, and its names. The names are
 '' certain only once a row has been read, and are gone when the statement is closed.
 function ReadFirst( byval s as RowSet ptr, byval size as integer, byref a as wire.Packer, byval isEmpty as boolean ) as BoolResult
@@ -277,6 +283,7 @@ function DoFetch( byval c as Conn ptr, byref q as wire.Unpacker, byref a as wire
     dim as string bytes
     dim as boolean more
     dim as BoolResult r = TakeChunk( c, s, bytes, more )
+    if IsTooLarge( c, bytes ) then r = Refuse( SlFailure( SL_INVALID_STRING_OR_REQUEST, wire.TOO_LARGE ) )
     if r.IsOk( ) then
         a.Number( iif( more, 1, 0 ) )
         a.Text( bytes )
@@ -407,7 +414,7 @@ function DoGetFile( byval c as Conn ptr, byref q as wire.Unpacker, byref a as wi
     if p.IsOk( ) = false then return Refuse( p.Failure( ) )
     dim as BoolResult may = AskAccess( c, procs.ACCESS_GET_FILE, Part( whole, chr( 8 ), 1 ), Part( whole, chr( 8 ), 2 ), true )
     if may.IsOk( ) = false then return may
-    dim as engine.StringResult r = engine.GetNamed( p.Value( ), asked )
+    dim as engine.StringResult r = engine.GetNamed( p.Value( ), asked, iif( c->isLegacy, -1ll, wire.MOST_TEXT ) )
     if r.IsOk( ) = false then return Refuse( r.Failure( ) )
     a.Text( r.Value( ) )
     return Done( )

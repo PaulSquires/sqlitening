@@ -104,6 +104,7 @@ type ThreadState
     as string lastText
     as boolean remote                       '' slOpen and the file calls go to the server
     as client.Link ptr link                 '' the connection, or nullptr
+    as string linkTo, linkUser, linkPassword    '' where it goes, and the login
     as codec.Cipher cipher
     as uinteger lentDb                      '' in a library: the handle its Proc or exit was given
 end type

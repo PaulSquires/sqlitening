@@ -41,7 +41,7 @@ ModChars change that, in one call or with `slSetProcessMods` for all:
 | Call | |
 | --- | --- |
 | `slSetCredentials( user, password, [certificateFile] )` | The login for every later `slConnect`, in all threads. The file is needed when the server made its own certificate |
-| `slConnect( [server], [port], [mods], [outData] )` | Connects this thread. `""` is this computer, port 0 is 51235. `outData` gets the connection's number |
+| `slConnect( [server], [port], [mods], [outData] )` | Connects this thread. `""` is this computer, port 0 is 51235. `outData` gets the connection's number. Again to the same server it does nothing. To another server, or with another login, it gives -16 and nothing changes: call `slDisconnect` first |
 | `slDisconnect( )` | Ends it, and closes what is open |
 
 Without `slConnect` everything is local. ModChars of `slConnect`:
@@ -149,6 +149,9 @@ The file name in `slGetFile` and `slPutFile` may say more:
 | `name & slBS & password` | |
 | `name & slBS & password & slBS & "156,487"` | Read 487 bytes from position 156 (the first is 1). For writing only the position; -1 adds to the end. Without a password two `slBS` are needed |
 | `name & slVT & section & slBS & entry` | One value in an INI file. Without an entry: the names of all in the section; without a section too: the names of the sections. Writing an empty value removes the entry, and without an entry the section |
+
+One message has room for 256 MB. A file, a row or a request that is larger gives -19, and the connection goes on. Read and write
+larger files in parts, with a position.
 
 In local mode the file calls work on local files, named locks do nothing, and `slKill` gives -16.
 

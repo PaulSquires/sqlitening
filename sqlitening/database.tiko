@@ -24,6 +24,13 @@ public sub slSetCredentials( byref user as const string, byref password as const
     mutexunlock( loginLock )
 end sub
 
+'' The server and its port, the same for every way to name this computer.
+function Target( byref server as const string, byval port as int32 ) as string
+    dim as string host = lcase( trim( server ) )
+    if len( host ) = 0 orelse host = "127.0.0.1" then host = "localhost"
+    return host & ":" & iif( port = 0, wire.DEFAULT_PORT, port )
+end function
+
 '' Connects this thread to a server; slOpen and the file calls then go there. "" is this computer,
 '' port 0 the default one. A server name of slNUL means local mode, as does never calling slConnect.
 '' ModChars: Tn milliseconds to wait for the server, u and c do not send the user's and the
@@ -32,19 +39,36 @@ end sub
 public function slConnect overload ( byref server as const string, byval port as int32, byref mods as const string, byref outData as string ) as int32
     dim byref as ThreadState s = Mine( )
     ClearError( s )
-    s.cur = nullptr
-    if server = slNUL then return 0
-    if s.link <> nullptr andalso IsAlive( s ) then
-        s.remote = true
+    if server = slNUL then
+        s.cur = nullptr
         return 0
     end if
-    DropLink( s )
     dim as client.Options o
     mutexlock( loginLock )
     o.User = loginUser
     o.Password = loginPassword
     o.CertificateFile = loginCertificate
     mutexunlock( loginLock )
+    dim as string there = Target( server, port )
+    if s.link <> nullptr andalso IsAlive( s ) then
+        '' What is open there, a transaction too, must not go without a word; nor may the program go on
+        '' with one server when it means another.
+        dim as string why
+        if there <> s.linkTo then
+            why = "this thread is connected to " & s.linkTo
+        elseif lcase( o.User ) <> lcase( s.linkUser ) orelse o.Password <> s.linkPassword then
+            why = "this thread is connected with another login"
+        end if
+        if len( why ) > 0 then
+            return Handle( s, SlFailure( SL_CAN_NOT_CONNECT, "Can not connect -- " & why & ". Call slDisconnect first." ), "Connect -- Server=" & there, mods )
+        end if
+        s.cur = nullptr
+        s.remote = true
+        outData = str( s.link->Number( ) )
+        return 0
+    end if
+    s.cur = nullptr
+    DropLink( s )
     o.Server = server
     o.Port = port
     o.WaitMs = ModNumber( mods, "T", client.DEFAULT_WAIT_MS )
@@ -59,6 +83,9 @@ public function slConnect overload ( byref server as const string, byval port as
         return Handle( s, r.Failure( ), "Connect -- Server=" & iif( len( server ) > 0, server, "LocalHost" ) & " Port=" & port, mods )
     end if
     s.link = c
+    s.linkTo = there
+    s.linkUser = o.User
+    s.linkPassword = o.Password
     s.remote = true
     outData = str( c->Number( ) )
     return 0

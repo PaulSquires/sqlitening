@@ -73,7 +73,7 @@ public type Settings
     as boolean LoginAlways                      '' also for programs on this computer
     as boolean CreateDatabases                  '' may clients make new ones
     as int32 MaxConnections                     '' 0: no limit
-    as int32 IdleMinutes = 30                   '' -1: no limit
+    as int32 IdleMinutes = 30                   '' 0 or less: no limit
     as int32 ChunkKB = 500                      '' rows sent at a time, in units of 1000 bytes
     as int32 ReadAheadMB = 64                   '' rows kept in memory for one connection; more go to a file
     as int32 Loops                              '' 0: chosen by the number of processors

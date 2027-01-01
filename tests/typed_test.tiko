@@ -612,8 +612,17 @@ test "the typed API on files"
     testing.Expect( fs.Exists( folder ) = false )
 end test
 
+private async sub CheckTooLarge( byval o as sldb.Options )
+    dim as sldb.Database db = await OpenOne( o, "large.db3" )
+    testing.ExpectEq( WhyExec( await db.Exec( "create temp table Mine( n )" ) ), 0 )
+    testing.ExpectEq( WhyExec( await db.Exec( "select ?", sldb.Params( ).Add( string( 269000000, "x" ) ) ) ), slerror.SL_INVALID_STRING_OR_REQUEST )
+    testing.ExpectEq( WhyOne( await db.QueryOne( "select zeroblob( 269000000 )" ) ), slerror.SL_INVALID_STRING_OR_REQUEST )
+    testing.ExpectEq( await One( db, "select count(*) from Mine" ), 0 )         '' the same connection
+end sub
+
 test "the typed API at a server"
     StartServer( false )
+    async.RunSub( CheckTooLarge( ServerOptions( false ) ) )
     CheckAll( ServerOptions( false ) )
     StopServer( )
 end test

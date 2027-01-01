@@ -17,6 +17,10 @@ public const PROTOCOL_VERSION = 2
 public const LOWEST_VERSION = 1
 public const DEFAULT_PORT = 51235
 public const HEADER_SIZE = 16
+'' Of a body, compressed or not. A receiver ends the connection when one is larger, so who sends looks first.
+public const MOST_BODY = 268435456
+public const MOST_TEXT = MOST_BODY - 1000000    '' of one file or block of rows, with room for what comes with it
+public const TOO_LARGE = "This is more than the 256 MB that fit in one message. Files can be read and written in parts."
 public const MAGIC = "SQLitening"
 
 public const FLAG_COMPRESSED = 1                '' the body is as codec.Compress makes it
@@ -196,7 +200,7 @@ public type Splitter
     declare const function Waiting( ) as integer
     declare const function Peek( byval n as integer ) as string
     declare function Take( byval n as integer ) as string
-    as integer MaxSize = 268435456                      '' of a body, compressed or not
+    as integer MaxSize = MOST_BODY                      '' of a body, compressed or not
 private:
     as string m_buf                                     '' larger than what is in it
     as integer m_at, m_end                              '' the bytes not yet taken

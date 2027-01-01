@@ -476,7 +476,7 @@ port = 51235
 data = "data"
 createDatabases = false
 maxConnections = 0          # 0 = no limit
-idleMinutes = 30
+idleMinutes = 30                # 0 or -1: no limit
 chunkKB = 500
 loginAlways = false         # ask for a login on this computer too
 insecure = false            # allow the network without encryption

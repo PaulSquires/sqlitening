@@ -222,6 +222,7 @@ end sub
 
 function Link.Request( byval kind as wire.MessageKind, byref p as const wire.Packer, byref answer as wire.Unpacker, byval extraMs as int64 ) as BoolResult
     if this.m_open = false then return Refuse( SlFailure( SL_SEND_OR_RECEIVE_ERROR ) )
+    if len( p.Bytes( ) ) > wire.MOST_BODY then return Refuse( SlFailure( SL_INVALID_STRING_OR_REQUEST, wire.TOO_LARGE ) )
     this.m_id += 1
     if this.m_waitMs > 0 then
         dim as int64 ms = this.m_waitMs + extraMs

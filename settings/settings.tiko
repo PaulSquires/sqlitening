@@ -369,7 +369,7 @@ public function ToText( byref all as const Loaded ) as ustring
     t &= "data = " & Quoted( all.Server.DataFolder ) & "                 # folder with the databases; clients see nothing else" & n
     t &= "createDatabases = " & TrueFalse( all.Server.CreateDatabases ) & "       # may clients make new ones" & n
     t &= "maxConnections = " & all.Server.MaxConnections & "            # 0: no limit" & n
-    t &= "idleMinutes = " & all.Server.IdleMinutes & "              # -1: no limit" & n
+    t &= "idleMinutes = " & all.Server.IdleMinutes & "              # 0 or -1: no limit" & n
     t &= "chunkKB = " & all.Server.ChunkKB & "                 # rows are sent in pieces of this size" & n
     t &= "loginAlways = " & TrueFalse( all.Server.LoginAlways ) & "           # programs on this computer need a login too" & n
     t &= "insecure = " & TrueFalse( all.Server.Insecure ) & "              # true: the network needs no encryption, and no login if there are no users" & n & n

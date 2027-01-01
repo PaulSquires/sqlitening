@@ -158,7 +158,7 @@ sub Sweep( byval c as Conn ptr )
             if quiet > WRITE_SECONDS then ConnDrop( c )
         elseif c->allowed = false then
             if c->isWorking = false andalso timer - c->startTime > HELLO_SECONDS then ConnDrop( c )
-        elseif c->isWorking = false andalso config.IdleMinutes >= 0 andalso quiet > config.IdleMinutes * 60.0 then
+        elseif c->isWorking = false andalso config.IdleMinutes > 0 andalso quiet > config.IdleMinutes * 60.0 then
             LogLine( "Connection " & c->number & " was idle for too long" )
             ConnDrop( c )
         elseif c->isLegacy andalso c->isWorking = false andalso quiet > OLD_SILENT_SECONDS andalso timer - c->heardTime > OLD_SILENT_SECONDS then
@@ -370,6 +370,10 @@ function RequestJob( byval c as Conn ptr ) as BoolResult
     c->waitHelps = false
     dim as BoolResult r = DoRequest( c )
     SetRunning( c, nullptr )
+    if r.IsOk( ) andalso len( c->answer ) > wire.MOST_BODY then
+        c->answer = ""
+        r = Refuse( SlFailure( SL_INVALID_STRING_OR_REQUEST, wire.TOO_LARGE ) )
+    end if
     if r.IsOk( ) then
         '' Here and not on the loop, because compressing takes time.
         c->answer = wire.Frame( wire.MSG_DONE, c->request.id, c->answer, c->mayCompress )
@@ -467,7 +471,7 @@ end function
 
 sub Allow( byval c as Conn ptr )
     c->allowed = true
-    c->splitter.MaxSize = 268435456
+    c->splitter.MaxSize = wire.MOST_BODY
 end sub
 
 '' False: the connection ends. A guess costs a connection each, and time after the first few.

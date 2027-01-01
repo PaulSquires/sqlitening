@@ -21,8 +21,9 @@ function HasPendingWal( byref path as const string, byref f as fs.File ) as bool
     return cbool( wal.Size( ).ValueOr( 1 ) > 0 )
 end function
 
+'' most: fail, before reading, when it would be more bytes than this; -1 for no limit.
 '' size = -1 reads to the end. Past the end there is nothing, which is not a failure.
-public function GetFile( byref path as const string, byval position as int64 = 1, byval size as int64 = -1 ) as StringResult
+public function GetFile( byref path as const string, byval position as int64 = 1, byval size as int64 = -1, byval most as int64 = -1 ) as StringResult
     if position < 1 orelse size < -1 then return Fail( of string, SlFailure )( SlFailure( SL_INVALID_STRING_OR_REQUEST ) )
     dim as fs.File f
     dim as fs.FsResultBool opened = f.OpenRead( path )
@@ -33,6 +34,9 @@ public function GetFile( byref path as const string, byval position as int64 = 1
     dim as int64 total = f.Size( ).ValueOr( 0 ) - ( position - 1 )
     if total <= 0 then return Ok( of string, SlFailure )( "" )
     if size >= 0 andalso size < total then total = size
+    if most >= 0 andalso total > most then
+        return Fail( of string, SlFailure )( SlFailure( SL_INVALID_STRING_OR_REQUEST, "This is more than the " & most & " bytes that can be read at once. Read it in parts." ) )
+    end if
     dim as string s = space( total )
     dim as int64 got = 0
     do while got < total
@@ -92,7 +96,7 @@ function Piece( byref s as const string, byref sep as const string, byval n as i
     return mid( s, at, e - at )
 end function
 
-public function GetNamed( byref path as const string, byref asked as const string ) as StringResult
+public function GetNamed( byref path as const string, byref asked as const string, byval most as int64 = -1 ) as StringResult
     if instr( asked, chr( 11 ) ) > 0 then
         dim as string ini = Piece( asked, chr( 11 ), 2 )
         dim as StringResult r = GetFile( path )
@@ -101,7 +105,7 @@ public function GetNamed( byref path as const string, byref asked as const strin
     end if
     dim as string where = Piece( asked, chr( 8 ), 3 )
     dim as int64 position = vallng( Piece( where, ",", 1 ) ), length = vallng( Piece( where, ",", 2 ) )
-    return GetFile( path, iif( position = 0, 1ll, position ), iif( length = 0, -1ll, length ) )
+    return GetFile( path, iif( position = 0, 1ll, position ), iif( length = 0, -1ll, length ), most )
 end function
 
 public function PutNamed( byref path as const string, byref asked as const string, byref dat as const string, byval cutOff as boolean, _
